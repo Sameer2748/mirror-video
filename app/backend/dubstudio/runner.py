@@ -915,6 +915,13 @@ class Runner:
         except Exception as ex:
             extra = " — turn the VPN on, then Retry this step" if ai.provider() != "openrouter" else " — check the internet, then Retry"
             raise RuntimeError(f"{where} is not reachable ({str(ex)[:80]}){extra}")
+        left = i.get("credits_left")
+        if left is not None:
+            if float(left) <= 0:
+                used, tot = i.get("credits_used"), i.get("credits_total")
+                raise RuntimeError(f"AI credits used up on {where}: ${float(used or 0):.2f} of ${float(tot or 0):.2f} — "
+                                   f"top up, then Retry")
+            return
         spend, cap = i.get("spend"), i.get("max_budget")
         if spend is not None and cap is not None and float(cap) > 0 and float(spend) >= float(cap):
             raise RuntimeError(f"AI budget used up on {where}: ${float(spend):.2f} of ${float(cap):.2f} — "

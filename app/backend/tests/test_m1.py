@@ -261,6 +261,13 @@ def test_ai_gate_stops_on_no_gateway_and_on_a_used_up_budget(monkeypatch):
     monkeypatch.setattr(ai, "_req", lambda *a, **k: {"data": {"usage": 250.0, "limit": 250.0}})
     with pytest.raises(RuntimeError, match=r"AI budget used up on OpenRouter"):
         Runner.ai_gate()
+    # Daily key cap is not "out of money" while account credits remain.
+    def still_funded(url, body=None, timeout=120):
+        if str(url).endswith("/credits"):
+            return {"data": {"total_usage": 100.0, "total_credits": 500.0}}
+        return {"data": {"usage": 1400.0, "limit": 1500.0, "usage_daily": 1500.0, "limit_reset": "daily"}}
+    monkeypatch.setattr(ai, "_req", still_funded)
+    Runner.ai_gate()
 
 
 def test_use_scene_keeps_the_automatic_edit_and_stretches_the_last_piece(tmp_path):

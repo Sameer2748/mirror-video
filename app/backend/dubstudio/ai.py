@@ -259,19 +259,31 @@ def extract_json(text, key=None):
 
 
 def key_info():
-    """{spend, max_budget}: what the badge and the budget gate read, from whichever provider is in use."""
+    """{spend, max_budget}: what the badge and the budget gate read, from whichever provider is in use.
+
+    OpenRouter: this API key's all-time spend, never the daily reset. If the key only has a daily
+    cap, the ceiling is the account credit pot (that is what actually runs out)."""
     if provider() == "openrouter":
         k = (_req(_url("key"), timeout=30) or {}).get("data", {})
-        # This OPENROUTER_API_KEY only. Do not mix in the account credit pot — that hid the key's own cap.
-        eb = k.get("effective_budget") or {}
-        if eb.get("limit_usd") is not None:
-            spend, budget = eb.get("spend_usd") or 0, eb.get("limit_usd")
+        spend = k.get("usage")
+        reset = (k.get("limit_reset") or "").lower()
+        key_limit = k.get("limit")
+        credits_used = credits_total = credits_left = None
+        try:
+            c = (_req(_url("credits"), timeout=30) or {}).get("data") or {}
+            credits_used = c.get("total_usage")
+            credits_total = c.get("total_credits")
+            if credits_used is not None and credits_total is not None:
+                credits_left = float(credits_total) - float(credits_used)
+        except Exception:
+            pass
+        # A daily/weekly key limit is not "when the money ends". Use the credit pot for that.
+        if reset in ("daily", "weekly", "monthly") and credits_total is not None:
+            budget = credits_total
         else:
-            spend, budget = k.get("usage") or 0, k.get("limit")
-            if (k.get("limit_reset") or "").lower() == "daily" and k.get("usage_daily") is not None:
-                spend = k.get("usage_daily")
-        return {"spend": spend, "max_budget": budget, "models": None,
-                "resets": eb.get("resets_at") or k.get("limit_reset")}
+            budget = key_limit
+        return {"spend": spend, "max_budget": budget, "models": None, "resets": None,
+                "credits_used": credits_used, "credits_total": credits_total, "credits_left": credits_left}
     i = _req(_url("key"), timeout=30); i = i.get("info", i)
     return {"spend": i.get("spend"), "max_budget": i.get("max_budget"), "models": i.get("models")}
 

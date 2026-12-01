@@ -1492,6 +1492,13 @@ def ai_status():
             out.update(ai.key_info())
         except Exception as ex:
             out["error"] = str(ex)[:200]
+    try:
+        from . import cloud as _cloud
+        rp = _cloud.account_usage()
+        if rp:
+            out["runpod"] = rp
+    except Exception:
+        pass
     return out
 
 

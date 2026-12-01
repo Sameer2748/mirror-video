@@ -138,15 +138,13 @@ def test_openrouter_budget_is_read_from_the_key(monkeypatch, tmp_path):
     assert info["spend"] == 3.5 and info["max_budget"] == 250
 
 
-def test_openrouter_budget_is_the_key_not_the_account(monkeypatch, tmp_path):
-    """The badge follows this API key's cap, not the OpenRouter account credit pot."""
+def test_openrouter_budget_is_this_key_all_time_not_the_daily_cap(monkeypatch, tmp_path):
+    """The badge is this key's lifetime spend. A daily limit is ignored; remaining credits is when money ends."""
     import dubstudio.ai as ai
     monkeypatch.setattr(ai, "ROOT", tmp_path)
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test"); monkeypatch.delenv("AI_PROVIDER", raising=False)
-    seen = []
 
     def fake(url, body=None, timeout=120):
-        seen.append(url)
         if str(url).endswith("/credits"):
             return {"data": {"total_usage": 3604.4, "total_credits": 3610}}
         return {"data": {
@@ -156,8 +154,10 @@ def test_openrouter_budget_is_the_key_not_the_account(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ai, "_req", fake)
     info = ai.key_info()
-    assert info["spend"] == 512.7 and info["max_budget"] == 1500
-    assert not any(str(u).endswith("/credits") for u in seen)
+    assert info["spend"] == 1403.7
+    assert info["max_budget"] == 3610
+    assert info["credits_left"] == pytest.approx(5.6)
+    assert info.get("resets") is None
 
 
 def test_the_repeated_part_of_a_prompt_is_marked_for_caching(monkeypatch):

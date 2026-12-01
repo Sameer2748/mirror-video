@@ -63,7 +63,9 @@ def test_ai():
             models = ai.models()
         except Exception:
             models = info.get("models") or []
-        return {"ok": True, "spend": info.get("spend"), "max_budget": info.get("max_budget"), "models": models}
+        return {"ok": True, "spend": info.get("spend"), "max_budget": info.get("max_budget"), "models": models,
+                "credits_left": info.get("credits_left"), "credits_used": info.get("credits_used"),
+                "credits_total": info.get("credits_total")}
     except Exception as ex:
         return {"ok": False, "error": re.sub(r"(sk-|Bearer )\S+", r"\1…", str(ex))[:300]}
 

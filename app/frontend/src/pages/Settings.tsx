@@ -122,7 +122,7 @@ export default function Settings() {
           <span className="muted small-text">{s.ai.key_set ? "Key saved in app/.env (never shown)." : "No key saved."}</span>
         </div>
         {test && (test.ok
-          ? <div className="ok-box small-text">✓ Connected. Spent ${Number(test.spend || 0).toFixed(2)}{test.max_budget ? ` of $${test.max_budget}` : ""}. Models: {(test.models || []).join(", ")}</div>
+          ? <div className="ok-box small-text">✓ Connected. This key ${Number(test.spend || 0).toFixed(2)} all time{test.credits_left != null ? ` · $${Number(test.credits_left).toFixed(2)} of $${Number(test.credits_total || 0).toFixed(0)} credits left` : test.max_budget ? ` of $${test.max_budget}` : ""}. Models: {(test.models || []).join(", ")}</div>
           : <div className="error small-text">Not connected: {test.error}</div>)}
       </div>
 

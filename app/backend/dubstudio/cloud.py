@@ -233,6 +233,38 @@ def health(kind="cpu"):
 
 
 _health_memo = {}
+_account_memo = (0.0, None)
+
+
+def account_usage(ttl=60):
+    """Prepaid RunPod balance for the badge. GraphQL (REST v2 has no balance). Cached a minute."""
+    global _account_memo
+    now_t = time.time()
+    if _account_memo[1] is not None and now_t - _account_memo[0] < ttl:
+        return _account_memo[1]
+    key = envfile.get("RUNPOD_API_KEY")
+    if not key:
+        return None
+    body = json.dumps({"query": "query { myself { clientBalance currentSpendPerHr clientLifetimeSpend } }"}).encode()
+    req = urllib.request.Request("https://api.runpod.io/graphql", data=body,
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "User-Agent": UA})
+    try:
+        data = json.load(urllib.request.urlopen(req, timeout=20))
+    except Exception:
+        return _account_memo[1]
+    if data.get("errors"):
+        return _account_memo[1]
+    me = ((data.get("data") or {}).get("myself")) or {}
+    cpu, gpu = health_cached("cpu"), health_cached("gpu")
+    def workers(h):
+        w = (h or {}).get("workers") or {}
+        return {"running": int(w.get("running") or 0), "idle": int(w.get("idle") or 0),
+                "throttled": int(w.get("throttled") or 0)}
+    out = {"balance": me.get("clientBalance"), "spend_per_hr": me.get("currentSpendPerHr"),
+           "lifetime": me.get("clientLifetimeSpend"), "cpu": workers(cpu), "gpu": workers(gpu)}
+    _account_memo = (now_t, out)
+    return out
 
 
 def health_cached(kind="cpu", ttl=5):

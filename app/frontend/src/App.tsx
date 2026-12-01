@@ -14,15 +14,57 @@ import Settings from "./pages/Settings";
 import Login from "./pages/Login";
 import Accounts from "./pages/Accounts";
 
-type AiStatus = { configured: boolean; model?: string; spend?: number; max_budget?: number; error?: string };
+type AiStatus = {
+  configured: boolean; model?: string; spend?: number; max_budget?: number; error?: string;
+  credits_left?: number; credits_used?: number; credits_total?: number;
+  runpod?: { balance?: number; spend_per_hr?: number; lifetime?: number;
+             cpu?: { running: number; idle: number }; gpu?: { running: number; idle: number } };
+};
+
+function money(n?: number | null, d = 2) {
+  if (n == null || Number.isNaN(Number(n))) return null;
+  return Number(n).toFixed(d);
+}
 
 function AiBadge() {
   const [s, setS] = useState<AiStatus | null>(null);
-  useEffect(() => { api.get<AiStatus>("/api/ai/status").then(setS).catch(() => setS(null)); }, []);
+  useEffect(() => {
+    const load = () => api.get<AiStatus>("/api/ai/status").then(setS).catch(() => setS(null));
+    load();
+    const t = setInterval(load, 60000);
+    return () => clearInterval(t);
+  }, []);
   if (!s) return null;
-  if (!s.configured) return <span className="chip chip-grey" title="No AI gateway key in app/.env">AI off</span>;
-  const money = s.spend != null ? ` · $${s.spend.toFixed(2)}${s.max_budget ? ` / $${s.max_budget}` : ""}` : "";
-  return <span className={`chip ${s.error ? "chip-red" : "chip-green"}`} title={s.error || `AI gateway: ${s.model}`}>Claude{money}</span>;
+  const chips = [];
+  if (!s.configured) {
+    chips.push(<span key="ai" className="chip chip-grey" title="No AI gateway key in app/.env">AI off</span>);
+  } else {
+    const used = money(s.spend);
+    const left = money(s.credits_left);
+    const tot = money(s.credits_total, 0);
+    const label = left != null
+      ? `Claude · $${used ?? "?"} used · $${left} left`
+      : used != null ? `Claude · $${used}${s.max_budget ? ` / $${money(s.max_budget)}` : ""}` : "Claude";
+    const title = s.error || [
+      s.model && `this key, all time (not daily): $${used}`,
+      tot && s.credits_used != null && `account credits $${money(s.credits_used)} / $${tot}`,
+    ].filter(Boolean).join(" · ");
+    chips.push(<span key="ai" className={`chip ${s.error || (s.credits_left != null && s.credits_left < 50) ? "chip-red" : "chip-green"}`} title={title}>{label}</span>);
+  }
+  const rp = s.runpod;
+  if (rp && (rp.balance != null || rp.spend_per_hr != null)) {
+    const bal = money(rp.balance);
+    const hr = money(rp.spend_per_hr);
+    const cpu = rp.cpu, gpu = rp.gpu;
+    const boxes = [cpu && `${cpu.running} CPU`, gpu && gpu.running ? `${gpu.running} GPU` : null].filter(Boolean).join(", ");
+    chips.push(
+      <span key="rp" className={`chip ${rp.balance != null && rp.balance < 20 ? "chip-red" : "chip-green"}`}
+            title={`RunPod prepaid balance. Lifetime $${money(rp.lifetime) ?? "?"}. Now $${hr ?? "0"}/hr.`}>
+        RunPod{bal != null ? ` · $${bal} left` : ""}{hr != null && Number(hr) > 0 ? ` · $${hr}/hr` : ""}{boxes ? ` · ${boxes}` : ""}
+      </span>
+    );
+  }
+  return <span className="spend-badges">{chips}</span>;
 }
 
 export function BrandMark() {

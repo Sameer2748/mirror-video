@@ -2189,3 +2189,20 @@ def test_render_tail_packs_qc_final(tmp_path, monkeypatch):
     cmd = " ".join(sent["jobs"]["steps"][0]["cmd"])
     assert "/work/_app/dubstudio/pipeline/qc_final.py" in cmd
     assert "/opt/scene/pipeline/qc_final.py" not in cmd
+
+
+def test_account_usage_reads_runpod_balance(monkeypatch):
+    """The sidebar badge is prepaid balance + boxes running, not a daily cap."""
+    import json, io
+    cloud._account_memo = (0.0, None)
+    monkeypatch.setenv("RUNPOD_API_KEY", "k")
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"running": 3 if kind == "cpu" else 1, "idle": 2, "throttled": 0}})
+
+    payload = json.dumps({
+        "data": {"myself": {"clientBalance": 41.2, "currentSpendPerHr": 1.05, "clientLifetimeSpend": 880.0}}
+    }).encode()
+    monkeypatch.setattr(cloud.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(payload))
+    got = cloud.account_usage(ttl=0)
+    assert got["balance"] == 41.2 and got["spend_per_hr"] == 1.05
+    assert got["cpu"]["running"] == 3 and got["gpu"]["running"] == 1
