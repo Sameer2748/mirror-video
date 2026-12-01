@@ -2081,6 +2081,23 @@ def _switch_side(s, u_cut):
     return {"u0": u0, "u1": u1, "u": u_cut, "sp": sp, "video": s.get("video")}
 
 
+def transition_source_window(side, hb, ha, pad=0.08):
+    """Source seconds to decode for one side of a mix.
+
+    The mix only samples around the switch (`u` ± half-length × speed). Loading the whole take
+    as raw RGB OOMs a 16 GB CPU box (exit 247 / ffmpeg Broken pipe) on long clips.
+    Still clamped to this take so unused footage between takes is not pulled in."""
+    sp = float(side.get("sp") or 1) or 1.0
+    u, u0, u1 = float(side["u"]), float(side["u0"]), float(side["u1"])
+    if u1 < u0:
+        u0, u1 = u1, u0
+    t0 = min(max(u - hb * sp - pad, u0), u1)
+    t1 = min(max(u + ha * sp + pad, t0), u1)
+    if t1 <= t0:
+        t1 = min(t0 + pad, u1) if u1 > t0 else t0
+    return t0, t1
+
+
 def clip_switches(cfg, segs, min_jump):
     """Clip switches of the clean master: our stitching only, not the source's own cuts.
 
@@ -2179,7 +2196,7 @@ def cmd_transitions(a):
     d = os.path.join(a.work, "trans_" + re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(out))[0])); os.makedirs(d, exist_ok=True)
     st_ = os.stat(src)
     sig0 = hashlib.md5(json.dumps([plan, a.length, st_.st_size, int(st_.st_mtime), FPS, n,
-                                   hide_z, "clip-bounds-zoom-all"]).encode()).hexdigest()
+                                   hide_z, "clip-window-zoom"]).encode()).hexdigest()
     cf = round(a.chunk * FPS); chunks = [(k * cf, min((k + 1) * cf, n)) for k in range(math.ceil(n / cf))]
     t_stop = time.time() + a.max_seconds
     def job(k):
@@ -2194,10 +2211,12 @@ def cmd_transitions(a):
             if id(q) not in cache:
                 cache.clear()
                 oa, ob = q["out"], q["inn"]
-                # Only the two timeline takes. Hold the last/first frame instead of unused source between them.
+                # Only the two timeline takes, and only the ~0.6s mix window (not the whole clip).
+                a0, a1 = transition_source_window(oa, q["hb"], q["ha"])
+                b0, b1 = transition_source_window(ob, q["hb"], q["ha"])
                 cache[id(q)] = (
-                    grab(oa.get("video") or src_video, oa["u0"], oa["u1"], zoom=True),
-                    grab(ob.get("video") or src_video, ob["u0"], ob["u1"], zoom=True),
+                    grab(oa.get("video") or src_video, a0, a1, zoom=True),
+                    grab(ob.get("video") or src_video, b0, b1, zoom=True),
                 )
             return cache[id(q)]
         dec = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{f0 / FPS:.6f}", "-i", src, "-frames:v", str(f1 - f0), "-f", "rawvideo",

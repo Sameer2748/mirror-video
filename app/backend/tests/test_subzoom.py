@@ -332,6 +332,16 @@ def test_a_transition_does_not_use_the_unused_source_between_two_takes():
     assert cut["out"]["u1"] <= cut["inn"]["u0"]
     assert cut["out"].get("video") is None
     assert D.hide_frame({"video": "/broll.mp4"}, 1.236, 1080, 1080) == D.hide_frame({}, 1.236, 1080, 1080)
+    # Mix window stays inside each take and is seconds, not the whole clip (16 GB OOM).
+    a0, a1 = D.transition_source_window(cut["out"], 0.30, 0.30)
+    b0, b1 = D.transition_source_window(cut["inn"], 0.30, 0.30)
+    assert cut["out"]["u0"] <= a0 < a1 <= cut["out"]["u1"]
+    assert cut["inn"]["u0"] <= b0 < b1 <= cut["inn"]["u1"]
+    assert a1 - a0 < 1.0 and b1 - b0 < 1.0
+    long_take = {"u0": 0.0, "u1": 180.0, "u": 90.0, "sp": 1.0}
+    w0, w1 = D.transition_source_window(long_take, 0.30, 0.30)
+    assert w1 - w0 < 1.0
+    assert 89.5 < w0 < 90.0 < w1 < 90.5
 
 
 def test_transitions_zoom_imported_broll_so_source_subs_do_not_flash(tmp_path):
