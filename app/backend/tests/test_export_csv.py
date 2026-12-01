@@ -12,6 +12,7 @@ import csv
 import io
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -60,9 +61,18 @@ def run(sid):
     main.state["db"] = db
     try:
         resp = main.export_show_csv(sid, request=fake_request())
-        return resp.status_code, resp.body.decode()
+        return resp.status_code, resp.body, resp.headers.get("content-type")
     except HTTPException as ex:
-        return ex.status_code, ex.detail
+        return ex.status_code, ex.detail, None
+
+
+def csvs_of(body):
+    z = zipfile.ZipFile(io.BytesIO(body))
+    names = sorted(z.namelist())
+    out = {}
+    for n in names:
+        out[n] = list(csv.reader(io.StringIO(z.read(n).decode())))
+    return names, out
 
 
 def rows_of(text):
@@ -70,11 +80,19 @@ def rows_of(text):
 
 
 def main_test():
-    # 1. every episode done and each has its subtitle video -> CSV with one row per episode
+    # 1. every episode done and each has its subtitle video -> zip of two CSVs
     sid = make_show("ALLDONE", [11, 12, 13], ["done", "done", "done"], uploads=[11, 12, 13])
-    code, body = run(sid)
+    for n in (11, 12, 13):
+        eid = db.one("SELECT id FROM episodes WHERE show_id=? AND number=?", (sid, n))["id"]
+        db.insert("uploads", episode_id=eid, kind="clean", name=f"ALLDONE_EP{n}_final_clean.mp4",
+                  path="x", bucket="b", key=f"shows/ALLDONE/ep{n}/out/ALLDONE_EP{n}_final_clean.mp4",
+                  size=1, sent=1, status="done", created=time.time())
+    code, body, ctype = run(sid)
     assert code == 200, (code, body)
-    rows = rows_of(body)
+    assert "zip" in (ctype or ""), ctype
+    names, files = csvs_of(body)
+    assert names == ["ALLDONE_final_clean_links.csv", "ALLDONE_subtitle_links.csv"], names
+    rows = files["ALLDONE_subtitle_links.csv"]
     assert rows[0] == ["media_file_title", "media_url"], rows[0]
     assert [r[0] for r in rows[1:]] == ["11", "12", "13"], rows
     url = rows[1][1]
@@ -85,40 +103,51 @@ def main_test():
     assert "ep11" not in rows[2][1] and "ep12" not in rows[1][1]
     assert "?" not in url, url                              # MediaConvert strips query strings
     assert url.endswith(".mp4"), url
-    print("ok: all done -> CSV with query-free .mp4 links")
+    clean = files["ALLDONE_final_clean_links.csv"]
+    assert clean[0] == ["media_file_title", "media_url"], clean[0]
+    assert [r[0] for r in clean[1:]] == ["11", "12", "13"], clean
+    assert clean[1][1].endswith("/shows/ALLDONE/ep11/out/ALLDONE_EP11_final_clean.mp4"), clean[1][1]
+    assert "subs" not in clean[1][1]
+    print("ok: all done -> zip of subtitle + final-clean CSVs")
 
-    # 2. episode 2 still processing, episode 4 already done -> stop at 2, only episode 1
+    # 2. episode 2 still processing, episode 4 already done -> subtitle list stops at 2;
+    #    clean CSV still lists later done episodes that have a clean file
     sid = make_show("NOTDONE", [1, 2, 4], ["done", "processing", "done"], uploads=[1, 2, 4])
-    code, body = run(sid)
+    eid4 = db.one("SELECT id FROM episodes WHERE show_id=? AND number=?", (sid, 4))["id"]
+    db.insert("uploads", episode_id=eid4, kind="clean", name="NOTDONE_EP4_final_clean.mp4",
+              path="x", bucket="b", key="shows/NOTDONE/ep4/out/NOTDONE_EP4_final_clean.mp4",
+              size=1, sent=1, status="done", created=time.time())
+    code, body, _ = run(sid)
     assert code == 200, (code, body)
-    rows = rows_of(body)
-    assert [r[0] for r in rows[1:]] == ["1"], rows
-    print("ok: list stops at the first unfinished episode")
+    files = csvs_of(body)[1]
+    assert [r[0] for r in files["NOTDONE_subtitle_links.csv"][1:]] == ["1"]
+    assert [r[0] for r in files["NOTDONE_final_clean_links.csv"][1:]] == ["4"]
+    print("ok: subtitle list stops at the first unfinished episode; clean lists later dones")
 
-    # 3. a done episode with no subtitle video ends the list; a later done episode is not included
+    # 3. a done episode with no subtitle video ends the subtitle list; a later done episode is not included
     sid = make_show("NOUP", [5, 6, 7], ["done", "done", "done"], uploads=[5, 7])
-    code, body = run(sid)
+    code, body, _ = run(sid)
     assert code == 200, (code, body)
-    rows = rows_of(body)
-    assert [r[0] for r in rows[1:]] == ["5"], rows
+    files = csvs_of(body)[1]
+    assert [r[0] for r in files["NOUP_subtitle_links.csv"][1:]] == ["5"]
     print("ok: missing cloud video ends the list")
 
     # 3b. nothing finished -> refused
     sid = make_show("NONE", [8, 9], ["processing", "review"], uploads=[8])
-    code, detail = run(sid)
+    code, detail, _ = run(sid)
     assert code == 409 and "no finished" in detail, (code, detail)
     print("ok: nothing finished refused:", detail)
 
     # 4. a show with no episodes -> refused
     sid = make_show("EMPTY", [], [])
-    code, detail = run(sid)
+    code, detail, _ = run(sid)
     assert code == 409, (code, detail)
     print("ok: empty show refused")
 
     # 5. R2 not configured -> refused
     storage.configured = lambda: False
     sid = make_show("NOR2", [7], ["done"], uploads=[7])
-    code, detail = run(sid)
+    code, detail, _ = run(sid)
     assert code == 409 and "R2" in detail, (code, detail)
     print("ok: R2 off refused")
     print("ALL PASS")

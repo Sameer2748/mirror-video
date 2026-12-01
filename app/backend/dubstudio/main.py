@@ -1,5 +1,5 @@
 """FastAPI app: REST API under /api, live events on /api/ws, the built UI at /."""
-import asyncio, csv, io, json, os, re, shutil, tempfile, threading, time
+import asyncio, csv, io, json, os, re, shutil, tempfile, threading, time, zipfile
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Body, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -1074,25 +1074,16 @@ def retry_link_imports(sid: int):
 SIGNED_LINK_MAX = 604800          # S3/R2 signed links last at most 7 days
 
 
-@app.get("/api/shows/{sid}/export-csv")
-def export_show_csv(sid: int, request: Request, seconds: int = SIGNED_LINK_MAX):
-    """Episode number + the final target-language subtitle video, as a CSV.
+def _csv_text(header, rows):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(header)
+    w.writerows(rows)
+    return buf.getvalue()
 
-    Rows are a single run from the start of the show. The first episode that is not done,
-    or whose subtitle video is not in the cloud yet, ends the list. Later episodes that
-    are already done are left out, so a sheet never skips a pending episode.
 
-    media_url is this episode's target-language subtitle video on the R2 public host
-    (query-free, ends in .mp4). One row per episode; never another episode's file."""
-    show = _get("shows", sid)
-    eps = db().q("SELECT id, number, status FROM episodes WHERE show_id=? ORDER BY number", (sid,))
-    if not eps:
-        raise HTTPException(409, "this show has no episodes yet")
-    if not storage.configured():
-        raise HTTPException(409, "R2 storage is not set up (Settings -> Cloud storage)")
-    base = storage.site_base(request)
-    if not storage.r2_public_origin() and not base:
-        raise HTTPException(500, "cannot build export links: set R2_PUBLIC_BASE or PUBLIC_URL")
+def _subtitle_export_rows(show, eps, base):
+    """Consecutive done episodes from the start, each with its target-language subtitle mp4."""
     rows = []
     for e in eps:
         if e["status"] != "done":
@@ -1118,14 +1109,66 @@ def export_show_csv(sid: int, request: Request, seconds: int = SIGNED_LINK_MAX):
             if not storage.head(key):
                 break
         rows.append([e["number"], storage.public_mp4_url(show["code"], e["number"], name, base=base)])
-    if not rows:
+    return rows
+
+
+def _clean_export_rows(show, eps, base):
+    """Every done episode that has a final-clean mp4 in the cloud (gaps allowed)."""
+    rows = []
+    for e in eps:
+        if e["status"] != "done":
+            continue
+        try:
+            expected = presets.names(show["code"], e["number"], show.get("profile") or {}).get("clean")
+        except (KeyError, TypeError, ValueError):
+            expected = None
+        up = db().one("SELECT key, name FROM uploads WHERE episode_id=? AND kind='clean' AND status='done' "
+                      "ORDER BY id DESC LIMIT 1", (e["id"],))
+        uploaded = Path(up.get("name") or up.get("key") or "").name if up else ""
+        if uploaded and ("final_clean" not in uploaded.lower() or not uploaded.lower().endswith(".mp4")):
+            uploaded = ""
+        if uploaded and not re.search(rf"(?:^|_)EP{int(e['number'])}(?:_|\.|$)", uploaded, re.I):
+            uploaded = ""
+        name = expected or uploaded
+        if not name:
+            continue
+        if not up:
+            key = storage.out_key(show, e, name)
+            if not storage.head(key):
+                continue
+        rows.append([e["number"], storage.public_mp4_url(show["code"], e["number"], name, base=base)])
+    return rows
+
+
+@app.get("/api/shows/{sid}/export-csv")
+def export_show_csv(sid: int, request: Request, seconds: int = SIGNED_LINK_MAX):
+    """Zip of two CSVs: subtitle videos (existing headers) and final-clean links.
+
+    Subtitle CSV: a single run from the start of the show. The first episode that is not done,
+    or whose subtitle video is not in the cloud yet, ends the list.
+
+    Clean CSV: every done episode that already has final_clean.mp4 in R2."""
+    show = _get("shows", sid)
+    eps = db().q("SELECT id, number, status FROM episodes WHERE show_id=? ORDER BY number", (sid,))
+    if not eps:
+        raise HTTPException(409, "this show has no episodes yet")
+    if not storage.configured():
+        raise HTTPException(409, "R2 storage is not set up (Settings -> Cloud storage)")
+    base = storage.site_base(request)
+    if not storage.r2_public_origin() and not base:
+        raise HTTPException(500, "cannot build export links: set R2_PUBLIC_BASE or PUBLIC_URL")
+    subs = _subtitle_export_rows(show, eps, base)
+    if not subs:
         raise HTTPException(409, "no finished episode has its subtitle video in the cloud yet")
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["media_file_title", "media_url"])
-    w.writerows(rows)
-    return Response(buf.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": f'attachment; filename="{storage.safe_name(show["code"])}_subtitle_links.csv"'})
+    cleans = _clean_export_rows(show, eps, base)
+    header = ["media_file_title", "media_url"]
+    code = storage.safe_name(show["code"])
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{code}_subtitle_links.csv", _csv_text(header, subs))
+        zf.writestr(f"{code}_final_clean_links.csv", _csv_text(header, cleans))
+    return Response(zbuf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{code}_export.zip"'})
 
 
 @app.get("/api/export-media/{token}")

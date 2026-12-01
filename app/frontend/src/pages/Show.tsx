@@ -38,8 +38,7 @@ export default function ShowPage() {
     return () => clearInterval(t);
   }, [bringing, load]);
 
-  // CSV of each finished episode's final target-language subtitle video, in episode order.
-  // Episodes that are still running are left out, so a finished stretch can be downloaded on its own.
+  // One click: zip of the existing subtitle-video CSV plus a second CSV of final-clean links.
   async function exportCsv() {
     setBusy("export"); setErr(null);
     try {
@@ -50,7 +49,7 @@ export default function ShowPage() {
       }
       const url = URL.createObjectURL(await r.blob());
       const a = document.createElement("a");
-      a.href = url; a.download = `${show?.code || "show"}_subtitle_links.csv`; a.click();
+      a.href = url; a.download = `${show?.code || "show"}_export.zip`; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
   }
@@ -125,7 +124,7 @@ export default function ShowPage() {
             {busy === "sheet" ? "Reading the sheet…" : "Sheet upload"}
           </button>
           <button className="button" disabled={busy === "export"} onClick={exportCsv}
-            title="Download subtitle video links from the start of the show, in order, and stop at the first episode that is not finished">
+            title="Download two CSVs: subtitle videos (same headers as before) and final-clean links for each finished episode">
             {busy === "export" ? "Exporting…" : "Export CSV"}
           </button>
           <input ref={sheetRef} type="file" accept=".csv,.xlsx,.xlsm" hidden onChange={async (ev) => {
