@@ -297,9 +297,17 @@ def _own_filter(request, column="owner_id"):
 def list_shows(request: Request):
     where, args = _own_filter(request)
     shows = db().q(f"SELECT * FROM shows WHERE 1=1{where} ORDER BY name", args)
+    if not shows:
+        return shows
+    ids = [s["id"] for s in shows]
+    ph = ",".join("?" * len(ids))
+    by_show = {sid: {} for sid in ids}
+    for r in db().q(
+            f"SELECT show_id, status, COUNT(*) AS n FROM episodes WHERE show_id IN ({ph}) "
+            f"GROUP BY show_id, status", ids):
+        by_show[r["show_id"]][r["status"]] = r["n"]
     for s in shows:
-        c = db().q("SELECT status, COUNT(*) AS n FROM episodes WHERE show_id=? GROUP BY status", (s["id"],))
-        s["episode_counts"] = {r["status"]: r["n"] for r in c}
+        s["episode_counts"] = by_show.get(s["id"]) or {}
     return shows
 
 
@@ -667,59 +675,94 @@ def _status_if_in_flight(status, jobs):
     return status
 
 
-def _decorate_episodes(eps):
-    """Progress / current step / input files for many episodes: two queries, not two per row.
+_IDLE_EP_STATUS = frozenset(("done", "new", "cancelled"))
 
-    The 35-episode bulk page was calling this once per episode (70 round-trips) and 502'ing when library
-    jobs also sat on the API process."""
+
+def _queue_positions():
+    """One pass over the global queue: same rank as Runner.queue_position (queued < this row)."""
+    rows = db().q("SELECT id, queued FROM episodes WHERE status='queued'")
+    out = {}
+    for r in rows:
+        q = r["queued"] or 0
+        out[r["id"]] = 1 + sum(1 for o in rows if (o["queued"] or 0) < q)
+    return out
+
+
+def _decorate_episodes(eps):
+    """Show-table fields for many episodes without loading every job of every done episode.
+
+    Done / new / cancelled skip the jobs table (progress 1 when done). In-flight rows load the
+    latest run only: aggregates for the bar, live jobs (not params) for the chip and 'Now' line.
+    """
     if not eps:
         return eps
+    from .visits import display_status, live_for_jobs
     ids = [e["id"] for e in eps]
     ph = ",".join("?" * len(ids))
-    runs = {r["episode_id"]: r["r"] for r in db().q(
-        f"SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) GROUP BY episode_id", ids)}
-    jobs_by_ep = {}
-    if runs:
-        # Latest run only, and no `params` (full cmd + ctx). KOTU's 150-ep list used to load every
-        # historical job and 502 Render's 5s health check whenever the show page refreshed.
-        for j in db().q(
-                f"SELECT j.episode_id, j.run, j.step, j.status, j.progress, j.message FROM jobs j "
-                f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
-                f"GROUP BY episode_id) m ON j.episode_id = m.episode_id AND j.run = m.r "
-                f"ORDER BY j.episode_id, j.ord", ids):
-            jobs_by_ep.setdefault(j["episode_id"], []).append(j)
+    live_ids = [e["id"] for e in eps if e.get("status") not in _IDLE_EP_STATUS]
+    runs, agg_by, jobs_by_ep = {}, {}, {}
+    if live_ids:
+        lph = ",".join("?" * len(live_ids))
+        runs = {r["episode_id"]: r["r"] for r in db().q(
+            f"SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({lph}) GROUP BY episode_id", live_ids)}
+        if runs:
+            for r in db().q(
+                    f"SELECT j.episode_id, COUNT(*) AS steps, "
+                    f"SUM(CASE WHEN j.status IN ('done','skipped') THEN 1 ELSE 0 END) AS steps_done, "
+                    f"SUM(CASE WHEN j.status IN ('done','skipped') THEN 1.0 ELSE COALESCE(j.progress, 0) END) AS prog, "
+                    f"SUM(CASE WHEN j.status='waiting' THEN 1 ELSE 0 END) AS n_waiting "
+                    f"FROM jobs j JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({lph}) "
+                    f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
+                    f"GROUP BY j.episode_id", live_ids):
+                agg_by[r["episode_id"]] = r
+            for j in db().q(
+                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.ord FROM jobs j "
+                    f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({lph}) "
+                    f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
+                    f"WHERE j.status IN ('running','needs_input','failed','waiting','blocked') "
+                    f"ORDER BY j.episode_id, j.ord", live_ids):
+                jobs_by_ep.setdefault(j["episode_id"], []).append(j)
     have_by_ep = {}
     for a in db().q(
             f"SELECT episode_id, kind FROM assets WHERE episode_id IN ({ph}) AND role='input'", ids):
         have_by_ep.setdefault(a["episode_id"], set()).add(a["kind"])
-    rnr = None
+    qpos = _queue_positions() if any(e.get("status") == "queued" for e in eps) else {}
     for e in eps:
-        if e.get("status") == "queued":
-            if rnr is None:
-                rnr = runner()
-            e["queue_position"] = rnr.queue_position(e["id"])
-        run = runs.get(e["id"])
-        e["run"] = run
+        eid = e["id"]
+        st = e.get("status")
+        e["run"] = runs.get(eid)
         e["progress"] = None
         e["step"] = None
         e["step_label"] = None
+        e["step_message"] = None
         e["steps_done"] = 0
         e["steps"] = 0
-        js = jobs_by_ep.get(e["id"]) or []
-        e["status"] = _status_if_in_flight(e["status"], js)
-        from .visits import display_status
+        if st == "queued":
+            e["queue_position"] = qpos.get(eid, 0)
+        if st in _IDLE_EP_STATUS:
+            e["display_status"] = st
+            if st == "done":
+                e["progress"] = 1
+            have = have_by_ep.get(eid) or set()
+            e["have"] = sorted(have)
+            e["ready"] = "src_video" in have and "dub_audio" in have
+            continue
+        js = jobs_by_ep.get(eid) or []
+        e["status"] = _status_if_in_flight(st, js)
         e["display_status"] = display_status(e["status"], js)
-        if run:
-            e["steps"] = len(js)
-            e["progress"] = round(sum(1 if j["status"] in ("done", "skipped") else (j["progress"] or 0) for j in js)
-                                  / max(len(js), 1), 3)
-            e["steps_done"] = sum(1 for j in js if j["status"] in ("done", "skipped"))
-            from .visits import live_for_jobs
+        agg = agg_by.get(eid)
+        if agg:
+            steps = int(agg["steps"] or 0)
+            e["steps"] = steps
+            e["steps_done"] = int(agg["steps_done"] or 0)
+            e["progress"] = round(float(agg["prog"] or 0) / max(steps, 1), 3) if steps else None
+            e["run"] = e["run"] or runs.get(eid)
             live = live_for_jobs(js)
             e["step"] = live["step"]
             e["step_label"] = live["label"]
-            e["step_message"] = live["message"]
-        have = have_by_ep.get(e["id"]) or set()
+            msg = live["message"] or ""
+            e["step_message"] = msg[:400] if msg else None
+        have = have_by_ep.get(eid) or set()
         e["have"] = sorted(have)
         e["ready"] = "src_video" in have and "dub_audio" in have
     return eps
@@ -825,17 +868,45 @@ def create_batch(request: Request, sid: int, body: dict = Body(...)):
     return _batch_full(bid)
 
 
+def _batch_status_from_counts(counts):
+    """Same chip as _batch_status, from GROUP BY status counts (show-page list; no episode rows)."""
+    if not counts:
+        return "new"
+    keys = set(counts)
+    if keys <= {"new"}:
+        return "new"
+    if keys & {"processing", "queued"}:
+        return "processing"
+    if "needs_input" in keys:
+        return "needs_input"
+    if "review" in keys:
+        return "review"
+    if keys <= {"done"}:
+        return "done"
+    if "failed" in keys:
+        return "failed"
+    if keys <= {"cancelled", "new"}:
+        return "cancelled"
+    return "processing"
+
+
 @app.get("/api/shows/{sid}/batches")
 def list_batches(sid: int):
     _get("shows", sid)
     rows = db().q("SELECT * FROM batches WHERE show_id=? ORDER BY id DESC", (sid,))
+    if not rows:
+        return rows
+    bids = [b["id"] for b in rows]
+    ph = ",".join("?" * len(bids))
+    by_b = {bid: {} for bid in bids}
+    for r in db().q(
+            f"SELECT batch_id, status, COUNT(*) AS n FROM episodes WHERE batch_id IN ({ph}) "
+            f"GROUP BY batch_id, status", bids):
+        by_b[r["batch_id"]][r["status"]] = r["n"]
     for b in rows:
-        eps = db().q("SELECT id, number, status FROM episodes WHERE batch_id=? ORDER BY number", (b["id"],))
-        b["episodes"] = eps
-        b["status"] = _batch_status(eps)
-        b["counts"] = {}
-        for e in eps:
-            b["counts"][e["status"]] = b["counts"].get(e["status"], 0) + 1
+        counts = by_b.get(b["id"]) or {}
+        b["counts"] = counts
+        b["status"] = _batch_status_from_counts(counts)
     return rows
 
 
@@ -1895,10 +1966,14 @@ def render_timeline(eid: int, body: dict = Body(None)):
 
 # ---------------- milestone 6: render queue, deliverables, Premiere XML ----------------
 def _render_row(r):
-    r = deliver.render_state(db(), runner(), r)
-    e = db().one("SELECT e.number, e.status AS ep_status, s.code, s.id AS show_id FROM episodes e JOIN shows s ON s.id=e.show_id "
-                 "WHERE e.id=?", (r["episode_id"],))
-    return {**r, **(e or {})}
+    extra = {}
+    if r.get("code") is not None and r.get("number") is not None:
+        extra = {k: r[k] for k in ("number", "ep_status", "code", "show_id") if k in r}
+    else:
+        extra = db().one(
+            "SELECT e.number, e.status AS ep_status, s.code, s.id AS show_id FROM episodes e "
+            "JOIN shows s ON s.id=e.show_id WHERE e.id=?", (r["episode_id"],)) or {}
+    return {**deliver.render_state(db(), runner(), r), **extra}
 
 
 @app.get("/api/busy")
@@ -1913,8 +1988,10 @@ def busy():
 @app.get("/api/renders")
 def list_renders(request: Request, limit: int = 60):
     where, args = _own_filter(request, "s.owner_id")
-    rows = db().q(f"SELECT r.* FROM renders r JOIN episodes e ON e.id=r.episode_id JOIN shows s ON s.id=e.show_id "
-                  f"WHERE 1=1{where} ORDER BY r.id DESC LIMIT ?", args + [limit])
+    rows = db().q(
+        f"SELECT r.*, e.number, e.status AS ep_status, s.code, s.id AS show_id "
+        f"FROM renders r JOIN episodes e ON e.id=r.episode_id JOIN shows s ON s.id=e.show_id "
+        f"WHERE 1=1{where} ORDER BY r.id DESC LIMIT ?", args + [limit])
     return [_render_row(r) for r in rows]
 
 

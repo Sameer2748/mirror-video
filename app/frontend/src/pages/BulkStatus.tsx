@@ -40,7 +40,7 @@ export default function BulkStatus() {
   const lastLoad = useRef(0);
   useLive((e) => {
     if (!batch) return;
-    if (!batch.episodes.some((x) => x.id === e.episode_id)) return;
+    if (!(batch.episodes || []).some((x) => x.id === e.episode_id)) return;
     if (e.kind === "job" || e.kind === "episode_status" || e.kind === "run_created") setTick((t) => t + 1);
   });
   useEffect(() => {
@@ -70,7 +70,7 @@ export default function BulkStatus() {
 
   if (!batch) return <div className="page"><ErrorBox error={err} /></div>;
   const show = batch.show || { code: "", name: "", id: batch.show_id, folder: "", preset: null, profile: {} };
-  const eps = batch.episodes;
+  const eps = batch.episodes || [];
   const ready = eps.filter((e) => e.ready && ["new", "cancelled", "failed"].includes(e.status)).length;
   const working = eps.filter((e) => e.status === "processing" || e.status === "queued").length;
   const inReview = eps.filter((e) => e.status === "review").length;
@@ -222,10 +222,11 @@ function kindLabel(kind: string) {
 async function uploadThenQueue(batch: Batch, files: BulkFileMaps,
   setUp: (u: Up) => void, setUpErr: (s: string | null) => void, load: () => void) {
   try {
-    const nums = batch.episodes.map((e) => e.number);
+    const eps = batch.episodes || [];
+    const nums = eps.map((e) => e.number);
     const only = { video: keepRange(files.video, nums), audio: keepRange(files.audio, nums),
       script: keepRange(files.script, nums) };
-    for (const e of batch.episodes) {
+    for (const e of eps) {
       const jobs: { kind: string; file: File }[] = [];
       const v = only.video.get(e.number); if (v) jobs.push({ kind: "src_video", file: v });
       const a = only.audio.get(e.number); if (a) jobs.push({ kind: "dub_audio", file: a });

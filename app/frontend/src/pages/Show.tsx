@@ -15,28 +15,37 @@ export default function ShowPage() {
   const [imports, setImports] = useState<Record<number, LinkImport>>({});
   const sheetRef = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(() => {
+  const loadShow = useCallback(() => {
     api.get<Show>(`/api/shows/${sid}`).then(setShow).catch((e) => setErr(e.message));
+  }, [sid]);
+  const loadEps = useCallback(() => {
     api.get<Episode[]>(`/api/shows/${sid}/episodes`).then(setEps).catch((e) => setErr(e.message));
+  }, [sid]);
+  const loadBatches = useCallback(() => {
     api.get<Batch[]>(`/api/shows/${sid}/batches`).then((rows) => setBatches(Array.isArray(rows) ? rows : [])).catch(() => setBatches([]));
+  }, [sid]);
+  const loadImports = useCallback(() => {
     api.get<LinkImport[]>(`/api/shows/${sid}/link-imports`).then((rows) => {
       const byNumber: Record<number, LinkImport> = {};
       for (const row of [...rows].reverse()) byNumber[row.number] = row;
       setImports(byNumber);
     }).catch(() => setImports({}));
   }, [sid]);
+  const load = useCallback(() => {
+    loadShow(); loadEps(); loadBatches(); loadImports();
+  }, [loadShow, loadEps, loadBatches, loadImports]);
   useEffect(load, [load]);
-  // progress changes arrive as events; reload the table at most every 2 s.
-  // A sheet download does not emit those events, so the table also refreshes while one is in progress.
+  // progress changes arrive as events; reload the episode table at most every 2 s (not show/batches/imports).
+  // A sheet download does not emit those events, so imports also refresh while one is in progress.
   const [tick, setTick] = useState(0);
   useLive((e) => { if (e.kind === "episode_status" || e.kind === "run_created") setTick((t) => t + 1); });
-  useEffect(() => { if (!tick) return; const t = setTimeout(load, 2000); return () => clearTimeout(t); }, [tick, load]);
+  useEffect(() => { if (!tick) return; const t = setTimeout(loadEps, 2000); return () => clearTimeout(t); }, [tick, loadEps]);
   const bringing = Object.values(imports).some((r) => r.status === "waiting" || r.status === "running");
   useEffect(() => {
     if (!bringing) return;
-    const t = setInterval(load, 2000);
+    const t = setInterval(loadImports, 2000);
     return () => clearInterval(t);
-  }, [bringing, load]);
+  }, [bringing, loadImports]);
 
   // One click: zip of the existing subtitle-video CSV plus a second CSV of final-clean links.
   async function exportCsv() {

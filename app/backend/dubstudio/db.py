@@ -86,10 +86,19 @@ CREATE TABLE IF NOT EXISTS link_imports (
 CREATE INDEX IF NOT EXISTS ix_link_imports_show ON link_imports(show_id, id);
 CREATE INDEX IF NOT EXISTS ix_batches_show ON batches(show_id);
 CREATE INDEX IF NOT EXISTS ix_jobs_ep ON jobs(episode_id, run);
+CREATE INDEX IF NOT EXISTS ix_jobs_ep_run_status ON jobs(episode_id, run, status);
+CREATE INDEX IF NOT EXISTS ix_episodes_show_status ON episodes(show_id, status);
 CREATE INDEX IF NOT EXISTS ix_events_ep ON events(episode_id, id);
 CREATE INDEX IF NOT EXISTS ix_sessions_token ON sessions(token);
 CREATE INDEX IF NOT EXISTS ix_uploads_ep ON uploads(episode_id, id);
 """
+
+# Existing libraries get these on open (CREATE INDEX IF NOT EXISTS).
+EXTRA_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS ix_jobs_ep_run_status ON jobs(episode_id, run, status)",
+    "CREATE INDEX IF NOT EXISTS ix_episodes_show_status ON episodes(show_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_episodes_batch ON episodes(batch_id)",
+)
 
 # columns added after the first release (an existing library is upgraded in place, see DB._migrate)
 ADDED_COLUMNS = (("shows", "owner_id", "INTEGER REFERENCES users(id)"),
@@ -237,6 +246,8 @@ class DB:
         for table, col, decl in ADDED_COLUMNS:
             if col not in self._columns(table, conn):
                 self._run(conn, f"ALTER TABLE {table} ADD COLUMN {col} {_pg_schema(decl) if self.url else decl}")
+        for sql in EXTRA_INDEXES:
+            self._run(conn, sql)
         if not self.url:
             conn.commit()
 

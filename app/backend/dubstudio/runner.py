@@ -432,30 +432,38 @@ class Runner:
         rows = d.q("SELECT e.id, e.number, e.status, e.queued, s.code, s.name, s.owner_id FROM episodes e "
                    "JOIN shows s ON s.id=e.show_id WHERE e.status IN ('queued','processing') ORDER BY e.queued, e.id")
         active = set(self.active_episodes())
-        jobs_by = {}
+        jobs_by, agg_by = {}, {}
         if rows:
             ids = [r["id"] for r in rows]
             ph = ",".join("?" * len(ids))
-            runs = {r["episode_id"]: r["r"] for r in d.q(
-                f"SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) GROUP BY episode_id", ids)}
-            if runs:
-                for j in d.q(
-                        f"SELECT episode_id, run, step, status, progress, params, message FROM jobs "
-                        f"WHERE episode_id IN ({ph}) ORDER BY episode_id, ord", ids):
-                    if j["run"] != runs.get(j["episode_id"]):
-                        continue
-                    jobs_by.setdefault(j["episode_id"], []).append(j)
+            for r in d.q(
+                    f"SELECT j.episode_id, COUNT(*) AS steps, "
+                    f"SUM(CASE WHEN j.status IN ('done','skipped') THEN 1 ELSE 0 END) AS steps_done "
+                    f"FROM jobs j JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
+                    f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
+                    f"GROUP BY j.episode_id", ids):
+                agg_by[r["episode_id"]] = r
+            for j in d.q(
+                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message FROM jobs j "
+                    f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
+                    f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
+                    f"WHERE j.status IN ('running','needs_input','failed','waiting','blocked') "
+                    f"ORDER BY j.episode_id, j.ord", ids):
+                jobs_by.setdefault(j["episode_id"], []).append(j)
         out = []
         from .visits import live_for_jobs, display_status
         for r in rows:
             jobs = jobs_by.get(r["id"]) or []
             live = live_for_jobs(jobs)
-            done = sum(1 for j in jobs if j["status"] in ("done", "skipped"))
+            agg = agg_by.get(r["id"]) or {}
+            steps = int(agg.get("steps") or 0)
+            done = int(agg.get("steps_done") or 0)
+            msg = live["message"] or ""
             out.append({**r, "working": r["id"] in active, "step": live["step"],
-                        "step_label": live["label"], "step_message": live["message"],
+                        "step_label": live["label"], "step_message": msg[:400] if msg else live["message"],
                         "display_status": display_status(r["status"], jobs),
-                        "steps_done": done, "steps": len(jobs),
-                        "progress": round(done / len(jobs), 3) if jobs else 0})
+                        "steps_done": done, "steps": steps,
+                        "progress": round(done / steps, 3) if steps else 0})
         for i, e in enumerate([x for x in out if x["status"] == "queued"], start=1):
             e["position"] = i
         return {"max_active": self.max_active(), "working": [e for e in out if e["working"]],
