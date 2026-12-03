@@ -9,7 +9,7 @@ from .config import cfg, ROOT
 from .db import DB, now
 from .events import bus
 from .runner import Runner, drop_previous_render
-from . import auth, envfile, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, storage, subzoom, timeline as tlm
+from . import auth, busy as busy_mod, envfile, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, storage, subzoom, timeline as tlm
 from .pipeline import steps as pipeline_steps
 from .pipeline import decisions as dec
 
@@ -1979,10 +1979,8 @@ def _render_row(r):
 @app.get("/api/busy")
 def busy():
     """Steps running now (any episode): the editor shows "processing is running, preview may lag" while the GPU or
-    the processors are busy (a lip scan, Whisper, a render). Every account sees the same Mac is busy."""
-    rows = db().q("SELECT j.step, j.resource, e.number, s.code FROM jobs j JOIN episodes e ON e.id=j.episode_id "
-                  "JOIN shows s ON s.id=e.show_id WHERE j.status='running' AND j.resource IN ('cpu','gpu')")
-    return {"running": [{"step": r["step"], "episode": f"{r['code']} ep{r['number']}", "resource": r["resource"]} for r in rows]}
+    the processors are busy (a lip scan, Whisper, a render). Cached ~1s; the editor does not poll this on a timer."""
+    return busy_mod.running(db())
 
 
 @app.get("/api/renders")

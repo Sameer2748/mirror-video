@@ -908,6 +908,9 @@ class Runner:
     # ---------- one job ----------
     def _set(self, j, **vals):
         self.db.update("jobs", j["id"], **vals)
+        if "status" in vals:
+            from .busy import invalidate
+            invalidate()
         bus.publish("job", j["episode_id"], j["id"], store=False, step=j["step"],
                     **{k: v for k, v in vals.items() if k in ("status", "progress", "message", "item", "eta")})
 

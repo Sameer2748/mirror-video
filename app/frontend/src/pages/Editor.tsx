@@ -6,7 +6,7 @@
 // the 540-px preview copy once it exists. Render writes the timeline as the pipeline's edit list and runs render → check.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, SUB_STYLE_LABEL } from "../api";
+import { api, SUB_STYLE_LABEL, useLive } from "../api";
 import GenPanel, { GenClip } from "./GenPanel";
 import { BrandMark } from "../App";
 import ClipThumb from "../ClipThumb";
@@ -563,10 +563,22 @@ export default function Editor() {
   const [held, setHeld] = useState(false);
   // processing elsewhere (a lip scan, Whisper, a render) slows the preview: say so while it runs
   const [busyNow, setBusyNow] = useState<{ step: string; episode: string }[]>([]);
+  // One GET to seed the banner; job websocket events refresh it. No 5s poll (that 502'd the site).
   useEffect(() => {
-    const get = () => api.get<{ running: { step: string; episode: string }[] }>("/api/busy").then((r) => setBusyNow(r.running)).catch(() => {});
-    get(); const iv = window.setInterval(get, 5000); return () => clearInterval(iv);
+    let alive = true;
+    api.get<{ running: { step: string; episode: string }[] }>("/api/busy")
+      .then((r) => { if (alive) setBusyNow(r.running || []); }).catch(() => {});
+    return () => { alive = false; };
   }, []);
+  const busyTimer = useRef<number | undefined>(undefined);
+  useLive((e) => {
+    if (e.kind !== "job" || !e.data?.status) return;
+    window.clearTimeout(busyTimer.current);
+    busyTimer.current = window.setTimeout(() => {
+      api.get<{ running: { step: string; episode: string }[] }>("/api/busy")
+        .then((r) => setBusyNow(r.running || [])).catch(() => {});
+    }, 400);
+  });
   const act = useRef(0);                 // which player is visible
   const vClip = useRef<string[]>(["", ""]);   // clip id each player is parked on
   const lastFix = useRef(0);
