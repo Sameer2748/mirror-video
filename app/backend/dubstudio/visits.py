@@ -8,7 +8,7 @@ VISITS = (
     ("ingest", "Check files", ("ingest",)),
     ("lip", "Lip scan · 8 CPUs", ("lip_gpu", "lip_mesh", "lip_merge")),
     ("match", "Whisper → matching · one CPU",
-     ("mksrt_dub", "mksrt_src", "words_dub", "words_src", "sentences_src", "analyze", "merged",
+     ("mksrt_dub", "mksrt_src", "words_dub", "sentences_dub", "words_src", "sentences_src", "analyze", "merged",
       "proxy", "sharpness", "translate")),
     ("decisions", "Check matching", ("decisions",)),
     ("cut", "Sheet → library · one CPU",

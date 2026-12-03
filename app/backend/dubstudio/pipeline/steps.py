@@ -116,12 +116,16 @@ def plan(show, episode, assets):
     add("words_dub", [py, T("dubstitch.py"), "words", "--work", str(W), "--side", "dub", "--srt", dub_match, "--media",
                       assets["dub_audio"], "--lang", dl, "--models", M, "--clauses", C] + CL, [need_d],
         label=f"{D} sentence times", duration=dur_dub)
-    add("sentences_src", [py, str(PL / "claude_sentences.py"), "--work", str(W), "--out-json",
+    add("sentences_src", [py, str(PL / "claude_sentences.py"), "--work", str(W), "--side", "src", "--out-json",
                           str(W / "sentences_src.json"), "--out-srt", src_match], ["words_src"], ai=True,
         label="Source sentences (Sonnet from words)")
+    add("sentences_dub", [py, str(PL / "claude_sentences.py"), "--work", str(W), "--side", "dub", "--out-json",
+                          str(W / "sentences_dub.json"), "--out-srt", dub_match], ["words_dub"], ai=True,
+        label="Dub sentences (Sonnet; CJK/Indic only, Latin skipped)")
     add("analyze", [py, T("dubstitch.py"), "analyze", "--work", str(W), "--dub-srt", dub_match, "--dub-audio",
                     assets["dub_audio"], "--src-srt", src_match, "--src-video", assets["src_video"], "--models", M,
-                    "--clauses", C] + CL, ["words_src", "words_dub", "sentences_src"], label="Automatic matching")
+                    "--clauses", C] + CL, ["words_src", "words_dub", "sentences_src", "sentences_dub"],
+        label="Automatic matching")
     add("merged", fn="merged", needs=["analyze"], resource="none", label="Reading view (merged.txt)")
     add("decisions", fn="decisions_gate", needs=["merged"], resource="none", label="Check matching (decisions)")
     # The cut visit is one rented machine for the sheet through the shot library, and it also runs the

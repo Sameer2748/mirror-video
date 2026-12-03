@@ -1,7 +1,9 @@
-"""Rebuild source sentences from word-level times with Claude Sonnet (EP69-71 local flow).
+"""Rebuild sentences from word-level times with Claude Sonnet (EP69-71 local flow).
 
-Usage: claude_sentences.py --work W [--out-json PATH] [--out-srt PATH]
-Reads W/sentences_src.json (from `dubstitch words --side src`) and overwrites it plus the SRT.
+Usage: claude_sentences.py --work W [--side src|dub] [--out-json PATH] [--out-srt PATH]
+Default --side src: reads W/sentences_src.json (from `dubstitch words --side src`).
+--side dub: reads W/sentences_dub.json. Latin dubs that words_dub already split are left as-is
+(Japanese / CJK / danda need this; Italian/German/English dubs must not change).
 
 Claude makes every sentence. No time cap. Punctuation first (. ? ! … 。！？ ।), then
 unpunctuated paragraphs are split where the sentences actually end.
@@ -93,7 +95,22 @@ def needs_paragraph_split(tx, n_words):
     return False
 
 
-RULES = """You cut source-language word-level ASR into SENTENCES for a dubbing pipeline.
+# Kana, CJK, Hangul, and non-Latin sentence stops. Latin .!? is handled by words_dub already.
+_NONLATIN_SCRIPT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af。．｡！？।॥]")
+
+
+def script_needs_claude(doc):
+    """True when this side still has CJK/kana/Hangul or danda — Latin Word-split is enough otherwise."""
+    parts = [(s.get("text") or "") for s in doc.get("sentences") or []]
+    for w in (doc.get("words") or [])[:400]:
+        if isinstance(w, (list, tuple)) and len(w) >= 3:
+            parts.append(str(w[2]))
+        elif isinstance(w, dict):
+            parts.append(str(w.get("word") or w.get("text") or ""))
+    return bool(_NONLATIN_SCRIPT.search("".join(parts)))
+
+
+RULES = """You cut word-level ASR into SENTENCES for a dubbing pipeline (source or dub language).
 
 Every sentence you emit is used as one source card. Do not leave two real sentences in one card,
 and do not cut a sentence in the middle.
@@ -170,19 +187,24 @@ def fill_cover(spans, start, end, words):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
+    ap.add_argument("--side", choices=["src", "dub"], default="src")
     ap.add_argument("--out-json")
     ap.add_argument("--out-srt")
     args = ap.parse_args()
     W = Path(args.work)
-    OUT_JSON = Path(args.out_json) if args.out_json else W / "sentences_src.json"
+    OUT_JSON = Path(args.out_json) if args.out_json else W / f"sentences_{args.side}.json"
     orig = ai._req
     ai._req = lambda url, body=None, timeout=120: orig(url, body=body, timeout=max(timeout, 600))
     old = json.loads(OUT_JSON.read_text()) if OUT_JSON.is_file() else {"sentences": []}
+    if args.side == "dub" and not script_needs_claude(old):
+        print(f"sentences_dub: no CJK/Indic script, keep words_dub splits ({len(old.get('sentences') or [])} sentences)")
+        return 0
     words = flat_words(old)
     if len(words) < 8:
-        print(f"sentences_src: {len(words)} words, skip Claude rebuild")
+        print(f"sentences_{args.side}: {len(words)} words, skip Claude rebuild")
         return 0
-    OUT_SRT = Path(args.out_srt) if args.out_srt else Path(old.get("srt") or (W / "src_sentences.srt"))
+    default_srt = W / ("src_sentences.srt" if args.side == "src" else "dub_sentences.srt")
+    OUT_SRT = Path(args.out_srt) if args.out_srt else Path(old.get("srt") or default_srt)
     CHUNK, cost = 380, [0.0, 0, 0, 0]  # dollars, prompt tokens, completion tokens, calls
     got = []
     for start in range(0, len(words), CHUNK):
@@ -239,7 +261,7 @@ def main():
           f"median {sorted(durs)[len(durs)//2]:.1f}s max {max(durs):.1f}s "
           f"claude_cost ${cost[0]:.4f} in {cost[1]} out {cost[2]} calls {cost[3]}")
     usage_doc = dict(calls=cost[3], prompt_tokens=cost[1], completion_tokens=cost[2], cost=cost[0])
-    json.dump(usage_doc, open(W / "sentences_src_usage.json", "w"), indent=1)
+    json.dump(usage_doc, open(W / f"sentences_{args.side}_usage.json", "w"), indent=1)
     return 0
 
 

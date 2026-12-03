@@ -74,7 +74,7 @@ CHAIN_NAMES = {"all", "tail", "render", "render_tail"}
 # Lip scan stays parallel from ingest (8 CPUs). Stitch order is unchanged; these only share one rented box.
 # Visit B: sheet → library (face map is GPU, parallel after library). Then scene → fast trim on one CPU.
 # Visit C: render → check on one CPU (videos never hop back to Render).
-SCRIPT_CHAIN = ("mksrt_dub", "mksrt_src", "words_dub", "words_src", "sentences_src", "analyze", "merged",
+SCRIPT_CHAIN = ("mksrt_dub", "mksrt_src", "words_dub", "sentences_dub", "words_src", "sentences_src", "analyze", "merged",
                 "proxy", "sharpness", "translate")
 MATCH_CHAIN = SCRIPT_CHAIN
 CUT_CHAIN = ("sheet", "manifest", "lipsync", "groups", "library")
@@ -906,7 +906,7 @@ def heal_config_masters(show, ep, W, O):
 # Which earlier step writes each small file (used so tests with a half graph still start).
 FILE_PRODUCER = {
     "sentences_src.json": "sentences_src",
-    "sentences_dub.json": "words_dub",
+    "sentences_dub.json": "sentences_dub",
     "prep.json": "analyze",
     "config.json": "analyze",
     "lips_nets/ranges.json": "lip_gpu",
@@ -918,7 +918,7 @@ FILE_PRODUCER = {
 # Files a later step reads. Do not send / start that step until these exist (on this box or in R2).
 STEP_INPUT_FILES = {
     "match": (),
-    "analyze": ("sentences_src.json",),
+    "analyze": ("sentences_src.json", "sentences_dub.json"),
     "merged": ("prep.json",),
     "decisions": ("prep.json",),
     "translate": (CONFIG,),
@@ -931,8 +931,9 @@ STEP_INPUT_FILES = {
 }
 # Files the visit must bring back before we mark it done (so dependents do not start empty).
 STEP_OUTPUT_FILES = {
-    "match": ("prep.json", "sentences_src.json", CONFIG),
+    "match": ("prep.json", "sentences_src.json", "sentences_dub.json", CONFIG),
     "sentences_src": ("sentences_src.json",),
+    "sentences_dub": ("sentences_dub.json",),
     "words_dub": ("sentences_dub.json",),
     "analyze": ("prep.json", CONFIG),
     "merged": ("merged.txt",),

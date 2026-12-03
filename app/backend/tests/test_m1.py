@@ -233,7 +233,9 @@ def test_scene_edit_steps_in_the_order_of_docs06():
              "publish", "cleanup"]
     assert [n for n in names if n in order] == order and "fastfix" not in names
     assert "sentences_src" in names and names.index("sentences_src") < names.index("analyze")
-    assert {s["step"] for s in st if s.get("ai")} == {"sentences_src", "library", "facemap", "scene_edit", "qc"}
+    assert "sentences_dub" in names and names.index("words_dub") < names.index("sentences_dub") < names.index("analyze")
+    assert {s["step"] for s in st if s.get("ai")} == {
+        "sentences_src", "sentences_dub", "library", "facemap", "scene_edit", "qc"}
     assert by["facemap"]["cmd"][0] == "{fpy}" and by["facemap"]["resource"] == "gpu"
     assert by["facemap"]["needs"] == ["library", "lip_gpu"] and "--lips" in by["facemap"]["cmd"]
     tr = " ".join(by["transitions"]["cmd"])

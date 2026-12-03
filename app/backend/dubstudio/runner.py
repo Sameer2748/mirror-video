@@ -12,7 +12,8 @@ DONE = {"done", "skipped"}
 ACTIVE = {"running"}
 # Website-disk misses after R2-only fetch. Retry ourselves — do not ask for Process or a Retry click.
 WORK_RETRY_STEPS = {"translate", "merged", "sharpness", "decisions", "facemap", "analyze", "lip_mesh",
-                    "mksrt_src", "mksrt_dub", "proxy", "lip_gpu", "words_src", "words_dub", "sentences_src"}
+                    "mksrt_src", "mksrt_dub", "proxy", "lip_gpu", "words_src", "words_dub",
+                    "sentences_src", "sentences_dub"}
 WORK_RETRY_MARKERS = ("config.json", "prep.json", "_unpack_tars/", "matching files", "lips_nets",
                       "ranges.json", "previous step", "No space left", "claude_sentences.py",
                       "_dynamic.srt")
@@ -501,8 +502,9 @@ class Runner:
             j = self.db.one("SELECT * FROM jobs WHERE id=?", (jid,))
             s = by_step.get(j["step"]) if j else None
             if s:
-                self.db.update("jobs", jid, params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"],
-                                                    "duration": s["duration"], "ai": s.get("ai", False), "ctx": ctx})
+                self.db.update("jobs", jid, needs=s["needs"],
+                               params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"],
+                                       "duration": s["duration"], "ai": s.get("ai", False), "ctx": ctx})
 
     def retry(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -2540,13 +2542,35 @@ class Runner:
                 self._set(j, status="needs_input", message=msg)
             time.sleep(1.0)
 
+    def _insert_missing_plan_jobs(self, ep_id, run):
+        """A newer plan (e.g. sentences_dub) can be added to this run without Process from scratch."""
+        show, ep, assets = self.episode_context(ep_id)
+        ctx, plan = pipeline_steps.plan(show, ep, assets)
+        have = {j["step"] for j in self.db.q("SELECT step FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))}
+        added = []
+        for k, s in enumerate(plan):
+            if s["step"] in have:
+                continue
+            self.db.insert("jobs", episode_id=ep_id, run=run, step=s["step"], ord=k, status="waiting",
+                           needs=s["needs"], resource=s["resource"],
+                           params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"], "duration": s["duration"],
+                                   "ai": s.get("ai", False), "ctx": ctx},
+                           log_path=str(Path(ep["work_dir"]) / "logs" / f"run{run}_{k:02d}_{s['step']}.log"),
+                           created=now())
+            added.append(s["step"])
+        return added
+
     def rerun_from(self, ep_id, step):
         """Run `step` and every step after it again (in the latest run), e.g. render after an edit."""
         run = self.latest_run(ep_id)
+        self._insert_missing_plan_jobs(ep_id, run)
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
         by = {j["step"]: j for j in jobs}
         if step not in by:
             raise ValueError(f"this run has no step {step}")
+        self._refresh_params([j["id"] for j in jobs], ep_id)
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
+        by = {j["step"]: j for j in jobs}
         todo = {step}; grew = True
         while grew:
             grew = False
