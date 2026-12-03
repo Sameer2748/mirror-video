@@ -440,6 +440,45 @@ def test_a_big_file_already_in_the_work_folder_is_sent_on_its_own(tmp_path, monk
     assert "manifest.json" in res["_tar_names"]
 
 
+def test_cut_sends_prep_json_even_when_it_is_over_1mb(tmp_path, monkeypatch):
+    """Spanish ~300×300 sim matrices make prep.json bigger than SMALL. mkdec opens /work/prep.json by
+    directory, so leaving it out of the tar is FileNotFoundError on the rented box (TGSEEDESP EP1/EP2)."""
+    show, ep = _episode(tmp_path)
+    work = Path(ep["work_dir"])
+    (work / "prep.json").write_bytes(b"{" + b"0" * (cloud.SMALL + 8) + b"}")
+    (work / "decisions.json").write_text("{}")
+    (work / "clean.mp4").write_bytes(b"x" * (cloud.SMALL + 8))
+    bucket = tmp_path / "bucket"
+    notes = []
+
+    def fake_wait(ids, **kw):
+        got = tarfile.open(cloud_tar(bucket, "cut", "work_in"))
+        names = sorted(got.getnames())
+        got.close()
+        back = cloud_tar(bucket, "cut", "work_out")
+        back.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(back, "w:gz") as t:
+            pass
+        return {"job0": {"output": {"ok": True, "rc": 0, "seconds": 1, "sent": {}, "_tar_names": names}}}, {}
+
+    monkeypatch.setattr(cloud, "submit", lambda job, **kw: "job0")
+    monkeypatch.setattr(cloud, "wait", fake_wait)
+    monkeypatch.setattr(cloud.storage, "work_key", lambda s, e, rel: str(rel))
+    monkeypatch.setattr(cloud.storage, "presign", lambda key, *a, **k: f"https://r2/{key}")
+    monkeypatch.setattr(cloud.storage, "put_file", lambda p, key: (bucket / key).parent.mkdir(parents=True, exist_ok=True)
+                        or shutil.copy(p, bucket / key))
+    monkeypatch.setattr(cloud.storage, "download", lambda key, path, **kw: shutil.copy(bucket / key, path))
+
+    cfg = FakeCfg(tmp_path)
+    cmd = [cfg.pipeline_python, f"{cfg.scripts}/mkdec.py", str(work), str(work / "decisions.json")]
+    res = cloud.run_command({}, show, ep, "cut", cmd, cfg, log=notes.append)
+
+    assert "prep.json" in res["_tar_names"]
+    assert "decisions.json" in res["_tar_names"]
+    assert "clean.mp4" not in res["_tar_names"]
+    assert any("prep.json" in m and "required for cut" in m for m in notes)
+
+
 def test_a_script_in_the_input_folder_is_sent_even_though_it_is_small(tmp_path, monkeypatch):
     """Uploaded scripts live in work/input/, and that folder is left out of the work tar on purpose (the video
     is huge). The German SRT step then opens the .docx by the path it was given. A 40 KB script was neither in
@@ -1733,6 +1772,8 @@ def test_a_second_render_finds_the_source_video_when_config_still_names_work_inp
 
 
 def test_later_steps_require_previous_step_files():
+    assert "prep.json" in cloud.required_work_files("cut")
+    assert "prep.json" in cloud.required_work_files("sheet")
     assert "prep.json" in cloud.required_work_files("merged")
     assert "sentences_src.json" not in cloud.required_work_files("match")
     assert "sentences_src.json" in cloud.required_work_files("analyze")

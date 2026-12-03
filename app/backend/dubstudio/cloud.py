@@ -60,8 +60,9 @@ NEEDS_AI_KEY = {"facemap", "qc", "library", "scene_edit"}
 # step reads the previous step's multi-GB file, and the work folder records where it is. One step per rented
 # machine therefore does not work: the machine that runs `verify` is not the machine that ran `render`, and the
 # file would have to travel up and down -- gigabytes each way, per step. That chain belongs on ONE machine.
-# Measured, not assumed: the only work files over 1 MB in a finished episode are videos; everything else (the lip
-# scan's 42 range files, the meshes, the manifests) is a few kB and travels fine.
+# Videos stay out of the work tar. JSON is usually a few kB, but prep.json carries the full sim matrix
+# (~300×300 Spanish rows is already over 1 MB) and must still travel — mkdec opens /work/prep.json by
+# directory, not as a signed GET.
 #
 # Individual tail steps stay refused (`enabled_for` is False). They go together via `run_chain` when the owner
 # asks for them (`CLOUD_STEPS` includes `all`, `tail`, `render` or `render_tail`). `trans_plan`, dynamic cards
@@ -961,6 +962,37 @@ def required_work_files(name):
                 need.append(n)
         return need
     return extra
+
+
+def _work_tar_relpaths(W, name):
+    """Files packed into work_in. Under 1 MB, plus required JSON even when the sim matrix is bigger.
+
+    mkdec.py is `open(W+'/prep.json')` with `{work}` as the directory. `_send_large_work_files` only
+    tokenises paths that appear on the command line, so an oversized prep.json used to be neither in
+    the tar nor a GET (TGSEEDESP EP1/EP2: FileNotFoundError /work/prep.json). Videos still stay out."""
+    W = Path(W)
+    seen, out = set(), []
+    for p in W.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(W)
+        s = rel.as_posix()
+        if s == "input" or s.startswith("input/"):
+            continue
+        if p.stat().st_size <= SMALL:
+            out.append(rel)
+            seen.add(s)
+    for s in required_work_files(name):
+        if s in seen:
+            continue
+        p = W / s
+        if not p.is_file():
+            continue
+        if Path(s).suffix.lower() in WEBSITE_SKIP_EXT or s == "input" or s.startswith("input/"):
+            continue
+        out.append(Path(s))
+        seen.add(s)
+    return out
 
 
 def produced_work_files(name):
@@ -1975,9 +2007,13 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
         there.append((path, f"{WORKER['{FILES}']}/{token.strip('{}')}/{Path(path).name}"))
 
     work_in_key = out_in_key = None
-    # the work folder: the small files only (the big ones are either inputs, sent as links, or outputs we want back)
-    small = [p.relative_to(W) for p in W.rglob("*")
-             if p.is_file() and p.stat().st_size <= SMALL and not str(p.relative_to(W)).startswith("input/")]
+    # Small files, plus required JSON over 1 MB (prep.json sim matrix). Videos stay out of this tar.
+    small = _work_tar_relpaths(W, name)
+    oversized = [p for p in small if (W / p).is_file() and (W / p).stat().st_size > SMALL]
+    if oversized:
+        log("work tar also includes " + ", ".join(
+            f"{p.as_posix()} ({(W / p).stat().st_size} bytes)" for p in oversized)
+            + f" — required for {name}")
     if small:
         tar = _scratch_tar(W, ep, name, "work_in")
         try:
