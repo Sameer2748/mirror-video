@@ -763,6 +763,8 @@ def test_mkdec_job_ships_this_boxs_script_not_the_baked_image(tmp_path):
     out = cloud.point_mkdec_at_staged(cmd, work)
     staged = Path(out[1])
     assert staged == work / "_pipe" / "mkdec.py" and staged.is_file()
+    bundled = Path(__file__).resolve().parents[1] / "pipeline_tools" / "mkdec.py"
+    assert bundled.is_file(), "API image copies app/backend/pipeline_tools (Render has no repo-root pipeline_tools)"
     text = staged.read_text()
     assert "_cjk" in text and "join(kw.split())" in text
     assert out[2:] == [str(work), str(work / "spec.py")]
