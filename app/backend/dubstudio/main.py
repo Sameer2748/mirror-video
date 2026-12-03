@@ -1679,6 +1679,24 @@ def decisions_check(eid: int, body: dict = Body(...)):
     return dec.check_spec(w, body.get("spec") or "", cfg.pipeline_python, cfg.scripts, s["profile"]["labels"])
 
 
+@app.post("/api/episodes/{eid}/decisions/resolve")
+def decisions_resolve(eid: int):
+    """Join neighbouring shared-footage rows and mark far overlaps as dub repeats, then save spec.py."""
+    e = _get("episodes", eid)
+    w = Path(e["work_dir"])
+    show = _get("shows", e["show_id"])
+    if not (w / "prep.json").is_file():
+        try:
+            storage.fetch_work_files(show, e, force=True)
+        except Exception:
+            pass
+    if not (w / "prep.json").is_file() or not (w / "decisions.json").is_file():
+        raise HTTPException(409, "matching files are not on this box yet")
+    spec, joined, repeats = dec.resolve_overlaps(w)
+    runner().poke()
+    return {"joined": joined, "repeats": repeats, "overlaps_left": dec.overlap_pairs(w)}
+
+
 @app.post("/api/episodes/{eid}/decisions/join")
 def decisions_join(eid: int, body: dict = Body(...)):
     """Neighbouring rows that share source footage become groups: {"spec": text} -> new spec + what was joined,

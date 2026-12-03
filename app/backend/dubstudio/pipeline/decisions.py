@@ -1,6 +1,6 @@
 """Step 2 inputs without the editor UI (milestone 1): import a decisions.json or a spec.py (the skill's mkdec
 format), or accept the automatic matches (Case A rows confirmed, unmatched rows marked as gaps)."""
-import json
+import json, re
 from pathlib import Path
 
 
@@ -20,6 +20,7 @@ def accept_auto(work):
          "repeat": {}, "gap": {str(i): "no automatic match (accepted automatically in Dub Studio)" for i in unmatched},
          "unused_notes": {}}
     (Path(work) / "decisions.json").write_text(json.dumps(d, indent=1, ensure_ascii=False))
+    resolve_overlaps(work)
     return {"confirmed": len(case_a), "gaps": len(unmatched)}
 
 
@@ -298,6 +299,140 @@ def join_shared(work, spec_text, overlaps, max_span=3):
                            "reason": f"joined in Dub Studio: rows {lo}-{hi} share source footage. " + " | ".join(reasons)[:400]})
     D["groups"] = sorted(keep_groups + new_groups, key=lambda g: g["members"][0])
     return to_spec(p, D), [[g["members"][0], g["members"][-1]] for g in new_groups], left
+
+
+def _nrm(t):
+    return re.sub(r"\s+", " ", re.sub(r"[^\w ]", "", (t or "").lower())).strip()
+
+
+def _span_ms(p, D, i, seen=None):
+    """Source start/end ms this dub row would play, after decisions (and automatic matches).
+
+    Groups split the source window by dub duration, same as `dubstitch.py sheet`."""
+    seen = seen or set()
+    if i in seen:
+        return None
+    seen.add(i)
+    src = p.get("src") or []
+    dub = p.get("dub") or []
+    auto = p.get("auto") or {}
+
+    def window(a, b):
+        if a is None or b is None or a < 0 or b >= len(src):
+            return None
+        return int(src[a]["start_ms"]), int(src[b]["end_ms"])
+
+    span = lambda s: (s, s) if isinstance(s, int) else (int(s[0]), int(s[1]))
+    if str(i) in (D.get("gap") or {}):
+        return None
+    if str(i) in (D.get("repeat") or {}):
+        return _span_ms(p, D, int(D["repeat"][str(i)]), seen)
+    for g in D.get("groups") or []:
+        if i not in g["members"]:
+            continue
+        mem = g["members"]
+        a0, b0 = span(g["src"])
+        win = window(a0, b0)
+        if not win:
+            return None
+        durs = [max(1, int(dub[m]["end_ms"]) - int(dub[m]["start_ms"])) for m in mem]
+        tot = max(sum(durs), 1)
+        cur = float(win[0])
+        width = win[1] - win[0]
+        for m, du in zip(mem, durs):
+            s = cur
+            cur += width * du / tot
+            if m == i:
+                end = win[1] if m == mem[-1] else cur
+                return int(s), int(end)
+        return win
+    if str(i) in (D.get("assign") or {}):
+        a, b = span(D["assign"][str(i)]["src"])
+        return window(a, b)
+    if str(i) in auto and auto[str(i)].get("src") is not None:
+        a, b = span(auto[str(i)]["src"])
+        return window(a, b)
+    return None
+
+
+def overlap_pairs(work):
+    """Same test as `dubstitch.py sheet`: two dub rows playing overlapping source, outside documented repeats."""
+    w = Path(work)
+    p = json.loads((w / "prep.json").read_text())
+    D = json.loads((w / "decisions.json").read_text()) if (w / "decisions.json").is_file() else {
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}
+    wins = []
+    for i in range(len(p.get("dub") or [])):
+        wdw = _span_ms(p, D, i)
+        if wdw and wdw[1] > wdw[0]:
+            wins.append((i, wdw[0], wdw[1]))
+    allowed = {frozenset((int(a), int(b))) for a, b in (D.get("repeat") or {}).items()}
+    ov = []
+    for x in range(len(wins)):
+        for y in range(x + 1, len(wins)):
+            i, a0, a1 = wins[x]
+            j, b0, b1 = wins[y]
+            o = min(a1, b1) - max(a0, b0)
+            if o > 1 and frozenset((i, j)) not in allowed:
+                ov.append([i, j, o])
+    return ov
+
+
+def resolve_overlaps(work, spec=None, max_span=3):
+    """Join neighbouring shared-footage rows; far pairs become documented dub repeats so sheet can run.
+
+    AI matching only rewrites flagged rows. Automatic DP matches can still overlap (GODSEEDDEUS 114/118)."""
+    w = Path(work)
+    p = json.loads((w / "prep.json").read_text())
+    if spec is None:
+        if (w / "spec.py").is_file():
+            spec = (w / "spec.py").read_text()
+        elif (w / "decisions.json").is_file():
+            spec = to_spec(p, json.loads((w / "decisions.json").read_text()))
+        else:
+            return "", [], []
+    from_spec(w, spec)
+    joined, repeats = [], []
+    for _ in range(20):
+        ov = overlap_pairs(w)
+        if not ov:
+            break
+        near = [x for x in ov if abs(x[1] - x[0]) <= max_span]
+        far = [x for x in ov if abs(x[1] - x[0]) > max_span]
+        if near:
+            spec, jn, _ = join_shared(w, spec, near, max_span=max_span)
+            joined.extend(jn)
+            from_spec(w, spec)
+            continue
+        D = json.loads((w / "decisions.json").read_text())
+        added = False
+        for a, b, _ms in far:
+            later, earlier = max(a, b), min(a, b)
+            if str(later) in (D.get("gap") or {}):
+                continue
+            same = _nrm(p["dub"][later]["text"]) in _nrm(p["dub"][earlier]["text"])
+            if same and str(later) not in (D.get("repeat") or {}):
+                D["repeat"][str(later)] = earlier
+                repeats.append([later, earlier])
+                added = True
+            elif not same:
+                D["assign"].pop(str(later), None)
+                D["confirm"].pop(str(later), None)
+                for g in D.get("groups") or []:
+                    if later in g["members"]:
+                        g["members"] = [m for m in g["members"] if m != later]
+                D["groups"] = [g for g in D["groups"] if len(g.get("members") or []) >= 2]
+                D["gap"][str(later)] = (
+                    f"not found: its footage is also used by row {earlier} "
+                    "(too far to group; not a dub repeat)")
+                repeats.append([later, earlier])
+                added = True
+        if not added:
+            break
+        spec = to_spec(p, D, "# Step 2 decisions (shared footage joined, repeated, or gapped)")
+        from_spec(w, spec)
+    (w / "spec.py").write_text(spec)
+    return spec, joined, repeats
 
 
 def alternatives(prep, n=5, rows=None):

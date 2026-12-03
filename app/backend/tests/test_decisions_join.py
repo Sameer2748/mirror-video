@@ -62,6 +62,22 @@ def test_to_spec_round_trip(tmp_path):
     assert d1 == d2
 
 
+def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
+    w = tmp_path / "ov"; w.mkdir()
+    dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(8)]
+    src = [{"text": f"S{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 900} for i in range(8)]
+    auto = {str(i): {"src": i, "kind": "DP match"} for i in range(8)}
+    auto["2"] = {"src": 1, "kind": "DP match"}   # neighbour of 1, same footage -> group
+    auto["6"] = {"src": 1, "kind": "DP match"}   # far, different text -> gap (R only if the dub text repeats)
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    r = dec.accept_auto(w)
+    assert r == {"confirmed": 0, "gaps": 0}
+    D = json.loads((w / "decisions.json").read_text())
+    assert any(g["members"] == [1, 2] for g in D["groups"])
+    assert "6" in D["gap"] and "6" not in D["repeat"]
+    assert dec.overlap_pairs(w) == []
+
+
 def test_join_neighbours_and_leave_far_pairs(tmp_path):
     w = make_work(tmp_path)
     # row 1 assigned to S2, which row 2 (automatic) already shows -> one beat in two lines -> group 1-2 on S2;

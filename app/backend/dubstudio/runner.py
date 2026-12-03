@@ -2258,6 +2258,10 @@ class Runner:
                     miss = dec.missing(work)
             if miss == []:
                 self._write_spec(work)
+                try:
+                    dec.resolve_overlaps(work)
+                except Exception:
+                    pass
                 if cloud.stretch("cut"):
                     # mkdec checks the decisions. It runs as the first command of the cut visit, on the
                     # rented machine: this server does not have the pipeline scripts.

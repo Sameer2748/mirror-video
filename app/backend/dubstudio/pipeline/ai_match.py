@@ -716,6 +716,11 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
         (w / "spec_ai_failed.py").write_text(spec)
         raise ValueError("the AI's decisions do not pass the pipeline's check: " + "; ".join((chk.get("problems") or ["?"])[:3]))
     counts = dec.from_spec(w, spec)
+    spec, extra_join, extra_rep = dec.resolve_overlaps(w, spec)
+    r.setdefault("joined", []).extend(extra_join)
+    if extra_rep:
+        log(f"far overlapping footage resolved (repeat or gap): {extra_rep}")
+    counts = {k: len(v) for k, v in json.loads((w / "decisions.json").read_text()).items()}
     D = json.loads((w / "decisions.json").read_text())
     by_row = {x["row"]: x for x in r["proposals"]}
     not_found = sorted(int(k) for k in D["gap"])
