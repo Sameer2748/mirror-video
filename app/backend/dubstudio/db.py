@@ -6,7 +6,7 @@ and this module translates for Postgres (`?` -> `%s`, `INTEGER PRIMARY KEY` -> `
 PRECISION`, `INSERT … RETURNING id` instead of lastrowid). JSON columns stay TEXT on both, so a library can be
 dumped from one and loaded into the other.
 """
-import json, re, sqlite3, threading, time
+import json, os, re, sqlite3, threading, time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -126,34 +126,77 @@ def _pg_schema(sql):
 SETUP_LOCK = 0x64756273          # "dubs": the advisory lock two processes take turns on while setting up
 
 
+def _pg_connect(url):
+    import psycopg
+    from psycopg.rows import dict_row
+    return psycopg.connect(url, autocommit=True, row_factory=dict_row)
+
+
 class DB:
     def __init__(self, path):
         self.url = database_url()
         self.lock = threading.RLock()
         self.kind = "postgres" if self.url else "sqlite"
+        self.pool = None
+        self._local = threading.local()
+        self._sqlite = None
         if self.url:
-            import psycopg
-            from psycopg.rows import dict_row
             self.path = None
-            self.conn = psycopg.connect(self.url, autocommit=True, row_factory=dict_row)
-            # One at a time. `CREATE TABLE IF NOT EXISTS` is NOT atomic against another session doing the same:
-            # both look, both see nothing, both create, and the loser dies with "duplicate key value violates
-            # pg_type_typname_nsp_index". Render starts WEB_CONCURRENCY uvicorn processes, so this happened on the
-            # very first deploy -- and it would happen again with two replicas.
-            with self.lock, self.setup_lock():
-                self.conn.execute(_pg_schema(SCHEMA))
-                self._migrate()
+            # One connection used to serialize every API + runner query (P5: health 502).
+            # Postgres can take concurrent sessions; SQLite still uses the lock below.
+            self.pool = self._make_pool()
+            with self._session() as conn:
+                conn.execute("SELECT pg_advisory_lock(%s)", (SETUP_LOCK,))
+                try:
+                    conn.execute(_pg_schema(SCHEMA))
+                    self._migrate(conn)
+                finally:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (SETUP_LOCK,))
             return
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
-        self.conn.row_factory = sqlite3.Row
+        self._sqlite = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
+        self._sqlite.row_factory = sqlite3.Row
         with self.lock:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA foreign_keys=ON")
-            self.conn.executescript(SCHEMA)
-            self.conn.commit()
-        self._migrate()
+            self._sqlite.execute("PRAGMA journal_mode=WAL")
+            self._sqlite.execute("PRAGMA foreign_keys=ON")
+            self._sqlite.executescript(SCHEMA)
+            self._sqlite.commit()
+        with self._session() as conn:
+            self._migrate(conn)
+
+    @property
+    def conn(self):
+        """SQLite connection for backup APIs. Postgres is pooled; those callers skip when this is not sqlite3."""
+        return self._sqlite
+
+    def _make_pool(self):
+        try:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+        except ImportError:
+            return None
+        n = max(4, min(32, int(os.environ.get("DUBSTUDIO_PG_POOL", "16"))))
+        return ConnectionPool(
+            conninfo=self.url, min_size=1, max_size=n, open=True, timeout=10,
+            kwargs={"autocommit": True, "row_factory": dict_row})
+
+    @contextmanager
+    def _session(self):
+        """A connection for this call. Postgres: pool (or one connection per thread). SQLite: the locked file."""
+        if not self.url:
+            with self.lock:
+                yield self._sqlite
+            return
+        if self.pool is not None:
+            with self.pool.connection() as conn:
+                yield conn
+            return
+        conn = getattr(self._local, "conn", None)
+        if conn is None or conn.closed:
+            conn = _pg_connect(self.url)
+            self._local.conn = conn
+        yield conn
 
     @contextmanager
     def setup_lock(self):
@@ -162,40 +205,40 @@ class DB:
         if not self.url:
             yield
             return
-        self.conn.execute("SELECT pg_advisory_lock(%s)", (SETUP_LOCK,))
-        try:
-            yield
-        finally:
+        with self._session() as conn:
+            conn.execute("SELECT pg_advisory_lock(%s)", (SETUP_LOCK,))
             try:
-                self.conn.execute("SELECT pg_advisory_unlock(%s)", (SETUP_LOCK,))
-            except Exception:
-                pass
+                yield
+            finally:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (SETUP_LOCK,))
+                except Exception:
+                    pass
 
     # ---------- talking to either database ----------
     def _sql(self, sql):
         return sql.replace("?", "%s") if self.url else sql
 
-    def _run(self, sql, args=()):
-        """One statement, on either database. Returns the cursor."""
+    def _run(self, conn, sql, args=()):
+        """One statement on this connection. Returns the cursor."""
         if self.url:
-            return self.conn.execute(self._sql(sql), tuple(args))
-        return self.conn.execute(sql, tuple(args))
+            return conn.execute(self._sql(sql), tuple(args))
+        return conn.execute(sql, tuple(args))
 
-    def _columns(self, table):
+    def _columns(self, table, conn):
         if self.url:
-            rows = self.conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s",
-                                     (table,)).fetchall()
+            rows = conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s",
+                                (table,)).fetchall()
             return {r["column_name"] for r in rows}
-        return {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
-    def _migrate(self):
+    def _migrate(self, conn):
         """Add the columns a newer version needs to a database made by an older one."""
-        with self.lock:
-            for table, col, decl in ADDED_COLUMNS:
-                if col not in self._columns(table):
-                    self._run(f"ALTER TABLE {table} ADD COLUMN {col} {_pg_schema(decl) if self.url else decl}")
-            if not self.url:
-                self.conn.commit()
+        for table, col, decl in ADDED_COLUMNS:
+            if col not in self._columns(table, conn):
+                self._run(conn, f"ALTER TABLE {table} ADD COLUMN {col} {_pg_schema(decl) if self.url else decl}")
+        if not self.url:
+            conn.commit()
 
     @staticmethod
     def _out(row):
@@ -215,18 +258,18 @@ class DB:
         return json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
 
     def q(self, sql, args=()):
-        with self.lock:
-            return [self._out(r) for r in self._run(sql, args).fetchall()]
+        with self._session() as conn:
+            return [self._out(r) for r in self._run(conn, sql, args).fetchall()]
 
     def one(self, sql, args=()):
-        with self.lock:
-            return self._out(self._run(sql, args).fetchone())
+        with self._session() as conn:
+            return self._out(self._run(conn, sql, args).fetchone())
 
     def ex(self, sql, args=()):
-        with self.lock:
-            cur = self._run(sql, [self._in(a) for a in args])
+        with self._session() as conn:
+            cur = self._run(conn, sql, [self._in(a) for a in args])
             if not self.url:
-                self.conn.commit()
+                conn.commit()
                 return cur.lastrowid
             return None
 
@@ -236,10 +279,10 @@ class DB:
         sql = f"INSERT INTO {table} ({cols}) VALUES ({','.join('?' * len(vals))})"
         if not self.url:
             return self.ex(sql, list(vals.values()))
-        with self.lock:
-            row = self._run(sql + " RETURNING id", [self._in(v) for v in vals.values()]).fetchone()
+        with self._session() as conn:
+            row = self._run(conn, sql + " RETURNING id", [self._in(v) for v in vals.values()]).fetchone()
             if "id" in vals:        # an explicit id does not move Postgres' counter: keep it past the biggest id
-                self._run(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                self._run(conn, f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
                           f"(SELECT COALESCE(MAX(id), 1) FROM {table}))")
             return row["id"] if row else None
 
@@ -250,8 +293,18 @@ class DB:
         self.ex(f"UPDATE {table} SET {sets} WHERE id=?", [self._in(v) for v in vals.values()] + [id_])
 
     def close(self):
+        if self.pool is not None:
+            self.pool.close()
+            self.pool = None
+            return
         with self.lock:
-            self.conn.close()
+            if self._sqlite is not None:
+                self._sqlite.close()
+                self._sqlite = None
+            conn = getattr(self._local, "conn", None)
+            if conn is not None and not conn.closed:
+                conn.close()
+                self._local.conn = None
 
 
 def now():

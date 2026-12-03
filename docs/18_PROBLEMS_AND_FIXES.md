@@ -82,11 +82,11 @@ We are **not** building “3 giant processes.” Lip scan stays **8 pieces**.
 
 **Can.** Any long sync API (bulk queue, bulk sheet, packing many tars on the web worker).
 
-**Fix (coded).** `POST /api/queue/order` returns at once and reorders on a **background thread**. Health is not blocked by 135 updates.
+**Fix (coded).** `POST /api/queue/order` returns at once and reorders on a **background thread**. Health is not blocked by 135 updates. `/api/info` is async and does not touch the DB. Postgres uses a connection **pool** (not one locked connection). `/api/queue` loads jobs in two queries, not one per episode.
 
-**Helps.** Page dead while someone reorders the line.
+**Helps.** Page dead while someone reorders the line; 5s health ping while the factory is busy.
 
-**Does not.** RunPod queue length.
+**Does not.** Packing gzip tars on this same process (still GIL). RunPod queue length.
 
 ---
 

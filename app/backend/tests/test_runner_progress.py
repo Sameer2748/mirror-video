@@ -483,3 +483,37 @@ def test_tick_requeues_matching_wait_that_is_not_a_person(tmp_path, monkeypatch)
     r._recover_missing_work()
     j = db.one("SELECT status, attempt FROM jobs WHERE id=?", (jid,))
     assert j["status"] == "waiting" and j["attempt"] == 1
+
+
+def test_queue_view_loads_every_episode_jobs_in_two_queries(tmp_path, monkeypatch):
+    """GET /api/queue used one jobs query per row and held the process lock that long (P5)."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="IMTS", code="IMTSDEUS", folder=str(tmp_path), profile={})
+    ids = []
+    for n in range(3):
+        eid = db.insert("episodes", show_id=sid, number=n + 1, status="processing",
+                        work_dir=str(tmp_path / f"w{n}"), output_dir=str(tmp_path / f"o{n}"))
+        db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                  needs=[], resource="cpu", progress=0.5, params={"label": "Render"})
+        ids.append(eid)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    job_sql = []
+    orig_q, orig_one = db.q, db.one
+
+    def q(sql, args=()):
+        if " FROM jobs " in f" {sql} ":
+            job_sql.append(sql)
+        return orig_q(sql, args)
+
+    def one(sql, args=()):
+        if " FROM jobs " in f" {sql} ":
+            job_sql.append(sql)
+        return orig_one(sql, args)
+
+    db.q, db.one = q, one
+    view = r.queue_view(db)
+    assert {e["id"] for e in view["working"]} == set(ids)
+    assert view["waiting"] == []
+    assert len(job_sql) == 2

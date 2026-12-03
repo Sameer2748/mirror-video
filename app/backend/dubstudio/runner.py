@@ -429,14 +429,24 @@ class Runner:
         rows = d.q("SELECT e.id, e.number, e.status, e.queued, s.code, s.name, s.owner_id FROM episodes e "
                    "JOIN shows s ON s.id=e.show_id WHERE e.status IN ('queued','processing') ORDER BY e.queued, e.id")
         active = set(self.active_episodes())
+        jobs_by = {}
+        if rows:
+            ids = [r["id"] for r in rows]
+            ph = ",".join("?" * len(ids))
+            runs = {r["episode_id"]: r["r"] for r in d.q(
+                f"SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) GROUP BY episode_id", ids)}
+            if runs:
+                for j in d.q(
+                        f"SELECT episode_id, run, step, status, progress, params, message FROM jobs "
+                        f"WHERE episode_id IN ({ph}) ORDER BY episode_id, ord", ids):
+                    if j["run"] != runs.get(j["episode_id"]):
+                        continue
+                    jobs_by.setdefault(j["episode_id"], []).append(j)
         out = []
+        from .visits import live_for_jobs, display_status
         for r in rows:
-            run = self.latest_run(r["id"])
-            jobs = d.q("SELECT step, status, progress, params, message FROM jobs WHERE episode_id=? AND run=? ORDER BY ord",
-                       (r["id"], run)) if run else []
-            from .visits import live_for_jobs
+            jobs = jobs_by.get(r["id"]) or []
             live = live_for_jobs(jobs)
-            from .visits import display_status
             done = sum(1 for j in jobs if j["status"] in ("done", "skipped"))
             out.append({**r, "working": r["id"] in active, "step": live["step"],
                         "step_label": live["label"], "step_message": live["message"],

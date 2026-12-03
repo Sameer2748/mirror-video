@@ -37,7 +37,9 @@ def test_login_logout_and_me(env):
 def test_info_is_open_but_everything_else_is_not(env):
     c = env["client"]
     c.post("/api/auth/logout")
-    assert c.get("/api/info").status_code == 200                     # the launcher checks this before signing in
+    info = c.get("/api/info")
+    assert info.status_code == 200                     # the launcher checks this before signing in
+    assert info.json().get("ok") is True               # Render health: no DB, no disk walk
     for url in ("/api/shows", "/api/settings", "/api/renders", "/api/users", "/api/storage/status"):
         assert c.get(url).status_code == 401, url
 

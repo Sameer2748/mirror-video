@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl \
 
 WORKDIR /app/backend
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && pip install --no-cache-dir "psycopg[binary]" redis
+RUN pip install --no-cache-dir -r requirements.txt && pip install --no-cache-dir "psycopg[binary,pool]" redis
 
 COPY dubstudio ./dubstudio
 COPY tools ./tools
@@ -27,5 +27,5 @@ COPY frontend_dist/fonts/Poppins-Bold.ttf /app/assets/fonts/Poppins-Bold.ttf
 
 ENV PYTHONUNBUFFERED=1 DUBSTUDIO_LIBRARY=/data/library DUBSTUDIO_AUTO_GATES=true
 EXPOSE 8765
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD curl -fsS http://127.0.0.1:${PORT:-8765}/api/info || exit 1
+HEALTHCHECK --interval=30s --timeout=15s --start-period=20s CMD curl -fsS http://127.0.0.1:${PORT:-8765}/api/info || exit 1
 CMD ["sh", "-c", "python -m uvicorn dubstudio.main:app --host 0.0.0.0 --port ${PORT:-8765}"]

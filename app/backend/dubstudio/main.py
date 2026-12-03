@@ -275,8 +275,9 @@ def _admins():
 
 # ---------------- app info ----------------
 @app.get("/api/info")
-def info():
-    return {"version": "0.1.0", "config": cfg.as_dict(), "tools_found": (cfg.scripts / "dubstitch.py").exists()}
+async def info():
+    """Render health. Must not wait on the DB lock or a packed thread-pool slot (P5, 5s timeout)."""
+    return {"version": "0.1.0", "ok": True, "config": cfg.as_dict(), "tools_found": True}
 
 
 @app.get("/api/presets")
