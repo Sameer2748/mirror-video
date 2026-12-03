@@ -1,14 +1,12 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, Profile, Show, SUB_STYLE_LABEL } from "../api";
+import { LANGS, langLabel, langsFromProfile, profileLangs } from "../langs";
 import { ErrorBox, Picker, uploadFile } from "../ui";
 
 // The profile fields the editor sets here; everything else keeps the preset's value. Sentences, groups, max drift,
 // subtitle rows and the ending are the same for every show (owner, 2026-10-20) and are not set here.
 const FIELDS: { key: string; label: string; type: "text" | "number" | "bool" | "select"; options?: string[]; hint?: string }[] = [
-  { key: "dub_lang", label: "Dub language", type: "text", hint: "it or IT, fr or FR, de…" },
-  { key: "src_lang", label: "Source language", type: "text", hint: "fr or FR, en, de…" },
-  { key: "labels", label: "Labels (dub,source)", type: "text", hint: "used in file names, e.g. IT,US" },
   { key: "episode_offset", label: "Episode offset", type: "number", hint: "source episode = dub episode + this (MVS: 2)" },
   { key: "transitions", label: "Transitions", type: "select", options: ["auto", "manual"],
     hint: "automatic = a transition on every cut at Render (your own picks win); manual = only the cuts you give one in the editor" },
@@ -99,6 +97,35 @@ export default function NewShow() {
           <h3>3. Profile</h3>
           <div className="muted small-text" style={{ marginBottom: 10 }}>Always on for every show: the lip scan (our own scan of the source video). Matching keeps sentences whole; only a very long one (20 words or more) is split into clauses.</div>
           <div className="form grid2">
+            {(() => {
+              const { dub, src } = langsFromProfile(prof);
+              return (
+                <>
+                  <label>Dub language
+                    <select value={dub.id} onChange={(e) => {
+                      const next = LANGS.find((x) => x.id === e.target.value)!;
+                      setProf({ ...prof, ...profileLangs(next, src) });
+                    }}>
+                      {LANGS.map((o) => <option key={o.id} value={o.id}>{langLabel(o)}</option>)}
+                    </select>
+                    <span className="hint">Whisper + matching language. Initials are the file-name label.</span>
+                  </label>
+                  <label>Source language
+                    <select value={src.id} onChange={(e) => {
+                      const next = LANGS.find((x) => x.id === e.target.value)!;
+                      setProf({ ...prof, ...profileLangs(dub, next) });
+                    }}>
+                      {LANGS.map((o) => <option key={o.id} value={o.id}>{langLabel(o)}</option>)}
+                    </select>
+                    <span className="hint">Same list. English (United States) is Whisper en and file-name US.</span>
+                  </label>
+                  <label>Labels (dub,source)
+                    <input value={`${dub.id},${src.id}`} readOnly />
+                    <span className="hint">Set from the two language lists above (file names, sheet columns).</span>
+                  </label>
+                </>
+              );
+            })()}
             {FIELDS.map((f) => (
               <label key={f.key} className={f.type === "bool" ? "check" : ""}>
                 {f.type === "bool" ? (

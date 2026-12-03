@@ -25,6 +25,7 @@ def test_presets_and_show_crud(env):
     s2 = c.patch(f"/api/shows/{s['id']}", json={"profile": {"group_size": 6, "dub_lang": "IT", "src_lang": "FR"}}).json()
     assert s2["profile"]["group_size"] == 6 and s2["profile"]["clauses"] == 0   # stored; the run uses the fixed values
     assert s2["profile"]["dub_lang"] == "it" and s2["profile"]["src_lang"] == "fr"
+    assert s2["profile"]["labels"] == "IT,FR" and s2["profile"]["dub_label"] == "IT"
     assert len(c.get("/api/shows").json()) == 1
 
 
@@ -139,6 +140,18 @@ def test_uppercase_langs_become_whisper_codes():
     words_s = next(s for s in st if s["step"] == "words_src")["cmd"]
     assert words_d[words_d.index("--lang") + 1] == "it"
     assert words_s[words_s.index("--lang") + 1] == "fr"
+
+
+def test_labels_follow_dropdown_langs():
+    from dubstudio import presets
+    assert ("JA", "ja", "Japan") in presets.LANGS
+    assert presets.labels_from_langs("ja", "en") == "JA,US"
+    assert presets.labels_from_langs("fr", "en") == "FR,US"
+    assert presets.labels_from_langs("it", "en", "IT,UK") == "IT,UK"
+    assert presets.labels_from_langs("it", "fr", "IT,US") == "IT,FR"
+    p = presets.normalize_profile_langs({"dub_lang": "JA", "src_lang": "US"})
+    assert p["dub_lang"] == "ja" and p["src_lang"] == "en"
+    assert p["labels"] == "JA,US" and p["dub_label"] == "JA"
 
 
 def test_tolr_plan_has_lip_and_transitions(env):

@@ -1562,6 +1562,42 @@ def find_font(path, size):
     raise SystemExit("Poppins Bold not found. Download https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Bold.ttf "
                      "and pass --font /path/to/Poppins-Bold.ttf")
 
+_CJK_IN_SRT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uF900-\uFAFF]")
+# Poppins has no Japanese. Only used when the SRT itself is CJK; Italian/English/German stay Poppins.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+CJK_FONT_CANDIDATES = [
+    os.path.join(_HERE, "fonts", "NotoSansJP-Bold.otf"),
+    os.path.join(_HERE, "fonts", "NotoSansJP-Bold.ttf"),
+    os.path.join(_HERE, "..", "..", "assets", "fonts", "NotoSansJP-Bold.otf"),
+    "/opt/fonts/NotoSansJP-Bold.otf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKjp-Bold.otf",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+]
+
+
+def srt_needs_cjk_font(path):
+    try:
+        return bool(_CJK_IN_SRT.search(open(path, encoding="utf-8-sig").read()))
+    except Exception:
+        return False
+
+
+def find_cjk_font(size=38):
+    from PIL import ImageFont
+    cands = list(CJK_FONT_CANDIDATES)
+    cands[4:4] = glob.glob("/System/Library/Fonts/*Gothic*W6*") + glob.glob("/System/Library/Fonts/*Hiragino*")
+    for p in cands:
+        if not (p and os.path.exists(p)):
+            continue
+        try:
+            ImageFont.truetype(p, size)
+            return os.path.abspath(p)
+        except Exception:
+            continue
+    return None
+
 def detect_caption_box(video):
     """Median top/bottom row of the source's burned-in white caption box, or None if it has none."""
     import numpy as np
@@ -1623,6 +1659,11 @@ def cmd_subs(a):
     if os.path.abspath(a.out) in {os.path.abspath(p) for p in (video, cfg.get("video_out") or "", clean or "")}:
         raise SystemExit("--out must be a new file, not the clean master or the render")
     srt = a.srt or cfg["dub_srt"]
+    if srt_needs_cjk_font(srt):
+        cjk_font = find_cjk_font(a.box_size or a.size or 38)
+        if cjk_font:
+            a.font = cjk_font
+            print(f"subtitle font: CJK {os.path.basename(cjk_font)} (Poppins has no Japanese glyphs; Latin SRTs still use Poppins)")
     W, H, FPS = probe_video(video); total_f = round(probe_duration_ms(video) * FPS / 1000)
     # On the clean master the dub episode starts after the source opening: shift every card by it, and keep the
     # opening and ending free of any strip (they have no dub audio and no subtitles).

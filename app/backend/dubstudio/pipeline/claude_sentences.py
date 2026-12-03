@@ -3,8 +3,8 @@
 Usage: claude_sentences.py --work W [--out-json PATH] [--out-srt PATH]
 Reads W/sentences_src.json (from `dubstitch words --side src`) and overwrites it plus the SRT.
 
-Claude makes every sentence. No time cap. Punctuation first (. ? !), then unpunctuated
-paragraphs are split where the sentences actually end.
+Claude makes every sentence. No time cap. Punctuation first (. ? ! … 。！？ ।), then
+unpunctuated paragraphs are split where the sentences actually end.
 """
 import argparse, json, re, time
 from pathlib import Path
@@ -25,7 +25,9 @@ MODEL = "claude-sonnet-5-5"
 
 # Titles that end with a dot are not sentence ends.
 _ABBREV = re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Sr|Jr|vs|etc|Inc|Ltd|St)\s*\.\s*$", re.I)
-_END_PUNCT = re.compile(r'[.!?…]["»«“”’›‹\']*\s*$')
+# Latin + Japanese + Hindi sentence ends (fullwidth and danda).
+_SENT_PUNCT = r'[.!?…。．｡！？।॥]'
+_END_PUNCT = re.compile(_SENT_PUNCT + r'["»«“”’›‹\'」』】）)\]]*\s*$')
 
 
 def srt_t(ms):
@@ -53,12 +55,32 @@ def flat_words(doc):
     return out
 
 
+def join_tokens(tokens):
+    """Join ASR tokens: space between Latin words, no extra space between CJK/kana."""
+    out = ""
+    for w in tokens:
+        w = (w or "").strip()
+        if not w:
+            continue
+        if not out:
+            out = w
+            continue
+        a, b = out[-1], w[0]
+        if a.isspace() or b.isspace():
+            out += w
+        elif a.isascii() and a.isalnum() and b.isascii() and b.isalnum():
+            out += " " + w
+        else:
+            out += w
+    return out
+
+
 def needs_paragraph_split(tx, n_words):
     """True when this card may still be several sentences (Claude decides how to cut)."""
     t = (tx or "").strip()
     if n_words < 16:
         return False
-    marks = [m.start() for m in re.finditer(r'[.!?…]', t)]
+    marks = [m.start() for m in re.finditer(_SENT_PUNCT, t)]
     real = []
     for i in marks:
         if _ABBREV.search(t[:i + 1]):
@@ -78,16 +100,20 @@ and do not cut a sentence in the middle.
 
 How to split (in this order):
 
-1) Punctuation first. End a sentence at . ? ! … (quotes after the mark stay on that sentence).
+1) Punctuation first. End a sentence at . ? ! … and the same marks in other scripts:
+   Japanese/Chinese 。 ． ｡ ！ ？ ; Hindi/Devanagari । ॥ .
+   Quotes / 」』 after the mark stay on that sentence.
    Do NOT split titles/names: "Mrs." "Mr." "Ms." "Dr." plus the name that follows.
 
-2) Then unpunctuated paragraphs. If a stretch has no . ? ! but is clearly several sentences
-   (new speaker, a question then an answer, a new action), split where those sentences end.
-   Use the words and the pauses between them. No clock. No "aim N seconds".
+2) Then unpunctuated paragraphs. If a stretch has no sentence punctuation but is clearly
+   several sentences (new speaker, a question then an answer, a new action), split where
+   those sentences end. Use the words, the language, and the pauses between them.
+   No clock. No "aim N seconds". Japanese and Hindi are first-class: do not wait for a Latin period.
 
 3) One spoken turn = one sentence. Nothing extra from the next turn, nothing missing from this one.
 
 Keep word order. Every word index used exactly once, in order, no gaps.
+Do not rewrite wording. We rebuild each sentence from the tokens; your job is the cut points.
 """
 
 
@@ -98,8 +124,8 @@ def claude_spans(words, start, end, extra, cost):
         + extra
         + f"\nWord indexes {start} through {end - 1} inclusive. Cover EVERY index in that range.\n\n"
         + "\n".join(lines)
-        + '\n\nAnswer ONLY JSON:\n{"sentences":[{"w0":%d,"w1":%d,"text":"exact words joined with spaces"}]}\n'
-        "w0 inclusive, w1 exclusive." % (start, end)
+        + '\n\nAnswer ONLY JSON:\n{"sentences":[{"w0":%d,"w1":%d}]}\n'
+        "w0 inclusive, w1 exclusive. text is rebuilt from those indexes." % (start, end)
     )
     t0 = time.time()
     text, usage = ai.chat(prompt, model=MODEL, max_tokens=8000, reasoning={"effort": "medium"})
@@ -119,7 +145,7 @@ def claude_spans(words, start, end, extra, cost):
         a, b = int(s["w0"]), int(s["w1"])
         if b <= a or a < start or b > end:
             continue
-        out.append((a, b, s.get("text") or " ".join(w[2] for w in words[a:b])))
+        out.append((a, b, join_tokens(w[2] for w in words[a:b])))
     out.sort()
     return out
 
@@ -128,16 +154,16 @@ def fill_cover(spans, start, end, words):
     filled, cursor = [], start
     for a, b, tx in spans:
         if a > cursor:
-            filled.append((cursor, a, " ".join(w[2] for w in words[cursor:a])))
+            filled.append((cursor, a, join_tokens(w[2] for w in words[cursor:a])))
         if a < cursor:
             a = cursor
             if b <= a:
                 continue
-            tx = " ".join(w[2] for w in words[a:b])
+            tx = join_tokens(w[2] for w in words[a:b])
         filled.append((a, b, tx))
         cursor = b
     if cursor < end:
-        filled.append((cursor, end, " ".join(w[2] for w in words[cursor:end])))
+        filled.append((cursor, end, join_tokens(w[2] for w in words[cursor:end])))
     return filled
 
 
@@ -172,7 +198,8 @@ def main():
         print(f"unpunctuated paragraph words {a}-{b} ({b - a} tokens) → Claude", flush=True)
         parts = claude_spans(
             words, a, b,
-            "\nThis card has no usable . ? ! (or several sentences stuck together). "
+            "\nThis card has no usable sentence punctuation (. ? ! … 。！？ ।), "
+            "or several sentences stuck together. "
             "Split it into the real sentences inside it. Do not add or drop words.\n",
             cost,
         )
@@ -192,7 +219,7 @@ def main():
             srt_start_ms=round(chunk[0][0] * 1000), srt_end_ms=round(chunk[-1][1] * 1000),
             words=len(chunk), same=len(chunk), differently=0, not_heard=0,
             quote_share=0.0,
-            text_type="speech" if any(x in tx for x in ('"', "“", "?", "!")) else "narration",
+            text_type="speech" if any(x in tx for x in ('"', "“", "?", "!", "？", "！", "「")) else "narration",
         ))
     for x, y in zip(rows, rows[1:]):
         if y["start_ms"] < x["end_ms"]:

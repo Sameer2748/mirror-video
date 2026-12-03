@@ -773,6 +773,7 @@ def test_render_tail_job_ships_this_boxs_dubstitch_not_the_baked_image(tmp_path)
     assert "ffmpeg_err_is_truncated" in text and "clean master is the render" in text
     assert (work / "_pipe" / "pngsubs.py").is_file()
     assert (work / "_pipe" / "dynsubs.py").is_file()
+    assert (work / "_pipe" / "fonts" / "NotoSansJP-Bold.otf").is_file()
     assert out[2:] == ["render", "--work", str(work)]
 
 
@@ -983,6 +984,7 @@ def test_the_render_tail_is_one_job_with_every_command(tmp_path, monkeypatch):
         assert "/work" in joined
     assert (work / "_pipe" / "pngsubs.py").is_file()
     assert (work / "_pipe" / "dynsubs.py").is_file()
+    assert (work / "_pipe" / "fonts" / "NotoSansJP-Bold.otf").is_file()
     font_args = sent["jobs"]["steps"][2]["cmd"]
     assert any(a.startswith("/files/F") and a.endswith("Poppins-Bold.ttf") for a in font_args)
     assert any(a == "/out/dub.mp4" for a in font_args)

@@ -65,6 +65,7 @@ RUN mkdir -p /opt/dubstudio /opt/models /opt/scene /opt/app \
     && ls /opt/scene/pipeline | head -3
 
 COPY Poppins-Bold.ttf /opt/fonts/Poppins-Bold.ttf
+COPY NotoSansJP-Bold.otf /opt/fonts/NotoSansJP-Bold.otf
 RUN mkdir -p /usr/share/fonts/truetype/poppins \
     && cp /opt/fonts/Poppins-Bold.ttf /usr/share/fonts/truetype/poppins/ && fc-cache -f
 

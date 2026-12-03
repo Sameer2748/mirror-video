@@ -190,7 +190,16 @@ def load_localization_names(sheet_path: str, locale: str = "DE") -> list[str]:
 
 # ── Tokenising helpers ───────────────────────────────────────────────────────
 
-ALNUM_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]")
+# Latin (IT/FR/DE/…) plus Devanagari / kana / kanji / hangul so JP/HI tokens
+# are real words for align(), not punctuation-only empties.
+_LETTER_CLASS = (
+    r"0-9A-Za-zÀ-ÖØ-öø-ÿ"
+    r"\u0900-\u097F"
+    r"\u3040-\u30ff\u3400-\u9fff\uF900-\uFAFF"
+    r"\uac00-\ud7af"
+)
+ALNUM_RE = re.compile(rf"[{_LETTER_CLASS}]")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uF900-\uFAFF\uac00-\ud7af]")
 STAGE_TAG_RE_DEFAULT = [r"\[(VOA|SFX|MUSIC|FX|NOTE|DIRECTION|STAGE|AMBIENT)[^\]]*\]\s*(?:[SE]\b)?"]
 
 # Beyond the known-keyword bracket tags above, real scripts also use
@@ -382,11 +391,11 @@ def ordinal_stem(n: int) -> str | None:
 
 
 def norm(tok: str) -> str:
-    return re.sub(r"[^0-9A-Za-zÀ-ÖØ-öø-ÿ\-]", "", tok.lower())
+    return re.sub(rf"[^{_LETTER_CLASS}\-]", "", tok.lower())
 
 
 def compact(tok: str) -> str:
-    return re.sub(r"[^0-9A-Za-zÀ-ÖØ-öø-ÿ]", "", tok.lower())
+    return re.sub(rf"[^{_LETTER_CLASS}]", "", tok.lower())
 
 
 def numeral_matches_word(a_raw: str, b_raw: str) -> bool:
@@ -420,6 +429,63 @@ def merge_punct_only(words: list[str]) -> list[str]:
     return out
 
 
+def script_is_cjk(text: str) -> bool:
+    """True when the text is Japanese/Chinese/Korean written without spaces.
+    Space-separated European and Hindi scripts stay on the old .split() path."""
+    cjk = len(_CJK_RE.findall(text or ""))
+    if cjk < 12:
+        return False
+    return len((text or "").split()) * 4 < cjk
+
+
+def _split_mixed_token(part: str) -> list[str]:
+    """One whitespace token → CJK characters + kept Latin/digit runs (70歳 → 70, 歳)."""
+    tokens: list[str] = []
+    buf = ""
+    mode = None
+    for ch in part:
+        is_cjk = bool(_CJK_RE.match(ch))
+        is_lat = ch.isascii() and ch.isalnum()
+        if is_cjk:
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            tokens.append(ch)
+            mode = "cjk"
+        elif is_lat:
+            if mode == "cjk":
+                buf = ch
+                mode = "lat"
+            else:
+                buf += ch
+                mode = "lat"
+        else:
+            if buf:
+                buf += ch
+            elif tokens:
+                tokens[-1] += ch
+            else:
+                tokens.append(ch)
+            if mode is None:
+                mode = "punct"
+    if buf:
+        tokens.append(buf)
+    return [t for t in tokens if t]
+
+
+def tokenize_script_text(text: str, cjk: bool | None = None) -> list[str]:
+    """Word-split like today, unless this is a no-space CJK script."""
+    if cjk is None:
+        cjk = script_is_cjk(text)
+    parts = (text or "").split()
+    if not cjk:
+        return merge_punct_only(parts)
+    out: list[str] = []
+    for part in parts:
+        out.extend(_split_mixed_token(part))
+    return merge_punct_only(out)
+
+
 # ── Script / SRT extraction ──────────────────────────────────────────────────
 
 def extract_script_words(path: str | Path, stage_patterns: list[str] | None = None) -> list[str]:
@@ -447,7 +513,7 @@ def extract_script_words(path: str | Path, stage_patterns: list[str] | None = No
         full_text = strip_bracket_stage_tags(full_text, stage_patterns)
         full_text = strip_paren_stage_tags(full_text)
         full_text = REVERB_MARKER_RE.sub("", full_text)
-    return merge_punct_only(full_text.split())
+    return tokenize_script_text(full_text)
 
 
 def unspoken_script_chunk(words: list[str]) -> bool:
@@ -506,10 +572,14 @@ def merge_punct_only_srt(words: list[tuple[str, int]]) -> list[tuple[str, int]]:
     return out
 
 
-def build_srt_words(blocks: list[dict]) -> list[tuple[str, int]]:
+def build_srt_words(blocks: list[dict], cjk: bool | None = None) -> list[tuple[str, int]]:
+    blob = " ".join(b.get("text") or "" for b in blocks)
+    if cjk is None:
+        cjk = script_is_cjk(blob)
     words = []
     for bi, b in enumerate(blocks):
-        for w in b["text"].split():
+        pieces = tokenize_script_text(b["text"] or "", cjk=cjk) if cjk else (b["text"] or "").split()
+        for w in pieces:
             words.append((w, bi))
     return merge_punct_only_srt(words)
 
@@ -803,7 +873,15 @@ def align(srt_words, script_words, opts: AlignOptions, show_vocab: dict | None =
                 len(srt_chunk) == 1 and len(script_chunk) == 1
                 and numeral_matches_word(norm(srt_chunk[0][0]), norm(script_chunk[0]))
             )
+            # Kana/kanji have no Latin overlap, so "帝" vs "邸" scores ratio 0.
+            # SequenceMatcher already boxed a same-length swap from context.
+            cjk_char_swap = (
+                same_len and short and script_chunk
+                and all(_CJK_RE.search(w) for w, _ in srt_chunk)
+                and all(_CJK_RE.search(w) for w in script_chunk)
+            )
             if script_chunk and ((short and ratio > opts.short_ratio) or numeral_ok
+                                  or cjk_char_swap
                                   or (same_len and len(srt_chunk) <= opts.short_max
                                       and ratio > opts.same_len_ratio)):
                 if len(script_chunk) == 1 and len(srt_chunk) == 2:
@@ -1124,7 +1202,11 @@ def clean_episode(ep: int, script_path: str, srt_path: str, out_dir: Path, repor
     raw_blocks = parse_srt(srt_path)
     if not raw_blocks:
         raise ValueError("the SRT file has no subtitles in it (it is empty, or not a real .srt file)")
-    srt_words = build_srt_words(raw_blocks)
+    cjk = bool(script_words) and (
+        sum(1 for w in script_words if _CJK_RE.search(w) and len(compact(w)) <= 2)
+        > len(script_words) * 0.5
+    )
+    srt_words = build_srt_words(raw_blocks, cjk=cjk)
 
     log(f"aligning {len(srt_words)} audio words against {len(script_words)} script words")
     try:

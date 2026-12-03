@@ -32,10 +32,28 @@ def parse_srt(path):
         if text: cues.append({"s": ts(a), "e": ts(e.split()[0]), "text": text})
     return cues
 
+_CJK_CH = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uF900-\uFAFF]")
+
+
+def _tokens(text):
+    """Latin: words. Japanese (no spaces): characters, keeping Latin/digit runs together (70歳)."""
+    if _CJK_CH.search(text or ""):
+        return re.findall(r"[A-Za-z0-9$]+|.", text)
+    return (text or "").split()
+
+
+def _join(a, b):
+    if not a:
+        return b
+    if _CJK_CH.search(a[-1]) or _CJK_CH.search(b[:1] or ""):
+        return a + b
+    return a + " " + b
+
+
 def wrap(text, font, maxw, draw):
-    words, lines, cur = text.split(), [], ""
+    words, lines, cur = _tokens(text), [], ""
     for w in words:
-        t = (cur + " " + w).strip()
+        t = _join(cur, w)
         if draw.textlength(t, font=font) <= maxw or not cur: cur = t
         else: lines.append(cur); cur = w
     if cur: lines.append(cur)
@@ -104,7 +122,7 @@ def burn(video, srt, out, work, offset=0.0, chunk=60, max_seconds=140, font=None
     blank = W + "/png/blank.png"
     if not os.path.exists(blank): Image.new("RGBA", (FRAME, FRAME), (0, 0, 0, 0)).save(blank)
     for i, c in enumerate(cues):
-        p = f"{W}/png/cue_{i:04d}_{hashlib.md5((c['text'] + style).encode()).hexdigest()[:8]}.png"; c["png"] = p
+        p = f"{W}/png/cue_{i:04d}_{hashlib.md5((c['text'] + style + os.path.basename(font)).encode()).hexdigest()[:8]}.png"; c["png"] = p
         if not os.path.exists(p): stats.append(render_png(c["text"], p, font))
     # 2. concat timeline: blank between cues, each cue PNG for its exact SRT time (shifted by --offset), last file repeated
     lst, t = [], 0.0

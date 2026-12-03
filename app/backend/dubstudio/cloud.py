@@ -1521,6 +1521,13 @@ def stage_dubstitch(work):
         src = src_dir / name
         if src.is_file():
             shutil.copy2(src, dest_dir / name)
+    fonts = src_dir / "fonts"
+    if fonts.is_dir():
+        dest_fonts = dest_dir / "fonts"
+        dest_fonts.mkdir(exist_ok=True)
+        for f in fonts.iterdir():
+            if f.is_file() and f.suffix.lower() in (".otf", ".ttf", ".ttc"):
+                shutil.copy2(f, dest_fonts / f.name)
     return dest
 
 

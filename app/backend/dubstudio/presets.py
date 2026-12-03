@@ -61,6 +61,53 @@ def asr_lang(code, default="en"):
     return _ASR_ALIAS.get(s, s.split("-")[0]) or default
 
 
+# File-name initials (IT, US, JA) vs Whisper codes. English defaults to US (TDMB/HIH).
+# Dropdown on New show: `{asr} ({region})`. Labels = dub,source from these ids.
+LANGS = (
+    ("IT", "it", "Italy"),
+    ("US", "en", "United States"),
+    ("UK", "en", "United Kingdom"),
+    ("DE", "de", "Germany"),
+    ("FR", "fr", "France"),
+    ("JA", "ja", "Japan"),
+    ("ES", "es", "Spain"),
+    ("PT", "pt", "Portugal"),
+    ("BR", "pt", "Brazil"),
+    ("HI", "hi", "India"),
+    ("KO", "ko", "Korea"),
+    ("ZH", "zh", "China"),
+    ("AR", "ar", "Arabic"),
+    ("NL", "nl", "Netherlands"),
+    ("PL", "pl", "Poland"),
+    ("TR", "tr", "Turkey"),
+    ("RU", "ru", "Russia"),
+)
+_FILE_LABEL = {asr: lab for lab, asr, _ in LANGS if asr not in ("en", "pt")}
+_FILE_LABEL["en"] = "US"
+_FILE_LABEL["pt"] = "PT"
+_LANG_BY_ID = {lab: (asr, region) for lab, asr, region in LANGS}
+
+
+def file_label(code, default="US"):
+    """Whisper `ja` / `it` / `en` -> file-name `JA` / `IT` / `US`."""
+    asr = asr_lang(code, "")
+    if not asr:
+        return default
+    if asr.upper() in _LANG_BY_ID:
+        return asr.upper()
+    return _FILE_LABEL.get(asr, asr.upper()[:2] or default)
+
+
+def labels_from_langs(dub_lang, src_lang, labels=None):
+    """`ja` + `en` -> `JA,US`. Keep `IT,UK` when source is still English."""
+    d, s = asr_lang(dub_lang, "it"), asr_lang(src_lang, "en")
+    parts = [p.strip().upper() for p in str(labels or "").split(",") if p.strip()]
+    if len(parts) >= 2 and parts[0] in _LANG_BY_ID and parts[1] in _LANG_BY_ID:
+        if _LANG_BY_ID[parts[0]][0] == d and _LANG_BY_ID[parts[1]][0] == s:
+            return f"{parts[0]},{parts[1]}"
+    return f"{file_label(d, 'IT')},{file_label(s, 'US')}"
+
+
 def normalize_profile_langs(prof):
     """Keep file-name labels as typed; store Whisper languages in lowercase."""
     if not prof:
@@ -71,6 +118,17 @@ def normalize_profile_langs(prof):
         prof["src_lang"] = asr_lang(prof.get("src_lang"), "en")
     if "translate_to" in prof:
         prof["translate_to"] = asr_lang(prof.get("translate_to"), "en")
+    if "dub_lang" in prof or "src_lang" in prof or "labels" in prof:
+        dub = prof.get("dub_lang") or "it"
+        src = prof.get("src_lang") or "en"
+        prof["labels"] = labels_from_langs(dub, src, prof.get("labels"))
+        prof["dub_label"] = prof["labels"].split(",")[0]
+        # labels IT,UK -> src is still en
+        dlab, slab = prof["labels"].split(",")
+        if dlab in _LANG_BY_ID:
+            prof["dub_lang"] = _LANG_BY_ID[dlab][0]
+        if slab in _LANG_BY_ID:
+            prof["src_lang"] = _LANG_BY_ID[slab][0]
     return prof
 
 

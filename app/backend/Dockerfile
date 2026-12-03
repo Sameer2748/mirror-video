@@ -21,9 +21,12 @@ COPY pipeline_tools ./pipeline_tools
 COPY frontend_dist /app/frontend/dist
 
 # Poppins Bold is the house subtitle font. dynsrt / strip burns look it up here; the screens also ship a copy.
-RUN mkdir -p /usr/share/fonts/truetype/poppins /app/assets/fonts
+# Noto Sans JP is only used when the SRT itself is Japanese/CJK (Italian/English/German stay Poppins).
+RUN mkdir -p /usr/share/fonts/truetype/poppins /opt/fonts /app/assets/fonts
 COPY frontend_dist/fonts/Poppins-Bold.ttf /usr/share/fonts/truetype/poppins/Poppins-Bold.ttf
 COPY frontend_dist/fonts/Poppins-Bold.ttf /app/assets/fonts/Poppins-Bold.ttf
+COPY pipeline_tools/fonts/NotoSansJP-Bold.otf /opt/fonts/NotoSansJP-Bold.otf
+COPY pipeline_tools/fonts/NotoSansJP-Bold.otf /app/assets/fonts/NotoSansJP-Bold.otf
 
 ENV PYTHONUNBUFFERED=1 DUBSTUDIO_LIBRARY=/data/library DUBSTUDIO_AUTO_GATES=true
 EXPOSE 8765
