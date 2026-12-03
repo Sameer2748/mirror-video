@@ -239,6 +239,16 @@ def find_sibling_audio(srt):
             return stem + ext
     return None
 
+def should_auto_src_offset(lag, peak, other, end_s, media_s, max_lag=8.0):
+    """KOTU DE 154: same-length cut, SRT clearly late vs speech in SUBS.mp4 → shift, don't fail."""
+    clear = peak >= 1.5 * other
+    if not clear or abs(lag) <= 1.0 or abs(lag) > max_lag:
+        return False
+    if end_s > media_s + 1.0:
+        return False
+    return True
+
+
 def check_timing(cfg, a, say):
     """Measure and fix the source SRT offset; then verify BOTH SRTs line up with their media's speech."""
     src_off_ms = 0; how = "none needed"
@@ -257,6 +267,16 @@ def check_timing(cfg, a, say):
         say(f"TIMING CHECK {side.upper()}: subtitles vs speech in {os.path.basename(media)}: {lag:+.2f}s "
             f"(match {peak:.2f} vs {other:.2f}); last subtitle ends {end_s:.1f}s, media is {media_s:.1f}s")
         clear = peak >= 1.5 * other
+        if side == "src" and a.src_offset is None and should_auto_src_offset(lag, peak, other, end_s, media_s):
+            src_off_ms += int(round(lag * 1000))
+            how = f"auto from speech vs SRT in {os.path.basename(media)} ({lag:+.3f}s)"
+            cfg["src_offset_ms"] = src_off_ms; cfg["src_offset_how"] = how
+            cues = shift_cues(parse_srt(srt), src_off_ms)
+            lag, peak, other = subtitle_lag_s(cues, env)
+            end_s = cues[-1].end_ms / 1000 if cues else end_s
+            clear = peak >= 1.5 * other
+            say(f"SOURCE SRT OFFSET: {src_off_ms / 1000:+.3f}s ({how}); recheck {lag:+.2f}s "
+                f"(match {peak:.2f} vs {other:.2f})")
         if (abs(lag) > 1.0 and clear) or end_s > media_s + 1.0:
             flag = "--src-offset" if side == "src" else "a re-timed dub SRT"
             raise SystemExit(f"\n** {side.upper()} SRT IS NOT TIMED TO {media} **\n"
