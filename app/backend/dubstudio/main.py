@@ -2769,14 +2769,19 @@ def thumb(eid: int, ms: float, h: int = 120):
         pass
     h = max(60, min(h, 360))
     try:
-        p = tlm.thumb(work, str(src), ms, h)
+        p = tlm.thumb(work, str(src), ms, h, wait=False)
+    except tlm.ThumbBusy:
+        raise HTTPException(429, "busy", headers={**_THUMB_MISS, "Retry-After": "1"})
     except OSError as ex:
         if ex.errno != 28:
             raise
         # TAB EP52/53: segs_groups filled the 50 GB disk, so writing a jpg 500'd and the timeline went blank.
         storage.drop_render_scratch(work)
         storage.drop_render_scratch_tree(Path(work).parent)
-        p = tlm.thumb(work, str(src), ms, h)
+        try:
+            p = tlm.thumb(work, str(src), ms, h, wait=False)
+        except tlm.ThumbBusy:
+            raise HTTPException(429, "busy", headers={**_THUMB_MISS, "Retry-After": "1"})
     if not p and storage.configured():
         # TAB EP22: local 540p copy could not cut this frame; pull the R2 file once and try again.
         with _proxy_local:
@@ -2792,7 +2797,10 @@ def thumb(eid: int, ms: float, h: int = 120):
                 src = str(got) if got and Path(got).exists() else src
             elif _proxy_checked.get(work) and _proxy_checked[work][1]:
                 src = _proxy_checked[work][1]
-            p = tlm.thumb(work, str(src), ms, h)
+            try:
+                p = tlm.thumb(work, str(src), ms, h, wait=False)
+            except tlm.ThumbBusy:
+                raise HTTPException(429, "busy", headers={**_THUMB_MISS, "Retry-After": "1"})
     if not p:
         raise HTTPException(404, "no frame", headers=_THUMB_MISS)
     return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})

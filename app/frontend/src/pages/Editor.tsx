@@ -9,6 +9,8 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, SUB_STYLE_LABEL } from "../api";
 import GenPanel, { GenClip } from "./GenPanel";
 import { BrandMark } from "../App";
+import ClipThumb from "../ClipThumb";
+import { thumbTileCount } from "../thumbLoad";
 
 type Clip = { id: string; row: number | null; rows?: number[]; t0: number; t1: number; s0: number; s1: number; dub_text: string; src_text: string; note?: string; locked?: boolean; tin?: string; media?: string; broll?: boolean; zoom?: number; pan_x?: number; pan_y?: number; orig?: { t0: number; t1: number; s0: number; s1: number } };
 // the project bin: clips imported for this episode + the episode's own files
@@ -2088,14 +2090,13 @@ function TimelineView(p: {
 
   const thumbsFor = (c: Clip, w: number, laneH = H.v1) => {
     if (c.media) return null;                                       // an imported clip: no frames from the source video
-    const n = w < 16 ? 1 : clamp(Math.ceil(w / Math.max(laneH * 1.2, 40)), 1, 8);
+    const n = thumbTileCount(w, laneH, zoom);
     const s0 = c.s0 || 0, s1 = c.s1 || 0;
     const span = Math.max(s1 - s0, 1);
     return Array.from({ length: n }, (_, k) => {
       const raw = s0 + ((k + 0.5) / n) * span;
       const ms = clamp(Math.round(raw / 500) * 500, s0, Math.max(s0, s1 - 1));
-      return <img key={`${p.thumbRev}-${k}`} src={`/api/episodes/${p.eid}/thumb?ms=${ms}&h=80&r=${p.thumbRev}`} loading="lazy" alt="" draggable={false}
-        onError={(e) => { const el = e.currentTarget; el.onerror = null; el.remove(); }} />;
+      return <ClipThumb key={`${p.thumbRev}-${k}`} eid={p.eid} ms={ms} h={80} rev={p.thumbRev} />;
     });
   };
 

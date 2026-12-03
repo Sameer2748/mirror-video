@@ -1015,9 +1015,14 @@ def waveform(work, audio, per_s=50):
 
 
 _thumb_sem = threading.Semaphore(4)
+THUMB_SLOTS = 4
 
 
-def thumb(work, video, ms, height=120):
+class ThumbBusy(Exception):
+    """ffmpeg slots are full; the editor should retry (HTTP 429). Cached jpgs never hit this."""
+
+
+def thumb(work, video, ms, height=120, wait=True):
     """One small frame of the source video at `ms` (rounded to 0.1 s), cached as a jpg.
 
     Only a real local file is used. A signed URL / missing file used to launch ffmpeg on every
@@ -1044,7 +1049,9 @@ def thumb(work, video, ms, height=120):
     if not src or not src.is_file():
         fail.write_text("no local video")
         return None
-    with _thumb_sem:
+    if not _thumb_sem.acquire(blocking=wait):
+        raise ThumbBusy()
+    try:
         if p.exists():
             return p
         if fail.exists():
@@ -1066,3 +1073,5 @@ def thumb(work, video, ms, height=120):
             raise OSError(28, "No space left on device")
         fail.write_text((r.stderr or b"")[-200:].decode("utf-8", "replace"))
         return None
+    finally:
+        _thumb_sem.release()
