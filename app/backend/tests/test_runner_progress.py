@@ -297,6 +297,8 @@ def test_runner_starts_daily_disk_cleanup_once(tmp_path, monkeypatch):
     gate.set()
     r._cleanup_thread.join(2)
     assert len(seen) == 1
+    r._maybe_daily_cleanup()
+    assert len(seen) == 1   # 15 min cooldown: no second walk after the first finishes
 
 
 def test_library_warnings_are_not_the_last_line():

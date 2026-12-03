@@ -29,7 +29,7 @@ export default function ShowPage() {
   // progress changes arrive as events; reload the table at most every 2 s.
   // A sheet download does not emit those events, so the table also refreshes while one is in progress.
   const [tick, setTick] = useState(0);
-  useLive((e) => { if (e.kind === "job" || e.kind === "episode_status" || e.kind === "run_created") setTick((t) => t + 1); });
+  useLive((e) => { if (e.kind === "episode_status" || e.kind === "run_created") setTick((t) => t + 1); });
   useEffect(() => { if (!tick) return; const t = setTimeout(load, 2000); return () => clearTimeout(t); }, [tick, load]);
   const bringing = Object.values(imports).some((r) => r.status === "waiting" || r.status === "running");
   useEffect(() => {

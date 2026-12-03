@@ -258,11 +258,25 @@ def extract_json(text, key=None):
     raise ValueError("no JSON in model reply: " + text[:200])
 
 
-def key_info():
+_key_info_memo = (0.0, None)
+
+
+def key_info(ttl=60):
     """{spend, max_budget}: what the badge and the budget gate read, from whichever provider is in use.
 
     OpenRouter: this API key's all-time spend, never the daily reset. If the key only has a daily
-    cap, the ceiling is the account credit pot (that is what actually runs out)."""
+    cap, the ceiling is the account credit pot (that is what actually runs out). Cached a minute so
+    every open tab's /api/ai/status poll does not block the website on OpenRouter."""
+    global _key_info_memo
+    now_t = time.time()
+    if _key_info_memo[1] is not None and now_t - _key_info_memo[0] < ttl:
+        return _key_info_memo[1]
+    out = _key_info_uncached()
+    _key_info_memo = (now_t, out)
+    return out
+
+
+def _key_info_uncached():
     if provider() == "openrouter":
         k = (_req(_url("key"), timeout=30) or {}).get("data", {})
         spend = k.get("usage")

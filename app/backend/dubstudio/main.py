@@ -680,11 +680,13 @@ def _decorate_episodes(eps):
         f"SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) GROUP BY episode_id", ids)}
     jobs_by_ep = {}
     if runs:
+        # Latest run only, and no `params` (full cmd + ctx). KOTU's 150-ep list used to load every
+        # historical job and 502 Render's 5s health check whenever the show page refreshed.
         for j in db().q(
-                f"SELECT episode_id, run, step, status, progress, params, message FROM jobs "
-                f"WHERE episode_id IN ({ph}) ORDER BY episode_id, ord", ids):
-            if j["run"] != runs.get(j["episode_id"]):
-                continue
+                f"SELECT j.episode_id, j.run, j.step, j.status, j.progress, j.message FROM jobs j "
+                f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
+                f"GROUP BY episode_id) m ON j.episode_id = m.episode_id AND j.run = m.r "
+                f"ORDER BY j.episode_id, j.ord", ids):
             jobs_by_ep.setdefault(j["episode_id"], []).append(j)
     have_by_ep = {}
     for a in db().q(

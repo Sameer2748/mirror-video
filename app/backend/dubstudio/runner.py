@@ -161,6 +161,9 @@ class Runner:
         self.awake = None           # caffeinate while steps run (the Mac must not sleep mid-render)
         self._cleanup_busy = False
         self._cleanup_thread = None
+        self._cleanup_at = 0.0
+        # Even when the disk is under 20 GB, do not walk every done episode every 0.5s tick
+        # (that 502'd the site: parked-media + daily cleanup in a tight loop).
         self._file_wait_at = {}
         self._retried_producer = set()
 
@@ -681,13 +684,20 @@ class Runner:
         if self._cleanup_busy:
             return
         tight = False
+        free = 0
         try:
-            tight = shutil.disk_usage(cfg.library).free < storage.TIGHT_FREE
+            free = shutil.disk_usage(cfg.library).free
+            tight = free < storage.TIGHT_FREE
         except OSError:
             pass
+        # Under 5 GB: 1 minute between walks. Otherwise 15 minutes even if still tight.
+        cooldown = 60 if free and free < 5 * 10**9 else 15 * 60
+        if time.time() - self._cleanup_at < cooldown:
+            return
         if not tight and not storage.cleanup_due(cfg.library):
             return
         self._cleanup_busy = True
+        self._cleanup_at = time.time()
 
         def run():
             try:
