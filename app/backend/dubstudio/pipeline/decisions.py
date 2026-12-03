@@ -30,7 +30,7 @@ def from_spec(work, spec_text):
 
     def chk(lst, i, kw, lab):
         t = lst[i]["text"]
-        if kw.lower() not in t.lower():
+        if not keyword_in_row(kw, t):
             raise ValueError(f"{lab}{i} '{t}' lacks '{kw}'")
         return t[:30].strip()
 
@@ -182,9 +182,30 @@ def check_spec(work, spec_text, python, scripts, labels, timeout=180):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _is_cjk(text):
+    return any("\u3040" <= c <= "\u30ff" or "\u3400" <= c <= "\u9fff"
+               or "\uac00" <= c <= "\ud7af" or "\u0900" <= c <= "\u097f" for c in (text or ""))
+
+
+def keyword_in_row(kw, text):
+    """True when the spec keyword appears in the row. Latin is a substring; CJK also matches with spaces stripped.
+
+    HIH-JP-US EP1: spec had 'ゴ ー カ' (Whisper tokens) against 'ゴーカのウィルソン…'."""
+    kw, text = kw or "", text or ""
+    if kw.lower() in text.lower():
+        return True
+    if _is_cjk(kw) or _is_cjk(text):
+        return "".join(kw.split()).lower() in "".join(text.split()).lower()
+    return False
+
+
 def _kw(text, n=3):
-    w = text.split()
-    return " ".join(w[:n]) if w else text
+    t = text or ""
+    if _is_cjk(t):
+        compact = "".join(t.split())
+        return compact[:n] if compact else t
+    w = t.split()
+    return " ".join(w[:n]) if w else t
 
 
 def to_spec(p, D, header="# Step 2 decisions (Dub Studio)"):

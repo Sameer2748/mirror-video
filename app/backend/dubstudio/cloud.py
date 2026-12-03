@@ -1613,6 +1613,33 @@ def point_mksrt_at_staged(cmd, work):
     return out
 
 
+def stage_mkdec(work):
+    """Copy this box's mkdec.py. The rented image still requires spaced Latin words inside CJK text."""
+    here = Path(__file__).resolve()
+    candidates = [here.parents[1] / "pipeline_tools"]
+    if len(here.parents) > 3:
+        candidates.append(here.parents[3] / "pipeline_tools")
+    src = next((folder / "mkdec.py" for folder in candidates if (folder / "mkdec.py").is_file()), None)
+    if src is None:
+        raise FileNotFoundError("mkdec.py")
+    dest_dir = Path(work) / "_pipe"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "mkdec.py"
+    shutil.copy2(src, dest)
+    return dest
+
+
+def point_mkdec_at_staged(cmd, work):
+    script = stage_mkdec(work)
+    out = []
+    for c in cmd or []:
+        if str(c).endswith("mkdec.py"):
+            out.append(str(script))
+        else:
+            out.append(c)
+    return out
+
+
 def stage_sentences(work):
     """Copy claude_sentences.py and ai.py into W/_app so matching does not use /opt/scene/pipeline.
 
@@ -1970,6 +1997,10 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
         cmd = point_mksrt_at_staged(cmd, W)
         log("mksrt: this box's mksrt.py and srtclean.py travel with the job "
             "(the rented image pastes Word Count and ambience notes onto the dub SRT)")
+    if any(str(c).endswith("mkdec.py") for c in (cmd or [])):
+        cmd = point_mkdec_at_staged(cmd, W)
+        log("mkdec: this box's mkdec.py travels with the job "
+            "(the rented image treats spaced kana as a missing keyword)")
     if any(str(c).endswith("claude_sentences.py") for c in (cmd or [])):
         cmd = point_sentences_at_staged(cmd, W)
         log("sentences: this box's claude_sentences.py travels with the job "
@@ -2344,6 +2375,10 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
             staged = True
         if any(str(c).endswith("mksrt.py") for c in (cmd or [])):
             cmd = point_mksrt_at_staged(cmd, W)
+        if any(str(c).endswith("mkdec.py") for c in (cmd or [])):
+            cmd = point_mkdec_at_staged(cmd, W)
+            log("mkdec: this box's mkdec.py travels with the job "
+                "(the rented image treats spaced kana as a missing keyword)")
         if any(str(c).endswith("claude_sentences.py") for c in (cmd or [])):
             cmd = point_sentences_at_staged(cmd, W)
             log("sentences: this box's claude_sentences.py travels with the job "

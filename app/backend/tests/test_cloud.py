@@ -754,6 +754,20 @@ def test_facemap_job_ships_this_boxs_script_not_the_baked_image(tmp_path):
     assert out[2:] == ["--video", "/files/F0/ep.mp4", "--library", str(work / "broll_library.json")]
 
 
+def test_mkdec_job_ships_this_boxs_script_not_the_baked_image(tmp_path):
+    """The rented mkdec still asserts spaced kana inside unspaced Japanese. The cut takes THIS copy."""
+    work = tmp_path / "W"; work.mkdir()
+    baked = tmp_path / "opt/dubstudio/scripts/mkdec.py"
+    baked.parent.mkdir(parents=True); baked.write_text("# old image\n")
+    cmd = ["python", str(baked), str(work), str(work / "spec.py")]
+    out = cloud.point_mkdec_at_staged(cmd, work)
+    staged = Path(out[1])
+    assert staged == work / "_pipe" / "mkdec.py" and staged.is_file()
+    text = staged.read_text()
+    assert "_cjk" in text and "join(kw.split())" in text
+    assert out[2:] == [str(work), str(work / "spec.py")]
+
+
 def test_mksrt_job_ships_this_boxs_cleaner_not_the_baked_image(tmp_path):
     """The rented mksrt pastes a Word Count header onto the first line. The job takes THIS mksrt.py and srtclean.py."""
     work = tmp_path / "W"; work.mkdir()

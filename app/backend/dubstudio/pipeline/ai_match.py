@@ -127,8 +127,8 @@ def _context(p, cluster, case_a, nb=4, pad=4, answered=None):
 
 
 def _kw(text, n=3):
-    w = text.split()
-    return " ".join(w[:n]) if w else text
+    from .decisions import _kw as _kw_row
+    return _kw_row(text, n)
 
 
 def _valid_src(s, n):

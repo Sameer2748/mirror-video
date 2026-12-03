@@ -14,6 +14,44 @@ def make_work(tmp_path):
     return w
 
 
+def test_pipeline_mkdec_accepts_spaced_kana(tmp_path):
+    import subprocess, sys
+    from pathlib import Path as P
+    w = tmp_path / "mk"; w.mkdir()
+    (w / "prep.json").write_text(json.dumps({
+        "dub": [{"text": "ゴーカのウィルソン家の邸宅は、幅広い光に包まれていた。"}],
+        "src": [{"text": "The luxurious Wilson estate was brightly lit."}],
+    }))
+    (w / "spec.py").write_text('A(0,"ゴ ー カ",0,"luxurious","x")\n')
+    mk = P(__file__).resolve().parents[3] / "pipeline_tools" / "mkdec.py"
+    r = subprocess.run([sys.executable, str(mk), str(w), str(w / "spec.py")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    d = json.loads((w / "decisions.json").read_text())
+    assert d["assign"]["0"]["dub_prefix"].startswith("ゴーカ")
+
+
+def test_cjk_keyword_matches_without_whisper_spaces(tmp_path):
+    """Japanese spec keywords are Whisper tokens with spaces; the sentence is unspaced. Latin stays strict."""
+    w = tmp_path / "jp"; w.mkdir()
+    (w / "prep.json").write_text(json.dumps({
+        "dub": [{"text": "ゴーカのウィルソン家の邸宅は、幅広い光に包まれていた。"}],
+        "src": [{"text": "The luxurious Wilson estate was brightly lit."}],
+        "auto": {},
+    }))
+    spec = 'A(0,"ゴ ー カ",0,"luxurious","x")\n'
+    dec.from_spec(w, spec)
+    d = json.loads((w / "decisions.json").read_text())
+    assert d["assign"]["0"]["dub_prefix"].startswith("ゴーカ")
+    assert d["assign"]["0"]["src_prefix"].startswith("The luxurious")
+    try:
+        dec.from_spec(w, 'A(0,"Nope",0,"Hello","x")\n')
+        raise AssertionError("latin mismatch must still fail")
+    except ValueError as ex:
+        assert "lacks 'Nope'" in str(ex)
+    assert dec._kw("ゴーカのウィルソン家の邸宅は") == "ゴーカ"
+    assert dec._kw("The luxurious Wilson estate") == "The luxurious Wilson"
+
+
 def test_to_spec_round_trip(tmp_path):
     w = make_work(tmp_path)
     spec = ('G([(0,"Uno"),(1,"Quattro")],[0,1],"One","one beat")\nA(4,"Undici",4,"Eleven","x")\n'
