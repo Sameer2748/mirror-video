@@ -1019,6 +1019,26 @@ def ensure_work_for_cloud(show, ep, name, log=print):
         raise RuntimeError(
             f"cannot send {name}: missing {', '.join(missing)} (not on this box and not in the cloud work files). "
             "Retry this step after those files are in R2 — do not Process again")
+    if name == "cut":
+        prepare_cut_decisions(W, log=log)
+
+
+def prepare_cut_decisions(W, log=print):
+    """After R2 fetch, rewrite spec.py so mkdec cannot restore overlapping automatic matches.
+
+    GODSEEDDEUS 114/118: resolve ran on this box, then fetch_work_files put the old spec back,
+    mkdec rebuilt decisions.json with groups 0, and sheet saw the same shared-footage pairs."""
+    from .pipeline import decisions as dec
+    W = Path(W)
+    if not (W / "prep.json").is_file() or not (W / "decisions.json").is_file():
+        return
+    try:
+        spec, joined, extra = dec.resolve_overlaps(W)
+    except Exception as ex:
+        log(f"cut spec: left decisions as fetched ({ex})")
+        return
+    log(f"cut spec: joined {len(joined)} neighbour group(s), resolved {len(extra)} far overlap(s)")
+    return spec, joined, extra
 
 
 def tokenise(cmd, work_dir, out_dir, cfg, files=None):

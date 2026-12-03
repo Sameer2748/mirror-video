@@ -78,6 +78,28 @@ def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
     assert dec.overlap_pairs(w) == []
 
 
+def test_prepare_cut_rewrites_spec_after_old_r2_fetch(tmp_path):
+    """Retry used to fetch the old spec.py from R2 after resolve; mkdec then rebuilt groups 0."""
+    from dubstudio import cloud
+    w = tmp_path / "cut"; w.mkdir()
+    dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(4)]
+    src = [{"text": f"S{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 900} for i in range(4)]
+    auto = {str(i): {"src": i, "kind": "DP match"} for i in range(4)}
+    auto["2"] = {"src": 1, "kind": "DP match"}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps(
+        {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}))
+    (w / "spec.py").write_text("# stale spec from R2\n")
+    notes = []
+    cloud.prepare_cut_decisions(w, log=notes.append)
+    spec = (w / "spec.py").read_text()
+    assert "stale spec from R2" not in spec
+    assert "G([" in spec
+    D = json.loads((w / "decisions.json").read_text())
+    assert any(g["members"] == [1, 2] for g in D["groups"])
+    assert notes and "joined" in notes[-1]
+
+
 def test_join_neighbours_and_leave_far_pairs(tmp_path):
     w = make_work(tmp_path)
     # row 1 assigned to S2, which row 2 (automatic) already shows -> one beat in two lines -> group 1-2 on S2;
