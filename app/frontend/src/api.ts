@@ -65,6 +65,10 @@ export type User = {
   id: number | null; username: string; name?: string; email?: string | null; role: string; active?: number;
   created?: number; last_login?: number; shows?: number;
 };
+/** Render queue + Accounts screens: Manas only (live ADMIN_USERNAME). */
+export function isManas(user?: User | null) {
+  return (user?.username || "").toLowerCase() === "manas";
+}
 export type Upload = {
   id: number; episode_id: number; kind: string; name: string; path: string; key: string; size: number; sent: number;
   status: string; error?: string | null; created?: number; finished?: number;

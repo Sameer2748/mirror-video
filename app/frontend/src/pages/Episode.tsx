@@ -60,7 +60,6 @@ export default function EpisodePage() {
         <div className="callout">
           <div className="grow"><b>In the queue{ep.queue_position && ep.queue_position > 1 ? ` · ${ep.queue_position - 1} episode(s) ahead` : " · next"}.</b>{" "}
             <span className="muted">The machine is working on another episode. This one starts by itself, nothing else to do.</span></div>
-          <Link to="/renders" className="button small">See the queue</Link>
         </div>
       )}
       {ep.status === "review" && (

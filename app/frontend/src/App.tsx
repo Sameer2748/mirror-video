@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { api, auth, onSignedOut, Show, useLive, User } from "./api";
+import { Link, Navigate, NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { api, auth, isManas, onSignedOut, Show, useLive, User } from "./api";
 import Shows from "./pages/Shows";
 import NewShow from "./pages/NewShow";
 import ShowPage from "./pages/Show";
@@ -79,10 +79,10 @@ function WhoAmI({ me, onOut }: { me: User | null; onOut: () => void }) {
   if (!me) return null;
   return (
     <div className="who">
-      <Link to="/account" className="who-name" title={`Signed in as ${me.username}${me.role === "admin" ? " (owner)" : ""}`}>
+      <span className="who-name" title={`Signed in as ${me.username}${me.role === "admin" ? " (owner)" : ""}`}>
         <span className="who-dot">{(me.name || me.username).slice(0, 1).toUpperCase()}</span>
         <span className="grow">{me.name || me.username}</span>
-      </Link>
+      </span>
       <button className="small ghost" onClick={onOut}>Sign out</button>
     </div>
   );
@@ -91,21 +91,23 @@ function WhoAmI({ me, onOut }: { me: User | null; onOut: () => void }) {
 function Sidebar({ me, onOut }: { me: User | null; onOut: () => void }) {
   const [shows, setShows] = useState<Show[]>([]);
   const [active, setActive] = useState(0);
+  const manas = isManas(me);
   const load = () => {
     api.get<Show[]>("/api/shows").then(setShows).catch(() => {});
+    if (!manas) { setActive(0); return; }
     api.get<{ status: string }[]>("/api/renders?limit=20").then((r) => setActive(r.filter((x) => x.status === "running" || x.status === "waiting").length)).catch(() => {});
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [manas]); // eslint-disable-line react-hooks/exhaustive-deps
   useLive((e) => { if (e.kind === "episode_status") load(); });
   const { pathname } = useLocation();
-  useEffect(() => { load(); }, [pathname]);
+  useEffect(() => { load(); }, [pathname, manas]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <aside className="side">
       <Link to="/" className="brand"><BrandMark /><span>Mirror Video<small>review · edit · render</small></span></Link>
       <NavLink to="/" end className="nav-item">◫ All shows</NavLink>
       <NavLink to="/shows/new" className="nav-item">＋ New show</NavLink>
-      <NavLink to="/renders" className="nav-item">▤ Render queue{active ? <><span className="grow" /><span className="chip chip-blue" style={{ padding: "1px 7px" }}>{active}</span></> : null}</NavLink>
-      <NavLink to="/account" className="nav-item">◉ {me?.role === "admin" ? "Accounts" : "My account"}</NavLink>
+      {manas && <NavLink to="/renders" className="nav-item">▤ Render queue{active ? <><span className="grow" /><span className="chip chip-blue" style={{ padding: "1px 7px" }}>{active}</span></> : null}</NavLink>}
+      {manas && <NavLink to="/account" className="nav-item">◉ Accounts</NavLink>}
       <NavLink to="/settings" className="nav-item">⚙ Settings</NavLink>
       {shows.length > 0 && <div className="side-label">Shows</div>}
       <div className="side-shows">
@@ -155,8 +157,8 @@ export default function App() {
           <Routes>
             <Route path="/" element={<Shows />} />
             <Route path="/shows/new" element={<NewShow />} />
-            <Route path="/renders" element={<Renders />} />
-            <Route path="/account" element={<Accounts me={me} onMe={setMe} />} />
+            <Route path="/renders" element={isManas(me) ? <Renders /> : <Navigate to="/" replace />} />
+            <Route path="/account" element={isManas(me) ? <Accounts me={me} onMe={setMe} /> : <Navigate to="/" replace />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/shows/:sid" element={<ShowPage />} />
             <Route path="/shows/:sid/new-episode" element={<NewEpisode />} />
