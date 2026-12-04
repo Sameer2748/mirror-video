@@ -103,11 +103,29 @@ def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
     assert dec.overlap_pairs(w) == []
 
 
+def test_from_spec_clips_full_read_span_to_three_lines(tmp_path):
+    w = tmp_path / "clip"
+    w.mkdir()
+    dub = [{"text": "Penniless now"}]
+    src = [{"text": f"Line {i} word"} for i in range(20)]
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": {}}))
+    dec.from_spec(w, 'A(0,"Penniless",[0, 9],"Line","AI full read")\n')
+    d = json.loads((w / "decisions.json").read_text())
+    assert d["assign"]["0"]["src"] == [0, 2]
+
+
 def test_clip_src_span_keeps_later_source_for_later_rows():
     assert dec.clip_src_span(4) == 4
     assert dec.clip_src_span([10, 12]) == [10, 12]
-    assert dec.clip_src_span([0, 9]) == 0
+    assert dec.clip_src_span([0, 9]) == [0, 2]
+    assert dec.clip_src_span([134, 160]) == [134, 136]
     assert dec.clip_src_span([3, 3]) == 3
+
+
+def test_full_read_too_far_skips_penniless_row_jumping_to_the_password_scene():
+    assert dec.full_read_too_far((17, 17), [134, 160]) is True
+    assert dec.full_read_too_far((17, 17), [16, 18]) is False
+    assert dec.full_read_too_far((4, 4), 4) is False
 
 
 def test_too_many_gaps_blocks_a_mostly_gapped_episode(tmp_path):

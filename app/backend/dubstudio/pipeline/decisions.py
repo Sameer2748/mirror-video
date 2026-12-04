@@ -10,18 +10,38 @@ MAX_SRC_SPAN = 3
 MAX_GAP_SHARE = 0.35
 
 
-def clip_src_span(s, max_span=MAX_SRC_SPAN):
-    """Keep a source span short so later unused lines stay for later dub rows."""
+def src_lo_hi(s):
+    """Inclusive first/last source index, or (None, None)."""
     if isinstance(s, int):
+        return s, s
+    if isinstance(s, (list, tuple)) and len(s) >= 2:
+        try:
+            a, b = int(s[0]), int(s[-1])
+        except (TypeError, ValueError):
+            return None, None
+        return (a, b) if a <= b else (b, a)
+    return None, None
+
+
+def clip_src_span(s, max_span=MAX_SRC_SPAN):
+    """Keep a source span to at most max_span lines (HIH D18 S134–S160)."""
+    a, b = src_lo_hi(s)
+    if a is None:
         return s
-    if not (isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) for x in s)):
-        return s
-    a, b = s[0], s[1]
-    if a > b:
-        a, b = b, a
     if b - a + 1 > max_span:
-        return a
-    return [a, b] if a != b else a
+        b = a + max_span - 1
+    return a if a == b else [a, b]
+
+
+def full_read_too_far(cur, new_src, max_jump=3):
+    """True when a full-read assign jumps more than max_jump source lines from the current match."""
+    if not cur:
+        return False
+    n0, n1 = src_lo_hi(clip_src_span(new_src))
+    if n0 is None:
+        return False
+    c0, c1 = cur[0], cur[1]
+    return n0 > c1 + max_jump or n1 < c0 - max_jump
 
 
 def gap_counts(work):
@@ -104,9 +124,11 @@ def from_spec(work, spec_text):
 
     s0 = lambda s: s[0] if isinstance(s, list) else s
     def G(members, s, skw, why):
+        s = clip_src_span(s)
         D["groups"].append({"members": [m for m, _ in members], "dub_prefixes": [chk(dub, m, k, "DUB#") for m, k in members],
                             "src": s, "src_prefix": chk(src, s0(s), skw, "SRC#"), "reason": why})
     def A(i, kw, s, skw, why):
+        s = clip_src_span(s)
         D["assign"][str(i)] = {"dub_prefix": chk(dub, i, kw, "DUB#"), "src": s, "src_prefix": chk(src, s0(s), skw, "SRC#"),
                                "reason": why}
     def C(i, why): D["confirm"][str(i)] = why

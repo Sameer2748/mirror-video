@@ -464,6 +464,8 @@ def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, w
                     continue
                 if lo <= r <= hi and d.get("action") in ("assign", "group") and _valid_src(d.get("src"), ns):
                     d = dict(d, src=dec.clip_src_span(d.get("src")))
+                    if r in cur and dec.full_read_too_far(cur[r], d["src"]):
+                        continue
                     changes[r] = d
     dec_of, groups = _decided(p, D, set(case_a))
     applied = []
