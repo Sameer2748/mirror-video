@@ -10,11 +10,17 @@ import re
 PARTS = {"a": 1, "b": 2, "c": 3}
 REV = {1: "a", 2: "b", 3: "c"}
 MOD = 1000
-_LABEL = re.compile(r"^(\d+)([abc])?$", re.I)
+_LABEL = re.compile(r"^(\d+)(?:\.0+)?([abc])?$", re.I)
 
 
 def parse(raw):
-    """'179' / 179 / '179a' / '179A' -> stored int. Raises ValueError."""
+    """'179' / 179 / 181.0 / '179a' / '179A' -> stored int. Raises ValueError.
+
+    Excel number cells come through as 181.0; that is episode 181, not junk."""
+    if isinstance(raw, float):
+        if not raw.is_integer() or raw < 1:
+            raise ValueError(f"episode must be a whole number or a number plus a/b/c, not {raw!r}")
+        raw = int(raw)
     s = str(raw if raw is not None else "").strip().lower().replace(" ", "")
     m = _LABEL.fullmatch(s)
     if not m:

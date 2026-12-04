@@ -4,6 +4,9 @@ from dubstudio import epslot, presets
 def test_plain_and_parts():
     assert epslot.parse(179) == 179
     assert epslot.parse("179") == 179
+    assert epslot.parse(181.0) == 181
+    assert epslot.parse("181.0") == 181
+    assert epslot.parse("181.00") == 181
     assert epslot.parse("179a") == 179001
     assert epslot.parse("179B") == 179002
     assert epslot.parse(" 180c ") == 180003
@@ -34,7 +37,7 @@ def test_179_and_179a_are_different_slots():
 
 
 def test_reject_d_and_junk():
-    for bad in ("179d", "a179", "ep179", "179ab", "", "0", "0a"):
+    for bad in ("179d", "a179", "ep179", "179ab", "", "0", "0a", "181.5"):
         try:
             epslot.parse(bad)
         except ValueError:

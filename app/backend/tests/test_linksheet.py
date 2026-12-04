@@ -43,6 +43,17 @@ def test_header_titles_are_read_by_their_words(tmp_path):
         assert rows[0]["video"].endswith("/v") and rows[0]["audio"].endswith("/a") and rows[0]["script"].endswith("/s"), titles
 
 
+def test_sheet_accepts_excel_float_episode_181_dot_0(tmp_path):
+    url = "https://example.com/f"
+    p = tmp_path / "s.csv"
+    p.write_text(
+        f"Episode Number,Source Video,Audio,Script\n"
+        f"181.0,{url}/v,{url}/a,{url}/s\n",
+        encoding="utf-8")
+    rows = linksheet.parse_sheet(p)
+    assert [r["number"] for r in rows] == [181]
+
+
 def test_sheet_allows_179a_and_179b_as_separate_episodes(tmp_path):
     url = "https://example.com/f"
     p = tmp_path / "s.csv"
