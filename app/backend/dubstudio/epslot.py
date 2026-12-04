@@ -28,46 +28,52 @@ def parse(raw):
     return n * MOD + PARTS[p]
 
 
+def stored(n):
+    """Public '179a', file token '179A', or stored 179001 -> unique int."""
+    if isinstance(n, str) and not str(n).strip().isdigit():
+        return parse(n)
+    return int(n)
+
+
 def is_part(n):
     try:
-        n = int(n)
+        n = stored(n)
     except (TypeError, ValueError):
         return False
     return n >= MOD and (n % MOD) in REV
 
 
 def base(n):
-    n = int(n)
+    n = stored(n)
     return n // MOD if is_part(n) else n
 
 
 def part(n):
-    n = int(n)
+    n = stored(n)
     return REV.get(n % MOD, "") if is_part(n) else ""
 
 
 def label(n):
     """Folder / UI token: '179' or '179a'. Accepts stored int or public '179a'."""
-    if isinstance(n, str) and not str(n).strip().isdigit():
-        n = parse(n)
-    n = int(n)
+    n = stored(n)
     p = part(n)
     return f"{base(n)}{p}" if p else str(n)
 
 
 def public(n):
     """API `number`: int 179, or string '179a'."""
-    return label(n) if is_part(n) else int(n)
+    return label(n) if is_part(n) else stored(n)
 
 
 def file_n(n):
     """In output names: 179 or 179A."""
+    n = stored(n)
     p = part(n)
-    return f"{base(n)}{p.upper()}" if p else str(int(n))
+    return f"{base(n)}{p.upper()}" if p else str(n)
 
 
 def sort_key(n):
-    n = int(n)
+    n = stored(n)
     return (base(n), part(n) or "")
 
 

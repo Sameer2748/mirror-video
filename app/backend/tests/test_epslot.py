@@ -1,4 +1,4 @@
-from dubstudio import epslot
+from dubstudio import epslot, presets
 
 
 def test_plain_and_parts():
@@ -23,6 +23,9 @@ def test_public_keeps_int_for_plain():
 def test_file_n_uppercases_part():
     assert epslot.file_n(179) == "179"
     assert epslot.file_n(179001) == "179A"
+    assert epslot.file_n("179a") == "179A"
+    assert epslot.file_n("179A") == "179A"
+    assert epslot.stored("179A") == 179001
 
 
 def test_179_and_179a_are_different_slots():
@@ -37,6 +40,15 @@ def test_reject_d_and_junk():
         except ValueError:
             continue
         raise SystemExit(f"should reject {bad!r}")
+
+
+def test_output_names_accept_179A_token():
+    prof = presets.preset("NEW")
+    got = presets.names("GODSEEDDEUS", "179A", prof)
+    assert "EP179A" in got["clean"]
+    assert "179001" not in got["clean"]
+    again = presets.names("GODSEEDDEUS", 179001, prof)
+    assert got["clean"] == again["clean"]
 
 
 def test_sort_order():

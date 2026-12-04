@@ -54,7 +54,9 @@ def lang_from_path(path, show_folder):
 def scan_episode(show_folder, number, profile):
     """Candidates per kind for one episode. Source files use number + episode_offset."""
     folder = Path(show_folder)
-    dub_n, src_n = int(number), int(number) + int(profile.get("episode_offset", 0))
+    from . import epslot
+    dub_n = epslot.base(number)
+    src_n = dub_n + int(profile.get("episode_offset", 0))
     from . import presets
     dl, sl = presets.asr_lang(profile["dub_lang"], "it"), presets.asr_lang(profile["src_lang"], "en")
     found = {k: [] for k in ("src_video", "dub_audio", "dub_srt", "src_srt", "dub_script", "src_script", "names_csv")}

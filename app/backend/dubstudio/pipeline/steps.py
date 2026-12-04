@@ -49,7 +49,7 @@ def plan(show, episode, assets):
     from dubstudio import epslot
     prof = show["profile"]; code = show["code"].upper(); N = epslot.file_n(episode["number"])
     W = Path(episode["work_dir"]); OUT = Path(episode["output_dir"])
-    names = presets.names(code, N, prof)
+    names = presets.names(code, episode["number"], prof)
     dl, sl = presets.asr_lang(prof["dub_lang"], "it"), presets.asr_lang(prof["src_lang"], "en")
     D = prof.get("dub_label") or prof["labels"].split(",")[0]
     S_lab = prof["labels"].split(",")[1]
