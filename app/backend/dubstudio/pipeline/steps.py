@@ -46,7 +46,8 @@ def srt_as_script(srt, out):
 
 def plan(show, episode, assets):
     """-> (context, [step dicts]). assets: {kind: path}."""
-    prof = show["profile"]; code = show["code"].upper(); N = episode["number"]
+    from dubstudio import epslot
+    prof = show["profile"]; code = show["code"].upper(); N = epslot.file_n(episode["number"])
     W = Path(episode["work_dir"]); OUT = Path(episode["output_dir"])
     names = presets.names(code, N, prof)
     dl, sl = presets.asr_lang(prof["dub_lang"], "it"), presets.asr_lang(prof["src_lang"], "en")

@@ -12,7 +12,7 @@ export default function ShowPage() {
   const [busy, setBusy] = useState("");
   const [renderNote, setRenderNote] = useState<string | null>(null);
   const [sheetNote, setSheetNote] = useState<string | null>(null);
-  const [imports, setImports] = useState<Record<number, LinkImport>>({});
+  const [imports, setImports] = useState<Record<string, LinkImport>>({});
   const sheetRef = useRef<HTMLInputElement>(null);
 
   const loadShow = useCallback(() => {
@@ -26,8 +26,8 @@ export default function ShowPage() {
   }, [sid]);
   const loadImports = useCallback(() => {
     api.get<LinkImport[]>(`/api/shows/${sid}/link-imports`).then((rows) => {
-      const byNumber: Record<number, LinkImport> = {};
-      for (const row of [...rows].reverse()) byNumber[row.number] = row;
+      const byNumber: Record<string, LinkImport> = {};
+      for (const row of [...rows].reverse()) byNumber[String(row.number)] = row;
       setImports(byNumber);
     }).catch(() => setImports({}));
   }, [sid]);
@@ -83,7 +83,7 @@ export default function ShowPage() {
   const p = show.profile || {};
   const inReview = (eps || []).filter((e) => e.status === "review").length;
 
-  async function renderReview(eid?: number, number?: number) {
+  async function renderReview(eid?: number, number?: number | string) {
     const one = eid != null;
     if (one && !confirm(`Render EP ${number} from its current timeline (no editor)?`)) return;
     if (!one && !confirm(`Render ${inReview} episode${inReview === 1 ? "" : "s"} waiting in review?\n\nEpisodes still processing are left alone. Only a black gap is skipped. Flags stay on the timeline so an editor can fix them later and render again.`)) return;
@@ -183,7 +183,7 @@ export default function ShowPage() {
           <thead><tr><th>Episode</th><th>Status</th><th>Now</th><th>Progress</th><th>Last change</th><th></th></tr></thead>
           <tbody>
             {eps.map((e) => {
-              const imp = imports[e.number];
+              const imp = imports[String(e.number)];
               const downloading = imp && (imp.status === "waiting" || imp.status === "running" || (imp.status === "failed" && e.status === "new"));
               return (
               <tr key={e.id} className="clickable" onClick={() => nav(`/episodes/${e.id}`)}>
@@ -242,7 +242,7 @@ const LIMITS: { key: string; label: string; hint: string; unit?: string }[] = [
   { key: "blur", label: "Soft picture: yellow under (share of usual)", hint: "default 0.25" },
 ];
 
-type LinkImport = { id: number; episode_id?: number; number: number; status: string; message?: string | null };
+type LinkImport = { id: number; episode_id?: number; number: number | string; status: string; message?: string | null };
 
 const DOWNLOAD_STATUS: Record<string, [string, string]> = {
   waiting: ["Waiting", "grey"],

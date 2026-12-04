@@ -170,13 +170,12 @@ def parse_sheet(path):
             raise ValueError(f"row {i} needs four columns: episode, source video, audio, script")
         raw_n = _cell(row[header["number"]])
         try:
-            number = int(float(raw_n))
-        except ValueError:
-            raise ValueError(f"row {i}: episode number must be a whole number, not {raw_n!r}")
-        if number < 1:
-            raise ValueError(f"row {i}: episode number must be 1 or more")
+            from . import epslot
+            number = epslot.parse(raw_n)
+        except ValueError as ex:
+            raise ValueError(f"row {i}: {ex}")
         if number in seen:
-            raise ValueError(f"episode {number} is in the sheet twice")
+            raise ValueError(f"episode {raw_n} is in the sheet twice")
         seen.add(number)
         item = {"number": number}
         for key, label in (("video", "source video"), ("audio", "audio"), ("script", "script")):

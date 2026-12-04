@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import envfile
+from . import envfile, epslot
 from .events import bus
 
 ALGO = "AWS4-HMAC-SHA256"
@@ -204,14 +204,15 @@ def public_mp4_url(code, number, filename, base=""):
     name = safe_name(filename)
     if not name.lower().endswith(".mp4"):
         raise ValueError("the public link is only for .mp4 files")
-    obj = _key("shows", code, f"ep{int(number)}", "out", name)
+    slot = epslot.label(number)
+    obj = _key("shows", code, f"ep{slot}", "out", name)
     pub = r2_public_origin()
     if pub:
         return f"{pub}/{obj.lstrip('/')}"
     origin = str(base or "").rstrip("/")
     if not origin:
         raise RuntimeError("set R2_PUBLIC_BASE or PUBLIC_URL so export links have a host")
-    return f"{origin}/media/{code}/ep{int(number)}/{name}"
+    return f"{origin}/media/{code}/ep{slot}/{name}"
 
 
 def _require():
@@ -515,7 +516,7 @@ def show_prefix(show):
 
 
 def episode_prefix(show, ep):
-    return _key("shows", show["code"], f"ep{ep['number']}")
+    return _key("shows", show["code"], f"ep{epslot.label(ep['number'])}")
 
 
 def input_key(show, ep, kind, filename):
@@ -861,7 +862,7 @@ def drop_cloud_work(show, ep, log=None):
         return 0
     n = 0
     try:
-        objects = listing(f"shows/{safe_name(show['code'])}/ep{ep['number']}/work", limit=1000)["objects"]
+        objects = listing(f"shows/{safe_name(show['code'])}/ep{epslot.label(ep['number'])}/work", limit=1000)["objects"]
     except Exception as ex:
         if log:
             log(f"could not clear previous work files in the cloud: {ex}")
@@ -897,7 +898,7 @@ def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False):
     prefix = f"{episode_prefix(show, ep)}/work/"
     got = 0
     try:
-        objects = listing(f"shows/{safe_name(show['code'])}/ep{ep['number']}/work", limit=1000)["objects"]
+        objects = listing(f"shows/{safe_name(show['code'])}/ep{epslot.label(ep['number'])}/work", limit=1000)["objects"]
     except Exception as ex:
         if log:
             log(f"could not look in the cloud for the work files: {ex}")

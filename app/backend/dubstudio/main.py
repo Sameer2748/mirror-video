@@ -9,7 +9,7 @@ from .config import cfg, ROOT
 from .db import DB, now
 from .events import bus
 from .runner import Runner, drop_previous_render
-from . import auth, busy as busy_mod, envfile, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, storage, subzoom, timeline as tlm
+from . import auth, busy as busy_mod, envfile, epslot, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, storage, subzoom, timeline as tlm
 from .pipeline import steps as pipeline_steps
 from .pipeline import decisions as dec
 
@@ -487,6 +487,9 @@ def _episode_full(eid):
             j["check_passed"] = res["passed"]
             j["check_lines"] = res["lines"] or runner().log_tail(j["log_path"], 15)
     e["show"] = _get("shows", e["show_id"])
+    from . import epslot
+    e["stored_number"] = int(e["number"])
+    e["number"] = epslot.public(e["stored_number"])
     out = Path(e["output_dir"] or "")
     e["output_existing"] = sorted(c.name for c in out.iterdir() if not c.name.startswith(".")) if e["output_dir"] and out.is_dir() else []
     if e["status"] == "queued":
@@ -638,9 +641,10 @@ def unused_in_folder(folder, start, end, exts):
 def _new_episode(request, show, n, batch_id=None, output_dir=None):
     """Create one episode row and pick up any files already in the show folder. Same path as a single New episode."""
     sid = show["id"]
+    from . import epslot
     if db().one("SELECT id FROM episodes WHERE show_id=? AND number=?", (sid, n)):
-        raise HTTPException(409, f"episode {n} exists")
-    out = Path(show["folder"]) / show["profile"].get("output_dir", "output/ep{N}").format(N=n)
+        raise HTTPException(409, f"episode {epslot.label(n)} exists")
+    out = Path(show["folder"]) / show["profile"].get("output_dir", "output/ep{N}").format(N=epslot.label(n))
     if (output_dir or "").strip():
         out = Path(output_dir.strip()).expanduser()
         if not out.is_absolute():
@@ -770,6 +774,12 @@ def _decorate_episodes(eps):
         have = have_by_ep.get(eid) or set()
         e["have"] = sorted(have)
         e["ready"] = "src_video" in have and "dub_audio" in have
+    from . import epslot
+    eps.sort(key=lambda e: epslot.sort_key(e.get("stored_number", e["number"])))
+    for e in eps:
+        if "stored_number" not in e:
+            e["stored_number"] = int(e["number"])
+        e["number"] = epslot.public(e["stored_number"])
     return eps
 
 
@@ -821,7 +831,10 @@ def list_episodes(sid: int):
 def create_episode(request: Request, sid: int, body: dict = Body(...)):
     s = _get("shows", sid)
     try:
-        n = int(body.get("number"))
+        from . import epslot
+        n = epslot.parse(body.get("number"))
+    except ValueError as ex:
+        raise HTTPException(400, str(ex))
     except Exception:
         raise HTTPException(400, "number is required")
     eid, found = _new_episode(request, s, n, output_dir=body.get("output_dir"))
@@ -1116,7 +1129,7 @@ def upload_link_sheet(request: Request, sid: int, file: UploadFile = File(...)):
     for row in rows:
         existing = db().one("SELECT * FROM episodes WHERE show_id=? AND number=?", (sid, row["number"]))
         if existing and existing["status"] in busy_status:
-            skipped.append({"number": row["number"], "reason": f"episode {row['number']} is already {existing['status']}"})
+            skipped.append({"number": epslot.public(row["number"]), "reason": f"episode {epslot.label(row['number'])} is already {existing['status']}"})
             continue
         if existing:
             eid = existing["id"]
@@ -1126,7 +1139,7 @@ def upload_link_sheet(request: Request, sid: int, file: UploadFile = File(...)):
         db().insert("link_imports", show_id=sid, episode_id=eid, number=row["number"],
                     src_url=row["video"], audio_url=row["audio"], script_url=row["script"],
                     status="waiting", message="waiting for the download slot", created=now())
-        queued.append({"number": row["number"], "episode_id": eid})
+        queued.append({"number": epslot.public(row["number"]), "episode_id": eid})
     runner().wake.set()
     return {"queued": queued, "skipped": skipped}
 
@@ -1134,8 +1147,9 @@ def upload_link_sheet(request: Request, sid: int, file: UploadFile = File(...)):
 @app.get("/api/shows/{sid}/link-imports")
 def list_link_imports(sid: int):
     _get("shows", sid)
-    return db().q("SELECT id, episode_id, number, status, message, created, started, finished "
-                  "FROM link_imports WHERE show_id=? ORDER BY id DESC LIMIT 100", (sid,))
+    return [epslot.expose(r) for r in db().q(
+        "SELECT id, episode_id, number, status, message, created, started, finished "
+        "FROM link_imports WHERE show_id=? ORDER BY id DESC LIMIT 100", (sid,))]
 
 
 @app.post("/api/shows/{sid}/link-imports/retry")
@@ -1267,18 +1281,23 @@ _PUBLIC_MP4 = re.compile(r"^[A-Za-z0-9._-]+\.mp4$", re.I)
 
 
 @app.api_route("/media/{code}/ep{n}/{name}", methods=["GET", "HEAD"])
-def public_mp4(code: str, n: int, name: str):
+def public_mp4(code: str, n: str, name: str):
     """Never-expiring public URL for a finished episode video. Path ends in .mp4. 302 to R2.
 
     Only objects under shows/<code>/ep<n>/out/ are served. Work files, inputs, and the database stay private."""
-    if n < 1 or not _PUBLIC_MP4.fullmatch(name):
+    from . import epslot
+    try:
+        stored = epslot.parse(n)
+    except ValueError:
+        raise HTTPException(404, "not found")
+    if stored < 1 or not _PUBLIC_MP4.fullmatch(name):
         raise HTTPException(404, "not found")
     if not storage.configured():
         raise HTTPException(409, "R2 storage is not set up")
     show = db().one("SELECT * FROM shows WHERE code=?", (code,))
     if not show:
         raise HTTPException(404, "not found")
-    key = storage.out_key(show, {"number": n}, name)
+    key = storage.out_key(show, {"number": stored}, name)
     if not storage.head(key):
         raise HTTPException(404, "not found")
     return RedirectResponse(storage.presign(key, seconds=3600), status_code=302)
@@ -2061,7 +2080,8 @@ def deliverables_zip(eid: int):
     ep = _get("episodes", eid)
     show = _get("shows", ep["show_id"])
     files = deliver.zip_members(deliver.deliverables(show, ep, None))
-    folder = f"{show['code']}_ep{ep['number']}"
+    from . import epslot
+    folder = f"{show['code']}_ep{epslot.label(ep['number'])}"
     temps = []
     fd, name = tempfile.mkstemp(suffix=".zip")
     os.close(fd)
@@ -2503,7 +2523,7 @@ def _input_in_cloud(show, ep, asset, kind):
     if storage.head(key):
         return key
     try:
-        found = storage.listing(f"shows/{storage.safe_name(show['code'])}/ep{ep['number']}/input/{kind}",
+        found = storage.listing(f"shows/{storage.safe_name(show['code'])}/ep{epslot.label(ep['number'])}/input/{kind}",
                                 limit=5)["objects"]
     except Exception:
         return None

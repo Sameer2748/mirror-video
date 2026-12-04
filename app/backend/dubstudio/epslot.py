@@ -1,0 +1,83 @@
+"""Episode ids: 179 stays 179. 179a / 179b / 179c are extra slots for the same story
+on a second or third source video (God Seed split US files).
+
+Stored as integers so UNIQUE(show_id, number) stays. 179a -> 179001, 179b -> 179002,
+179c -> 179003. Real episode numbers 1001/2002/3003 would clash; shows in this app
+do not use those.
+"""
+import re
+
+PARTS = {"a": 1, "b": 2, "c": 3}
+REV = {1: "a", 2: "b", 3: "c"}
+MOD = 1000
+_LABEL = re.compile(r"^(\d+)([abc])?$", re.I)
+
+
+def parse(raw):
+    """'179' / 179 / '179a' / '179A' -> stored int. Raises ValueError."""
+    s = str(raw if raw is not None else "").strip().lower().replace(" ", "")
+    m = _LABEL.fullmatch(s)
+    if not m:
+        raise ValueError(f"episode must be a whole number or a number plus a/b/c, not {raw!r}")
+    n = int(m.group(1))
+    if n < 1:
+        raise ValueError("episode number must be 1 or more")
+    p = (m.group(2) or "").lower()
+    if not p:
+        return n
+    return n * MOD + PARTS[p]
+
+
+def is_part(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return False
+    return n >= MOD and (n % MOD) in REV
+
+
+def base(n):
+    n = int(n)
+    return n // MOD if is_part(n) else n
+
+
+def part(n):
+    n = int(n)
+    return REV.get(n % MOD, "") if is_part(n) else ""
+
+
+def label(n):
+    """Folder / UI token: '179' or '179a'. Accepts stored int or public '179a'."""
+    if isinstance(n, str) and not str(n).strip().isdigit():
+        n = parse(n)
+    n = int(n)
+    p = part(n)
+    return f"{base(n)}{p}" if p else str(n)
+
+
+def public(n):
+    """API `number`: int 179, or string '179a'."""
+    return label(n) if is_part(n) else int(n)
+
+
+def file_n(n):
+    """In output names: 179 or 179A."""
+    p = part(n)
+    return f"{base(n)}{p.upper()}" if p else str(int(n))
+
+
+def sort_key(n):
+    n = int(n)
+    return (base(n), part(n) or "")
+
+
+def expose(row):
+    """Copy a dict and set number to the public label. Keeps stored_number."""
+    if not row:
+        return row
+    out = dict(row)
+    stored = out.get("number")
+    if stored is not None:
+        out["stored_number"] = int(stored)
+        out["number"] = public(stored)
+    return out

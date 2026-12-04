@@ -100,9 +100,9 @@ export function matchFolder(files: File[], exts: string[], nums?: Iterable<numbe
 }
 
 /** Only the episode numbers the user typed (e.g. 32–33). Extra 31.mp4 / 34.mp4 stay on disk. */
-export function keepRange<T>(map: Map<number, T>, nums: Iterable<number>): Map<number, T> {
-  const want = new Set(nums);
-  return new Map([...map].filter(([n]) => want.has(n)));
+export function keepRange<T>(map: Map<number, T>, nums: Iterable<number | string>): Map<number, T> {
+  const want = new Set([...nums].map((n) => Number(n)));
+  return new Map([...map].filter(([n]) => want.has(Number(n))));
 }
 
 export function folderUse(files: File[], exts: string[], nums: number[]): { used: number; skipped: number } {

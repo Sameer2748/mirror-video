@@ -16,7 +16,7 @@ export type Job = {
   log_path?: string; check_passed?: boolean; check_lines?: string[];
 };
 export type Episode = {
-  id: number; show_id: number; number: number; status: string; work_dir: string; output_dir: string;
+  id: number; show_id: number; number: number | string; stored_number?: number; status: string; work_dir: string; output_dir: string;
   updated?: number; progress?: number; display_status?: string | null;
   assets: Asset[]; jobs: Job[]; run?: number; show: Show;
   output_existing: string[]; candidates?: Record<string, string[]>; queue_position?: number;
@@ -31,7 +31,7 @@ export type Episode = {
   } | null;
 };
 export type BatchEpisode = {
-  id: number; show_id: number; number: number; status: string; display_status?: string | null; progress?: number | null;
+  id: number; show_id: number; number: number | string; status: string; display_status?: string | null; progress?: number | null;
   queue_position?: number; have?: string[]; ready?: boolean; step?: string | null; step_label?: string | null;
   step_message?: string | null; steps_done?: number; steps?: number; run?: number | null; batch_id?: number | null; updated?: number;
 };

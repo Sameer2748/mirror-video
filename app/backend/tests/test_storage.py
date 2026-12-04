@@ -218,6 +218,9 @@ def test_public_mp4_url_is_forever_and_ends_in_mp4(monkeypatch):
     other = storage.public_mp4_url("IMTSITDE", 1, "IMTSITDE_EP1_IT_final_it_subs.mp4")
     assert "/ep1/out/IMTSITDE_EP1_IT_final_it_subs.mp4" in other
     assert "/ep51/" not in other
+    part = storage.public_mp4_url("GODSEEDDEUS", 179001, "GODSEEDDEUS_EP179A_IT_final_clean.mp4")
+    assert "/ep179a/out/" in part
+    assert "ep179001" not in part
 
 
 def test_export_url_has_no_query_string(r2):

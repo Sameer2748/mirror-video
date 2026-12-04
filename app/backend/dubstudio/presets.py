@@ -145,13 +145,14 @@ def preset(name):
 
 def names(show_code, number, profile):
     """Output file names of an episode, the skill's naming pattern."""
+    from . import epslot
     d_label = profile.get("dub_label") or profile["labels"].split(",")[0]
     dl, sl = (x.lower() for x in profile["labels"].split(","))
-    pre = profile["file_prefix"].format(SHOW=show_code.upper(), N=number, D=d_label)
+    pre = profile["file_prefix"].format(SHOW=show_code.upper(), N=epslot.file_n(number), D=d_label)
     return {
         "clean": f"{pre}_final_clean.mp4",
         "dub_subs": f"{pre}_final_{dl}_subs.mp4",
         "en_subs": f"{pre}_final_en_subs.mp4",
         "en_srt": f"{pre}_english_google.srt",
-        "mapping": profile["mapping_name"].format(show=show_code.lower(), N=number, d=dl, s=sl),
+        "mapping": profile["mapping_name"].format(show=show_code.lower(), N=epslot.file_n(number), d=dl, s=sl),
     }

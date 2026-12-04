@@ -80,7 +80,8 @@ class Config:
         return self.library / "dubstudio.db"
 
     def work_dir(self, show_code, number):
-        return self.library / "work" / f"{show_code}_ep{number}"
+        from . import epslot
+        return self.library / "work" / f"{show_code}_ep{epslot.label(number)}"
 
     def as_dict(self):
         return {k: str(v) for k, v in self.__dict__.items()}

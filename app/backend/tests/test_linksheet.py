@@ -43,6 +43,20 @@ def test_header_titles_are_read_by_their_words(tmp_path):
         assert rows[0]["video"].endswith("/v") and rows[0]["audio"].endswith("/a") and rows[0]["script"].endswith("/s"), titles
 
 
+def test_sheet_allows_179a_and_179b_as_separate_episodes(tmp_path):
+    url = "https://example.com/f"
+    p = tmp_path / "s.csv"
+    p.write_text(
+        f"Episode Number,Source Video,Audio,Script\n"
+        f"179a,{url}/v1,{url}/a,{url}/s\n"
+        f"179b,{url}/v2,{url}/a,{url}/s\n"
+        f"179,{url}/v0,{url}/a,{url}/s\n",
+        encoding="utf-8")
+    rows = linksheet.parse_sheet(p)
+    assert [r["number"] for r in rows] == [179001, 179002, 179]
+    assert rows[0]["video"].endswith("/v1") and rows[1]["video"].endswith("/v2")
+
+
 def test_a_sheet_with_unknown_titles_says_which_titles_it_found(tmp_path):
     p = tmp_path / "s.csv"
     p.write_text(f"Episode Number,Source Video,Name,Notes\n3,{'https://x.y/v'},a,b\n", encoding="utf-8")

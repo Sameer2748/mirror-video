@@ -17,7 +17,7 @@ const BATCH_STATUS: Record<string, [string, string]> = {
   cancelled: ["Cancelled", "grey"],
 };
 
-type Up = { number: number; kind: string; pct: number } | null;
+type Up = { number: number | string; kind: string; pct: number } | null;
 
 export default function BulkStatus() {
   const { sid, bid } = useParams(); const nav = useNavigate();
@@ -228,9 +228,9 @@ async function uploadThenQueue(batch: Batch, files: BulkFileMaps,
       script: keepRange(files.script, nums) };
     for (const e of eps) {
       const jobs: { kind: string; file: File }[] = [];
-      const v = only.video.get(e.number); if (v) jobs.push({ kind: "src_video", file: v });
-      const a = only.audio.get(e.number); if (a) jobs.push({ kind: "dub_audio", file: a });
-      const s = only.script.get(e.number); if (s) jobs.push({ kind: "dub_script", file: s });
+      const v = only.video.get(Number(e.number)); if (v) jobs.push({ kind: "src_video", file: v });
+      const a = only.audio.get(Number(e.number)); if (a) jobs.push({ kind: "dub_audio", file: a });
+      const s = only.script.get(Number(e.number)); if (s) jobs.push({ kind: "dub_script", file: s });
       for (const j of jobs) {
         setUp({ number: e.number, kind: j.kind, pct: 0 });
         await uploadEpisodeFile(e.id, j.kind, j.file, (pct) => setUp({ number: e.number, kind: j.kind, pct }));
