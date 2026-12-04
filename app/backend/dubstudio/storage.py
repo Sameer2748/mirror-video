@@ -911,6 +911,15 @@ def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False):
         p = W / rel
         if p.exists() and p.stat().st_size == o["size"]:
             continue
+        if p.exists() and o.get("modified"):
+            # Claude rematch writes decisions on this box; cut then force-fetches and must not
+            # restore the older R2 copy (HIH-JP-US EP1: 0 gaps locally, then 171 from R2).
+            try:
+                remote = datetime.fromisoformat(str(o["modified"]).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                remote = 0
+            if remote and p.stat().st_mtime >= remote:
+                continue
         p.parent.mkdir(parents=True, exist_ok=True)
         try:
             download(o["key"], p)

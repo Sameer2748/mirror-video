@@ -2283,6 +2283,13 @@ class Runner:
                         self._set(j, status="needs_input", message=msg, item=str(g))
                     time.sleep(1.0)
                     continue
+                try:
+                    for rel in ("decisions.json", "spec.py", "ai_auto.json", "prep.json"):
+                        p = Path(work) / rel
+                        if p.is_file():
+                            storage.put_file(p, storage.work_key(show, ep, rel))
+                except Exception:
+                    pass
                 if cloud.stretch("cut"):
                     # mkdec checks the decisions. It runs as the first command of the cut visit, on the
                     # rented machine: this server does not have the pipeline scripts.

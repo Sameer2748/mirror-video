@@ -475,6 +475,23 @@ def test_the_small_work_files_come_down_so_the_editor_can_open(r2):
     assert storage.fetch_work_files(s, e) == 0                 # once per episode, not on every request
 
 
+def test_fetch_does_not_clobber_newer_local_decisions(r2):
+    """HIH-JP-US EP1: Claude rematch on this box, then cut force-fetch must keep the new decisions."""
+    from dubstudio import storage
+    c = r2["client"]
+    s = c.post("/api/shows", json={"name": "Show", "code": "SHOW", "folder": str(r2["show"]), "preset": "WBM"}).json()
+    ep = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 18}).json()
+    import dubstudio.main as main
+    e = main.db().one("SELECT * FROM episodes WHERE id=?", (ep["id"],))
+    storage.put_bytes(storage.work_key(s, e, "decisions.json"), b'{"gap":"old"}')
+    work = Path(e["work_dir"])
+    work.mkdir(parents=True, exist_ok=True)
+    time.sleep(1.1)
+    (work / "decisions.json").write_bytes(b'{"gap":"new"}')
+    storage.fetch_work_files(s, e, force=True)
+    assert (work / "decisions.json").read_bytes() == b'{"gap":"new"}'
+
+
 def test_stale_failed_uploads_do_not_block_cleanup(r2):
     """EP7: older failed rows of the same kind must not stop disk cleanup after a later send succeeded."""
     from dubstudio import storage
