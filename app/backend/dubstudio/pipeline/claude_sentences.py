@@ -131,6 +131,13 @@ How to split (in this order):
 
 Keep word order. Every word index used exactly once, in order, no gaps.
 Do not rewrite wording. We rebuild each sentence from the tokens; your job is the cut points.
+
+Japanese (when you still have to cut an unpunctuated stretch):
+- 、 is a comma inside the sentence. Do not end there.
+- End at 。 ． ｡ ！ ？ (and ASCII ? !).
+- 「…。」 is one spoken sentence; the closer 」 stays on it.
+- …です」「次は… is TWO sentences (split at 」「). Never leave 「 at the end of a card
+  or 」 at the start. Never emit a card that is only 今日は / ます。 / 「 .
 """
 
 
@@ -206,11 +213,19 @@ def main():
     default_srt = W / ("src_sentences.srt" if args.side == "src" else "dub_sentences.srt")
     OUT_SRT = Path(args.out_srt) if args.out_srt else Path(old.get("srt") or default_srt)
     CHUNK, cost = 380, [0.0, 0, 0, 0]  # dollars, prompt tokens, completion tokens, calls
-    got = []
-    for start in range(0, len(words), CHUNK):
-        end = min(len(words), start + CHUNK)
-        got.extend(claude_spans(words, start, end, "\nThis is one chunk of the episode.\n", cost))
-    filled = fill_cover(got, 0, len(words), words)
+    from dubstudio.pipeline import jp_sentences as jp
+
+    jp_cut = jp.words_are_jp(words) and jp.punct_enough(words)
+    if jp_cut:
+        filled = jp.split_words(words)
+        print(f"japanese punct split {len(filled)} sentences from {len(words)} words "
+              f"(Claude only for leftover unpunctuated cards)", flush=True)
+    else:
+        got = []
+        for start in range(0, len(words), CHUNK):
+            end = min(len(words), start + CHUNK)
+            got.extend(claude_spans(words, start, end, "\nThis is one chunk of the episode.\n", cost))
+        filled = fill_cover(got, 0, len(words), words)
 
     out_spans = []
     for a, b, tx in filled:
@@ -218,17 +233,24 @@ def main():
             out_spans.append((a, b, tx))
             continue
         print(f"unpunctuated paragraph words {a}-{b} ({b - a} tokens) → Claude", flush=True)
-        parts = claude_spans(
-            words, a, b,
+        extra = (
             "\nThis card has no usable sentence punctuation (. ? ! … 。！？ ।), "
             "or several sentences stuck together. "
-            "Split it into the real sentences inside it. Do not add or drop words.\n",
-            cost,
+            "Split it into the real sentences inside it. Do not add or drop words.\n"
         )
+        if jp_cut:
+            extra += (
+                "Japanese: do not split on 、. Split on 。！？. "
+                "「…。」 keeps 」. …です」「次 is two sentences. No leftover 「 or 」 cards.\n"
+            )
+        parts = claude_spans(words, a, b, extra, cost)
         if not parts:
             out_spans.append((a, b, tx))
             continue
         out_spans.extend(fill_cover(parts, a, b, words))
+    if jp_cut:
+        out_spans = jp.attach_quotes(words, [(a, b) for a, b, _ in out_spans])
+        out_spans = jp.merge_crumbs(words, out_spans)
 
     rows = []
     for i, (a, b, tx) in enumerate(out_spans):
@@ -251,7 +273,8 @@ def main():
     if OUT_JSON.is_file() and not bak.is_file():
         bak.write_bytes(OUT_JSON.read_bytes())
     OUT_SRT.parent.mkdir(parents=True, exist_ok=True)
-    doc = dict(old, srt=str(OUT_SRT.resolve()), sentences=rows, how="claude_sonnet_punct_then_paragraph")
+    how = "jp_punct_then_claude_unpunctuated" if jp_cut else "claude_sonnet_punct_then_paragraph"
+    doc = dict(old, srt=str(OUT_SRT.resolve()), sentences=rows, how=how)
     json.dump(doc, open(OUT_JSON, "w"), indent=1, ensure_ascii=False)
     with open(OUT_SRT, "w", encoding="utf-8") as f:
         for r in rows:

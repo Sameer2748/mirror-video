@@ -1692,6 +1692,9 @@ def stage_sentences(work):
     if not src.is_file():
         raise FileNotFoundError("claude_sentences.py")
     shutil.copy2(src, pipe / "claude_sentences.py")
+    jp = pkg / "pipeline" / "jp_sentences.py"
+    if jp.is_file():
+        shutil.copy2(jp, pipe / "jp_sentences.py")
     return pipe / "claude_sentences.py"
 
 

@@ -796,6 +796,7 @@ def test_sentences_job_ships_this_boxs_script_not_the_missing_image_path(tmp_pat
     out = cloud.point_sentences_at_staged(cmd, work)
     staged = Path(out[1])
     assert staged == work / "_app" / "dubstudio" / "pipeline" / "claude_sentences.py" and staged.is_file()
+    assert (work / "_app" / "dubstudio" / "pipeline" / "jp_sentences.py").is_file()
     assert (work / "_app" / "dubstudio" / "ai.py").is_file()
     assert "claude-sonnet" in staged.read_text()
     assert out[2:] == ["--work", str(work), "--out-json", str(work / "sentences_src.json")]
@@ -1137,6 +1138,7 @@ def test_matching_visit_sends_claude_sentences_from_the_work_tar(tmp_path, monke
     assert "/work/_app/dubstudio/pipeline/claude_sentences.py" in joined
     assert "/opt/scene/pipeline/claude_sentences.py" not in joined
     assert "_app/dubstudio/pipeline/claude_sentences.py" in sent["tar"]
+    assert "_app/dubstudio/pipeline/jp_sentences.py" in sent["tar"]
     assert "_app/dubstudio/ai.py" in sent["tar"]
 
 
