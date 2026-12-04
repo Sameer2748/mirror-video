@@ -1033,6 +1033,7 @@ def prepare_cut_decisions(W, log=print):
     if not (W / "prep.json").is_file() or not (W / "decisions.json").is_file():
         return
     try:
+        dec.refresh_spec(W)
         spec, joined, extra = dec.resolve_overlaps(W)
     except Exception as ex:
         log(f"cut spec: left decisions as fetched ({ex})")

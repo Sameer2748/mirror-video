@@ -2279,8 +2279,11 @@ class Runner:
             time.sleep(1.0)
 
     def _write_spec(self, work):
-        """Decisions imported or accepted without a spec get one first (pure Python, no video)."""
-        w = Path(work); spec = w / "spec.py"
+        """Always rebuild spec.py from current sentences. An old spec after JP resplit fails mkdec."""
+        w = Path(work)
+        if (w / "prep.json").is_file() and (w / "decisions.json").is_file():
+            dec.refresh_spec(w)
+        spec = w / "spec.py"
         if not spec.exists():
             p = json.loads((w / "prep.json").read_text()); D = json.loads((w / "decisions.json").read_text())
             spec.write_text(dec.to_spec(p, D, "# Step 2 decisions (Dub Studio: imported or accepted)"))

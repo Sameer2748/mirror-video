@@ -378,6 +378,40 @@ def overlap_pairs(work):
     return ov
 
 
+def refresh_spec(work):
+    """Rebuild spec.py keywords from the current sentence texts.
+
+    After Japanese sentences_dub, prep.json has new rows but spec.py still has Whisper tokens
+    from the old split (HIH-JP-US EP1: DUB#1 is a birthday line, spec still said 孤 児 院)."""
+    w = Path(work)
+    p = json.loads((w / "prep.json").read_text())
+    if not (w / "decisions.json").is_file():
+        return ""
+    D = json.loads((w / "decisions.json").read_text())
+    nd, ns = len(p.get("dub") or []), len(p.get("src") or [])
+
+    def src_ok(s):
+        if isinstance(s, int):
+            return 0 <= s < ns
+        return isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) and 0 <= x < ns for x in s)
+
+    D["assign"] = {k: v for k, v in (D.get("assign") or {}).items()
+                   if k.isdigit() and 0 <= int(k) < nd and src_ok(v.get("src"))}
+    D["confirm"] = {k: v for k, v in (D.get("confirm") or {}).items() if k.isdigit() and 0 <= int(k) < nd}
+    D["gap"] = {k: v for k, v in (D.get("gap") or {}).items() if k.isdigit() and 0 <= int(k) < nd}
+    D["repeat"] = {k: v for k, v in (D.get("repeat") or {}).items()
+                   if k.isdigit() and 0 <= int(k) < nd and isinstance(v, int) and 0 <= v < nd}
+    groups = []
+    for g in D.get("groups") or []:
+        mem = [m for m in (g.get("members") or []) if isinstance(m, int) and 0 <= m < nd]
+        if len(mem) >= 2 and src_ok(g.get("src")):
+            groups.append(dict(g, members=mem))
+    D["groups"] = groups
+    spec = to_spec(p, D, "# Step 2 decisions (keywords from current sentences)")
+    (w / "spec.py").write_text(spec)
+    return spec
+
+
 def resolve_overlaps(work, spec=None, max_span=3):
     """Join neighbouring shared-footage rows; far pairs become documented dub repeats so sheet can run.
 
@@ -385,11 +419,8 @@ def resolve_overlaps(work, spec=None, max_span=3):
     w = Path(work)
     p = json.loads((w / "prep.json").read_text())
     if spec is None:
-        if (w / "spec.py").is_file():
-            spec = (w / "spec.py").read_text()
-        elif (w / "decisions.json").is_file():
-            spec = to_spec(p, json.loads((w / "decisions.json").read_text()))
-        else:
+        spec = refresh_spec(w) if (w / "decisions.json").is_file() else ""
+        if not spec:
             return "", [], []
     from_spec(w, spec)
     joined, repeats = [], []

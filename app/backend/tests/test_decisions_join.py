@@ -62,6 +62,31 @@ def test_to_spec_round_trip(tmp_path):
     assert d1 == d2
 
 
+def test_refresh_spec_replaces_stale_japanese_keywords(tmp_path):
+    """Old spec keywords are Whisper tokens from a previous split; current row 1 is a different sentence."""
+    w = tmp_path / "jp"; w.mkdir()
+    (w / "prep.json").write_text(json.dumps({
+        "dub": [
+            {"text": "ゴーカのウィルソン家の邸宅は、幅広い光に包まれていた。"},
+            {"text": "今夜は一族の家長であるウィルソン夫人の70歳の誕生日を祝う宴席だ。"},
+        ],
+        "src": [{"text": "The luxurious Wilson estate was brightly lit."},
+                {"text": "Tonight is a banquet for Mrs Wilson's 70th birthday."}],
+        "auto": {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "DP match"}},
+    }))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [],
+        "assign": {"1": {"src": 1, "reason": "stale keyword"}},
+        "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {},
+    }))
+    (w / "spec.py").write_text('A(1,"孤 児 院",1,"Tonight","stale")\n')
+    spec = dec.refresh_spec(w)
+    assert "孤 児 院" not in spec
+    assert "今夜は" in spec
+    dec.from_spec(w, spec)
+    assert json.loads((w / "decisions.json").read_text())["assign"]["1"]["src"] == 1
+
+
 def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
     w = tmp_path / "ov"; w.mkdir()
     dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(8)]
