@@ -32,6 +32,14 @@ _HEADER = {
 def _cell(v):
     if v is None:
         return ""
+    if isinstance(v, bool):
+        return str(v).strip()
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v.is_integer():
+            return str(int(v))
+        return str(v).strip()
     return str(v).strip()
 
 

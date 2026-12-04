@@ -54,6 +54,21 @@ def test_sheet_accepts_excel_float_episode_181_dot_0(tmp_path):
     assert [r["number"] for r in rows] == [181]
 
 
+def test_xlsx_google_sheets_number_cells_181_182(tmp_path):
+    """Sheets shows 181; the xlsx number cell is a float 181.0."""
+    import openpyxl
+    url = "https://external-cdn.morphic.com/x"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Episode Number", "Source Video", "Audio", "Script"])
+    ws.append([181.0, url + "/v181", url + "/a181", url + "/s181"])
+    ws.append([182.0, url + "/v182", url + "/a182", url + "/s182"])
+    p = tmp_path / "godseed.xlsx"
+    wb.save(p)
+    rows = linksheet.parse_sheet(p)
+    assert [r["number"] for r in rows] == [181, 182]
+
+
 def test_sheet_allows_179a_and_179b_as_separate_episodes(tmp_path):
     url = "https://example.com/f"
     p = tmp_path / "s.csv"
