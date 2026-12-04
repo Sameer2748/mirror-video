@@ -2428,13 +2428,18 @@ class Runner:
     def _run_scene_visit(self, j, work, library):
         """Scene edit, apply the cut, fast trim — one CPU after the face map. Scripts travel with the job."""
         from . import cloud
-        if not self._wait_for_work_files(j, cloud.required_work_files("facemap")):
+        by = self._jobs_by_step(j)
+        se = by.get("scene_edit")
+        # Leftover fast_trim does not need lip nets on this box (IMTS DE 84/89–95).
+        if se and se["status"] not in DONE:
+            need = list(cloud.required_work_files("facemap"))
+        else:
+            need = ["manifest_groups.json"]
+        if not self._wait_for_work_files(j, need):
             return
         t0 = time.time()
-        by = self._jobs_by_step(j)
         script = cloud.stage_scene(work)
         named, to_mark = [], []
-        se = by.get("scene_edit")
         if se and se["status"] not in DONE:
             named.append(("scene_edit", [str(cfg.pipeline_python), str(script), str(work), str(library)]))
             to_mark.append(se)
