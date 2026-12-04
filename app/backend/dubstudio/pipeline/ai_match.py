@@ -52,6 +52,9 @@ Which decision to write (one per flagged row):
   the reason what you checked.
 Prefer story order. A source sentence may serve several dub rows only through a group. Two neighbouring rows must
 never show the same source footage as separate rows: make them one group.
+If this row and a FAR row (more than 3 cards away) both point at the same source, do not keep that far source.
+Look at n-1/n/n+1 and nearby unused lines for the best local match (group or assign). The far row keeps that
+source if it is the real line there. Leftover Claude is allowed to fix the jumper this way.
 
 Answer ONLY with JSON: {"decisions":[{"row":R,"action":"assign|group|confirm|gap","src":S or [a,b] or null,
 "members":[rows] (group only),"reason":"short, by meaning","confidence":0.0-1.0}]} with one entry per flagged row."""
@@ -137,6 +140,57 @@ def _valid_src(s, n):
     if isinstance(s, int):
         return 0 <= s < n
     return isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) and 0 <= x < n for x in s) and s[0] <= s[1]
+
+
+def _src_i(v):
+    s = (v or {}).get("src")
+    if s is None:
+        return None
+    return int(s[0] if isinstance(s, list) else s)
+
+
+def clash_jumper(a, b, p):
+    """Which of two far rows stole the source: Case A / farther from its neighbour, not the home DP."""
+    auto = p.get("auto") or {}
+
+    def dist(i):
+        s = _src_i(auto.get(str(i)))
+        if s is None:
+            return 10 ** 9
+        for q in (i - 1, i + 1, i - 2, i + 2):
+            ns = _src_i(auto.get(str(q)))
+            if ns is not None:
+                return abs(s - ns)
+        return 0
+
+    def key(i):
+        kind = str((auto.get(str(i)) or {}).get("kind") or "")
+        return (0 if "Case A" in kind else 1, -dist(i), -i)
+
+    return min((a, b), key=key)
+
+
+def near_src_hint(p, row, other):
+    """Tell Claude the best local source scores around this row (n-1/n/n+1 and a few more)."""
+    auto, src, sim = p.get("auto") or {}, p.get("src") or [], p.get("sim") or []
+    cursor = 0
+    for q in (row - 1, row + 1, row - 2, row + 2):
+        s = _src_i(auto.get(str(q)))
+        if s is None:
+            continue
+        cursor = s
+        if q == row - 1:
+            break
+    a, b = max(0, cursor - 2), min(len(src), cursor + 5)
+    scored = []
+    if 0 <= row < len(sim):
+        scored = sorted(((float(sim[row][j]), j) for j in range(a, b)), reverse=True)
+    lines = [f"S{j} ({sc:.2f}): {(src[j].get('text') or '')[:90]}" for sc, j in scored[:6]]
+    return (
+        f"Its footage is already the real match for D{other} (too far to be one group). "
+        f"Do NOT keep that far source. Check n-1/n/n+1 and these nearby lines (best local score first); "
+        f"group with a neighbour, assign a nearby unused line, or gap.\n" + "\n".join(lines)
+    )
 
 
 SECOND = """A first read answered "gap" (no footage) for dub row D{row}: "{reason}".
@@ -706,12 +760,13 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
         in_group = {m for g in D["groups"] for m in g["members"]}
         ask, notes = [], {}
         for a, b, *_ in chk["overlaps"]:
-            cands = [x for x in (a, b) if x not in in_group and x in props and x not in reasked]
+            cands = [x for x in (a, b) if x not in in_group and x not in reasked]
             if cands:
-                x = min(cands, key=lambda q: (conf.get(q, 0.95), -q)); other = b if x == a else a
-                ask.append(x); notes[x] = (f"Its footage is already shown by D{other} (too far away to be one group): "
-                                           f"choose OTHER footage for D{x} -- a group with its own neighbour, or an "
-                                           f"unused line -- or answer gap.")
+                jumper = clash_jumper(a, b, p)
+                x = jumper if jumper in cands else min(cands, key=lambda q: (conf.get(q, 0.95), -q))
+                other = b if x == a else a
+                ask.append(x)
+                notes[x] = near_src_hint(p, x, other)
         if ask:
             reasked |= set(ask)
             log(f"rows {ask} share footage with rows further away: second look")

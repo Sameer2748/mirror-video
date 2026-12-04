@@ -577,9 +577,67 @@ def align(sim, match_threshold=0.5, gap_penalty=0.1, skip_penalty=0.1):
         else: path.append(("skip", None, j - 1)); j -= 1
     return path[::-1]
 
+def last_dp_src(auto, i):
+    """Source index of the nearest DP-matched dub row before i (0 if none)."""
+    for p in range(i - 1, -1, -1):
+        if p in auto and auto[p].get("kind") == "DP match":
+            return int(auto[p]["src"] if not isinstance(auto[p]["src"], list) else auto[p]["src"][0])
+    return 0
+
+
+def case_a_near_window(cursor, n_src, back=2, fwd=4):
+    """When two far dub rows share one source, Case A re-picks in this neighbourhood
+    (a bit wider than n-1/n/n+1). Normal Case A still searches from last DP to the end."""
+    a = max(0, int(cursor) - back)
+    b = min(int(n_src), int(cursor) + fwd + 1)
+    return a, b
+
+
+def _auto_src(v):
+    s = v.get("src")
+    return int(s[0] if isinstance(s, list) else s)
+
+
+def repair_far_shared_src(auto, sim, max_span=3):
+    """If two far-apart dub rows landed on the same source, keep the one that lives
+    next to that source (usually the later DP) and re-pick the jumper's nearest
+    local score. Neighbours within max_span may still share. Leftover Claude
+    still sees any row that stays Case A or unmatched."""
+    nsrc = len(sim[0]) if sim else 0
+    from collections import defaultdict
+    by = defaultdict(list)
+    for i, v in auto.items():
+        by[_auto_src(v)].append(int(i))
+    for s, rows in by.items():
+        rows = sorted(set(rows))
+        if len(rows) < 2 or max(rows) - min(rows) <= max_span:
+            continue
+        def home_key(i):
+            dp = last_dp_src(auto, i)
+            jumper = 0 if auto[i].get("kind") == "DP match" else 1
+            return (jumper, abs(dp - s), -float(auto[i].get("score") or 0))
+        keeper = min(rows, key=home_key)
+        for i in rows:
+            if i == keeper or abs(i - keeper) <= max_span:
+                continue
+            cursor = last_dp_src(auto, i)
+            a, b = case_a_near_window(cursor, nsrc)
+            cands = [j for j in range(a, b) if j != s]
+            if not cands:
+                auto.pop(i, None)
+                continue
+            best = max(cands, key=lambda j: sim[i][j])
+            if sim[i][best] >= 0.5:
+                auto[i] = dict(src=best, score=float(sim[i][best]), kind="Case A reuse")
+            else:
+                auto.pop(i, None)
+    return auto
+
+
 def auto_match(sim):
-    """DP matches, then Case A for DP gaps: best source line at/after the matched position of the
-    nearest DP-matched dub line at or before i-2 (near 1-1 window), accepted if score >= 0.5."""
+    """DP matches, then Case A for DP gaps: best source at/after the last DP row
+    (may look past n+1). If that steals a far row's source, re-pick the jumper
+    with the nearest local score. Leftover Claude still does n-1/n+1 on flags."""
     path = align(sim)
     auto = {i: dict(src=j, score=float(sim[i][j]), kind="DP match") for k, i, j in path if k == "match"}
     for k, i, _ in path:
@@ -592,7 +650,7 @@ def auto_match(sim):
         best = max(range(lo, len(sim[i])), key=lambda j: sim[i][j])
         if sim[i][best] >= 0.5:
             auto[i] = dict(src=best, score=float(sim[i][best]), kind="Case A reuse")
-    return auto
+    return repair_far_shared_src(auto, sim)
 
 # ---------------------------------------------------------------------------------
 # helpers
