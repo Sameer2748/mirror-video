@@ -832,7 +832,7 @@ def cmd_analyze(a):
         from dubstudio.pipeline.story_beat import drop_unmatched_auto
         auto = drop_unmatched_auto(a.work, auto, dub)
     except Exception:
-        pass
+        auto = drop_story_unmatched(a.work, auto, dub)
     save(a.work, "prep.json", dict(dub=[asdict(c) for c in dub], src=[asdict(c) for c in src],
                                    sim=[[round(x, 5) for x in r] for r in sim],
                                    auto={str(k): v for k, v in auto.items()}))
@@ -1070,12 +1070,78 @@ def detect_cuts(video, start_ms, end_ms):
     # FIX (2026-09): showinfo can report frames past the window; only cuts inside it are valid.
     return sorted(c for c in cuts if start_ms <= c < end_ms)
 
+def story_black_seg(t0, t1):
+    """A dub span with no picture in this source file (Proceed matching part)."""
+    return dict(kind="clip", black=True, it_idx=-1, it_start_ms=t0, it_end_ms=t1,
+                us_start_ms=0, us_end_ms=0, it_text="", us_text="", stretch_factor=0,
+                orig=[t0, t1, 0, 0], note="story beat: no source in this video")
+
+
+def _story_beat_doc(work):
+    p = os.path.join(work, "story_beat.json")
+    if not os.path.isfile(p):
+        return None
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def keep_story_black(work, t0, t1):
+    """True when this silence sits in the unmatched story-beat half (do not absorb).
+
+    Reads work/story_beat.json so a rented worker does not need dubstudio.pipeline imported."""
+    d = _story_beat_doc(work)
+    if not d or not d.get("proceed"):
+        return False
+    try:
+        ov0 = int(d.get("overlap_dub_start_ms") or 0)
+        ov1 = int(d.get("overlap_dub_end_ms") or 0)
+    except (TypeError, ValueError):
+        return False
+    mid = (t0 + t1) / 2.0
+    return mid < ov0 or mid > ov1
+
+
+def drop_story_unmatched(work, auto, dub):
+    """Same as story_beat.drop_unmatched_auto, from story_beat.json (worker has no dubstudio.pipeline)."""
+    d = _story_beat_doc(work)
+    if not d or not d.get("proceed") or not auto:
+        return auto
+    try:
+        ov0 = int(d.get("overlap_dub_start_ms") or 0)
+        ov1 = int(d.get("overlap_dub_end_ms") or 0)
+    except (TypeError, ValueError):
+        return auto
+    keep = {}
+    for k, v in auto.items():
+        i = int(k)
+        if i < 0 or i >= len(dub):
+            continue
+        row = dub[i]
+        if isinstance(row, dict):
+            a, b = int(row.get("start_ms") or 0), int(row.get("end_ms") or 0)
+        else:
+            a, b = int(getattr(row, "start_ms", 0) or 0), int(getattr(row, "end_ms", 0) or 0)
+        mid = (a + b) / 2.0
+        if ov0 <= mid <= ov1:
+            keep[k] = v
+    return keep
+
+
+def is_story_black(s):
+    return bool(s.get("black"))
+
+
 def fix_stretch_bleed(clips, video, src_total_ms, max_stretch=1.6, review_cap=2.2):
     """Bleed fix: for clips slowed down more than max_stretch, trim an edge that crosses a scene cut
     (within min(1500ms, 35%) of that edge), then extend outward -- but only inside the SAME shot and
     never past the neighbouring clips' footage. Never keep a result worse than the original."""
     report = []
     for s in clips:
+        if is_story_black(s):
+            continue
         dub_dur = s["it_end_ms"] - s["it_start_ms"]; src_dur = s["us_end_ms"] - s["us_start_ms"]
         factor = dub_dur / max(src_dur, 1)
         if factor <= max_stretch:
@@ -1128,18 +1194,25 @@ def cmd_manifest(a):
         if over > 4000: raise SystemExit(f"dub SRT runs past the dub audio by {over} ms (limit 4000 ms) -- check the dub SRT/audio")
         print(f"note: dub SRT runs {over} ms past the dub audio; timeline ends at the subtitle end, render cuts the video at the audio end")
         total_ms = cur
-    # Every silence is absorbed by the neighbouring clip(s) -> zero black screen.
+    # Every silence is absorbed by the neighbouring clip(s) -> zero black screen,
+    # except story-beat unmatched time after Proceed (that half stays black).
     # (<=1.5s: whole sliver to the previous clip, else next; longer: split 50/50 between both.)
     for e in ev:
         e["orig"] = [e["it_start_ms"], e["it_end_ms"], e["us_start_ms"], e["us_end_ms"]]
     segs = []
     i = 0
+    n_black = 0
     while i < len(full):
         s = full[i]
         if s["kind"] != "silence":
             segs.append(s); i += 1; continue
+        if keep_story_black(a.work, s["it_start_ms"], s["it_end_ms"]):
+            segs.append(story_black_seg(s["it_start_ms"], s["it_end_ms"]))
+            n_black += 1
+            i += 1
+            continue
         gap = s["it_end_ms"] - s["it_start_ms"]
-        prev = segs[-1] if segs and segs[-1]["kind"] == "clip" else None
+        prev = segs[-1] if segs and segs[-1]["kind"] == "clip" and not is_story_black(segs[-1]) else None
         nxt = full[i + 1] if i + 1 < len(full) and full[i + 1]["kind"] == "clip" else None
         if prev and nxt and gap > 1500:
             half = gap // 2; prev["it_end_ms"] += half; nxt["it_start_ms"] -= gap - half
@@ -1148,7 +1221,8 @@ def cmd_manifest(a):
         elif nxt:
             nxt["it_start_ms"] = s["it_start_ms"]
         else:
-            raise SystemExit("no clip at all to absorb silence")
+            segs.append(story_black_seg(s["it_start_ms"], s["it_end_ms"]))
+            n_black += 1
         i += 1
     for x, y in zip(segs, segs[1:]):
         assert x["it_end_ms"] == y["it_start_ms"], "timeline not contiguous"
@@ -1166,6 +1240,8 @@ def cmd_manifest(a):
         rep_rows = set(repeat) | set(repeat.values())
         for x, y in zip(segs, segs[1:]):
             g0, g1 = x["us_end_ms"], y["us_start_ms"]
+            if is_story_black(x) or is_story_black(y):
+                continue
             if not (0 < g1 - g0 <= a.fill_gaps) or x["it_idx"] in rep_rows or y["it_idx"] in rep_rows:
                 continue
             if any(c is not x and c is not y and c["us_start_ms"] < g1 and c["us_end_ms"] > g0 for c in segs):
@@ -1179,11 +1255,15 @@ def cmd_manifest(a):
     # final checks
     allowed = {frozenset((i, s)) for i, s in repeat.items()}
     ov = [(x["it_idx"], y["it_idx"]) for k, x in enumerate(segs) for y in segs[k + 1:]
-          if min(x["us_end_ms"], y["us_end_ms"]) - max(x["us_start_ms"], y["us_start_ms"]) > 1
+          if not is_story_black(x) and not is_story_black(y)
+          and min(x["us_end_ms"], y["us_end_ms"]) - max(x["us_start_ms"], y["us_start_ms"]) > 1
           and frozenset((x["it_idx"], y["it_idx"])) not in allowed]
     if ov: raise SystemExit(f"clips share footage after the bleed fix: {ov}")
     for s in segs:
-        s["stretch_factor"] = round((s["it_end_ms"] - s["it_start_ms"]) / (s["us_end_ms"] - s["us_start_ms"]), 3)
+        if is_story_black(s) or (s["us_end_ms"] - s["us_start_ms"]) <= 0:
+            s["stretch_factor"] = 0
+        else:
+            s["stretch_factor"] = round((s["it_end_ms"] - s["it_start_ms"]) / (s["us_end_ms"] - s["us_start_ms"]), 3)
     save(a.work, "manifest.json", dict(total_ms=total_ms, segments=segs, bleed_report=rep))
     cfg["manifest"] = "manifest.json"; save(a.work, "config.json", cfg)   # `groups` switches this to manifest_groups.json
     if cfg.get("sheet_out") and os.path.exists(cfg["sheet_out"]):
@@ -1200,7 +1280,8 @@ def cmd_manifest(a):
         fixed = {r["idx"] for r in rep if r["changed"]}
         for ri, sg in enumerate(segs, 2):
             o = sg["orig"]; why = []
-            if [sg["it_start_ms"], sg["it_end_ms"]] != o[:2]: why.append("absorbed neighbouring silence (no black screen)")
+            if is_story_black(sg): why.append("story beat: no source in this video (black)")
+            elif [sg["it_start_ms"], sg["it_end_ms"]] != o[:2]: why.append("absorbed neighbouring silence (no black screen)")
             if sg["it_idx"] in fixed: why.append("bleed fix (kept inside its own shot)")
             if sg.get("gapfill"): why.append("joined to the neighbouring clip (small source gap filled)")
             vals = [sg["it_idx"], fmt(sg["it_start_ms"]), fmt(sg["it_end_ms"]), fmt(sg["us_start_ms"]), fmt(sg["us_end_ms"]),
@@ -1210,7 +1291,8 @@ def cmd_manifest(a):
         for ci, w in enumerate([6, 11, 11, 11, 11, 12, 60], 1):
             ws.column_dimensions[chr(64 + ci)].width = w
         wb.save(cfg["sheet_out"]); print(f"added 'Video edit list' tab (final timings as played) to {cfg['sheet_out']}")
-    print(f"manifest: {len(segs)} clips covering 0-{total_ms / 1000:.2f}s, 0 black, 0 shared footage")
+    print(f"manifest: {len(segs)} clips covering 0-{total_ms / 1000:.2f}s, "
+          f"{n_black} story-beat black span(s), 0 shared footage")
     for r in rep:
         print(f"  bleed fix DUB#{r['idx']}: {r['before']}x -> {r['after']}x" + ("  NEEDS VISUAL REVIEW" if r["needs_review"] else ""))
     if filled:
@@ -1432,6 +1514,8 @@ def seg_sig(s, nf, crop_h, W, H, FPS, hide_z=None):
     """A rendered segment's cache key. A segment may name its own video ("video": an imported clip from the editor);
     the source video's segments keep the old key, so their cache stays valid."""
     sig = f"{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{crop_h}|{W}x{H}@{FPS}"
+    if s.get("black"):
+        sig += "|black"
     if s.get("zoom"): sig += f"|z{s['zoom']}"          # reused footage shown zoomed in (slow-clip B-roll)
     if s.get("pan_x") is not None: sig += f"|px{s['pan_x']}"
     if s.get("pan_y") is not None: sig += f"|py{s['pan_y']}"
@@ -1502,6 +1586,15 @@ def cmd_render(a):
         if time.time() > t_end:
             return
         if segment_mp4_ready(out, sig):
+            return
+        if s.get("black"):
+            print(f"segment {i}: story-beat gap; writing {nf} black frames", flush=True)
+            try:
+                write_black_segment(out, nf, W, H, FPS)
+            except subprocess.CalledProcessError as e:
+                print(f"FAILED black segment {i}: {(e.stderr or '')[-300:]}"); return
+            if segment_mp4_ready(out):
+                open(out + ".ok", "w").write(sig)
             return
         k = (nf / FPS) / max((s["us_end_ms"] - s["us_start_ms"]) / 1000, 0.04)
         hf = hide_frame(s, hide_z, W, H)
@@ -1590,6 +1683,8 @@ def cmd_verify(a):
     def corr(x, y):
         return float(np.corrcoef(x, y)[0, 1]) if x is not None and y is not None and x.std() > 0 and y.std() > 0 else 1.0
     def check(s):
+        if s.get("black"):
+            return s.get("it_idx"), 0, 1.0
         f0 = round(s["it_start_ms"] * FPS / 1000); f1 = max(round(s["it_end_ms"] * FPS / 1000), f0 + 1)   # a piece under one frame
         t = (f0 + (f1 - f0) // 2 + 0.5) / FPS
         ts = (s["us_start_ms"] + (t - f0 / FPS) / ((f1 - f0) / FPS) * (s["us_end_ms"] - s["us_start_ms"])) / 1000
@@ -1977,7 +2072,8 @@ def cmd_bookends(a):
     segs = [s for s in segs if not s.get("video")] or segs     # imported clips say nothing about the source's opening/ending
     src = cfg["src_video"]; W, H, _src_fps = probe_video(src); FPS = out_fps(cfg); src_ms = probe_duration_ms(src)
     cues = shift_cues(parse_srt(cfg["src_srt"]), cfg.get("src_offset_ms", 0))
-    first_clip = min(s["us_start_ms"] for s in segs); last_clip = max(s["us_end_ms"] for s in segs)
+    pic = [s for s in segs if not s.get("black")] or segs
+    first_clip = min(s["us_start_ms"] for s in pic); last_clip = max(s["us_end_ms"] for s in pic)
     i_end = min([first_clip] + ([cues[0].start_ms] if cues else []))        # before ANY source dialogue
     o_start = max([last_clip] + ([cues[-1].end_ms] if cues else []))         # after ANY source dialogue
     if getattr(a, "subs", None) == "zoom":
@@ -2228,7 +2324,7 @@ def clip_switches(cfg, segs, min_jump):
     Each side keeps its own source span so a dissolve cannot pull the unused shot between two takes
     (that flash is not on the editor timeline)."""
     op = cfg.get("opening_s", 0) or 0
-    segs = sorted(segs, key=lambda s: s["it_start_ms"]); out = []
+    segs = sorted((s for s in segs if not s.get("black")), key=lambda s: s["it_start_ms"]); out = []
     if op > 0 and abs(segs[0]["us_start_ms"] / 1000 - op) * 1000 > min_jump:
         opening = {"us_start_ms": 0, "us_end_ms": op * 1000, "it_start_ms": 0, "it_end_ms": op * 1000}
         out.append({"t": op, "out": _switch_side(opening, op), "inn": _switch_side(segs[0], segs[0]["us_start_ms"] / 1000)})
@@ -2575,7 +2671,7 @@ def clamp_to_fade(segs, fade, margin=100):
     if fade is None: return 0
     lim = fade - margin; n = 0
     for s_ in segs:
-        if s_.get("video") or s_["us_end_ms"] <= lim: continue
+        if s_.get("video") or s_.get("black") or s_["us_end_ms"] <= lim: continue
         L = s_["us_end_ms"] - s_["us_start_ms"]
         if s_["us_start_ms"] < lim - 300:
             s_["us_end_ms"] = lim
@@ -2609,6 +2705,8 @@ def group_footage_clash(out, gi, repeat_rows, lip=None):
     hits, seen = [], set()
     for k, x in enumerate(out):
         for y in out[k + 1:]:
+            if x.get("black") or y.get("black") or id(x) not in gi or id(y) not in gi:
+                continue
             if gi[id(x)] == gi[id(y)]:
                 continue
             if x["it_idx"] in repeat_rows or y["it_idx"] in repeat_rows:
@@ -2971,6 +3069,13 @@ def clamp_span_to_others(us0, us1, others, pad=50):
 def cmd_groups(a):
     cfg = cfg_get(a)
     M = load(a.work, "manifest.json"); segs = M["segments"]; total_ms = M["total_ms"]
+    blacks = [s for s in segs if s.get("black")]
+    segs = [s for s in segs if not s.get("black")]
+    if not segs:
+        save(a.work, "manifest_groups.json", dict(total_ms=total_ms, segments=blacks, bleed_report=[], groups=[]))
+        cfg.update(manifest="manifest_groups.json"); save(a.work, "config.json", cfg)
+        print("groups: story-beat only (whole dub is black in this source file)")
+        return
     R = load(a.work, "rows.json"); rows = {r["idx"]: r for r in R["rows"]}
     repeat_rows = {int(k) for k in R["repeat"]}
     lip = {}                                                  # lip-sync rows (`lipsync`): own clip, never inside a group
@@ -3168,6 +3273,8 @@ def cmd_groups(a):
         k = g["first_seg"]
         if "break_before" not in g: g["break_before"] = brk.get(k, "start" if k == 0 else f"block of {a.size} rows")
     out = [s for g in groups for s in g["segments"]]
+    if blacks:
+        out = sorted(list(out) + blacks, key=lambda s: s["it_start_ms"])
     nf = clamp_to_fade(out, source_fade_ms(a.work, cfg["src_video"]))
     if nf: print(f"{nf} clip(s) ended before the source's closing fade to black")
     for x, y in zip(out, out[1:]):

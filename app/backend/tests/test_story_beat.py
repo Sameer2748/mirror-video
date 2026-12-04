@@ -72,6 +72,14 @@ def test_proceed_gaps_the_missing_half_and_skips_too_many_gaps(tmp_path):
     (work / "decisions.json").write_text(json.dumps(D))
     assert sb.story_gap_n(work) >= 10
     assert dec.too_many_gaps(work) is False
+    assert sb.unmatched_covers(work, 0.0, 5.0) is True
+    assert sb.unmatched_covers(work, 15.0, 20.0) is False
+    import sys
+    from pathlib import Path as P
+    sys.path.insert(0, str(P(__file__).resolve().parents[1] / "pipeline_tools"))
+    import dubstitch as D
+    assert D.keep_story_black(work, 0, 5000) is True
+    assert D.keep_story_black(work, 15000, 20000) is False
 
 
 def test_ordinary_too_many_gaps_still_blocks(tmp_path):
