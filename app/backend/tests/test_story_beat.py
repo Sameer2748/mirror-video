@@ -1,0 +1,119 @@
+import json
+from pathlib import Path
+
+from dubstudio.pipeline import decisions as dec
+from dubstudio.pipeline import story_beat as sb
+from dubstudio.pipeline.steps import plan
+from dubstudio import presets
+
+
+def _sents(work, side, rows):
+    (Path(work) / f"sentences_{side}.json").write_text(json.dumps({
+        "sentences": [
+            {"idx": i, "text": t, "start_ms": i * 1000, "end_ms": i * 1000 + 900}
+            for i, t in enumerate(rows)
+        ]
+    }))
+
+
+def test_plan_checks_story_beats_before_matching():
+    show = {"code": "TAB", "profile": presets.preset("NEW")}
+    ep = {"number": 1, "work_dir": "/w", "output_dir": "/o"}
+    _, st = plan(show, ep, {"src_video": "/v.mp4", "dub_audio": "/a.mp3"})
+    names = [s["step"] for s in st]
+    assert names.index("story_beat") < names.index("analyze")
+    assert next(s for s in st if s["step"] == "analyze")["needs"] == ["story_beat"]
+
+
+def test_same_story_start_middle_end_is_ok(tmp_path):
+    work = tmp_path / "ok"
+    work.mkdir()
+    lines = [f"Natalia nodded at the door then walked into the hall {i}" for i in range(24)]
+    _sents(work, "dub", lines)
+    _sents(work, "src", lines)
+    data = sb.check(work)
+    assert data["ok"] is True
+    assert data["start"] == "same"
+    assert data["matching_pct"] >= 70
+
+
+def test_source_start_in_our_middle_is_not_ok(tmp_path):
+    work = tmp_path / "off"
+    work.mkdir()
+    prologue = [f"Wizard castle prologue unique words {i} dragon vault" for i in range(12)]
+    shared = [f"Natalia nodded sharply at Phoebe in the hall {i}" for i in range(12)]
+    _sents(work, "dub", prologue + shared)
+    _sents(work, "src", shared + [f"Later unused source tail {i}" for i in range(12)])
+    data = sb.check(work)
+    assert data["ok"] is False
+    assert data["unmatching_pct"] >= 30
+    assert data["start"] != "same"
+
+
+def test_proceed_gaps_the_missing_half_and_skips_too_many_gaps(tmp_path):
+    work = tmp_path / "part"
+    work.mkdir()
+    prologue = [f"Wizard castle prologue unique words {i} dragon vault" for i in range(12)]
+    shared = [f"Natalia nodded sharply at Phoebe in the hall {i}" for i in range(12)]
+    _sents(work, "dub", prologue + shared)
+    _sents(work, "src", shared)
+    sb.check(work)
+    sb.proceed(work)
+    dub = [{"text": t, "start_ms": i * 1000, "end_ms": i * 1000 + 900}
+           for i, t in enumerate(prologue + shared)]
+    auto = {i: {"src": max(0, i - 12), "kind": "DP match"} for i in range(24)}
+    kept = sb.drop_unmatched_auto(work, auto, dub)
+    assert all(int(k) >= 12 for k in kept)
+    assert 0 not in {int(k) for k in kept}
+    p = {"dub": dub, "src": [{"text": t} for t in shared], "auto": {str(k): v for k, v in kept.items()}}
+    (work / "prep.json").write_text(json.dumps(p))
+    D = {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}
+    sb.stamp_story_gaps(work, D)
+    (work / "decisions.json").write_text(json.dumps(D))
+    assert sb.story_gap_n(work) >= 10
+    assert dec.too_many_gaps(work) is False
+
+
+def test_ordinary_too_many_gaps_still_blocks(tmp_path):
+    w = tmp_path / "g"
+    w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(10)]
+    src = [{"text": f"S{i} word extra"} for i in range(10)]
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": {"0": {"src": 0, "kind": "DP match"}}}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {},
+        "gap": {str(i): "x" for i in range(1, 9)}, "unused_notes": {},
+    }))
+    assert dec.too_many_gaps(w)
+
+
+def test_match_visit_waits_for_story_beat(tmp_path, monkeypatch):
+    from dubstudio.runner import Runner
+    from dubstudio import cloud
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "sentences_src.json").write_text("{}")
+    (work / "sentences_dub.json").write_text("{}")
+    log = tmp_path / "job.log"
+    ctx = {"W": str(work)}
+    def job(step, status="waiting"):
+        return {"id": hash(step) % 10000, "episode_id": 1, "run": 1, "step": step, "status": status,
+                "log_path": str(log), "params": {"cmd": ["{py}", "dubstitch.py", step], "ctx": ctx}}
+    sent = {}
+    monkeypatch.setattr(cloud, "run_chain", lambda *a, **k: sent.update(steps=[n for n, _ in a[3]]) or {"ok": True, "rc": 0})
+    runner = Runner(None)
+    runner._jobs_by_step = lambda j: {
+        "mksrt_dub": job("mksrt_dub"),
+        "sentences_src": job("sentences_src"),
+        "sentences_dub": job("sentences_dub"),
+        "story_beat": job("story_beat", "needs_input"),
+        "analyze": job("analyze"),
+        "merged": job("merged"),
+    }
+    runner.episode_context = lambda eid: ({"code": "X"}, {"id": 1, "number": 1, "work_dir": str(work)}, {})
+    runner._set = lambda j, **vals: None
+    runner._expand = lambda cmd: cmd
+    runner._wait_for_work_files = lambda *a, **k: True
+    runner._run_match(job("mksrt_dub"))
+    assert "analyze" not in sent.get("steps", [])
+    assert "merged" not in sent.get("steps", [])

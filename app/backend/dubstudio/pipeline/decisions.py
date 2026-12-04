@@ -56,9 +56,18 @@ def gap_counts(work):
 
 
 def too_many_gaps(work, max_frac=MAX_GAP_SHARE):
-    """True when matching gapped so many rows that render would play leftover footage, not the story."""
+    """True when matching gapped so many rows that render would play leftover footage, not the story.
+
+    Story-beat gaps (user already accepted a partial source file) do not count."""
     g, n = gap_counts(work)
-    return n > 0 and g / n > max_frac
+    if n <= 0:
+        return False
+    from .story_beat import story_gap_n
+    story = story_gap_n(work)
+    other, rest = g - story, n - story
+    if rest <= 0:
+        return False
+    return other / rest > max_frac
 
 
 def flagged_rows(work):
@@ -76,6 +85,8 @@ def accept_auto(work):
                                                  for i in case_a},
          "repeat": {}, "gap": {str(i): "no automatic match (accepted automatically in Dub Studio)" for i in unmatched},
          "unused_notes": {}}
+    from .story_beat import stamp_story_gaps
+    stamp_story_gaps(work, d)
     (Path(work) / "decisions.json").write_text(json.dumps(d, indent=1, ensure_ascii=False))
     resolve_overlaps(work)
     return {"confirmed": len(case_a), "gaps": len(unmatched)}
@@ -106,6 +117,8 @@ def cover_flagged(work):
         elif i in unmatched_set:
             D.setdefault("gap", {})[str(i)] = (
                 "no automatic match (accepted automatically in Dub Studio)")
+    from .story_beat import stamp_story_gaps
+    stamp_story_gaps(w, D)
     spec = to_spec(p, D, "# Step 2 decisions (flagged leftovers covered)")
     from_spec(w, spec)
     return miss

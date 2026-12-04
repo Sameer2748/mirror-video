@@ -46,7 +46,25 @@ export default function Processing({ ep, reload, goMatching }: { ep: Episode; re
           {!ended && <button className="danger" onClick={() => confirm("Stop every step of this episode?") && act(() => api.post(`/api/episodes/${ep.id}/cancel`))}>Cancel all</button>}
           {ended && <button onClick={() => confirm("Start a new run of every step? Each tool resumes or redoes its own work.") && act(() => api.post(`/api/episodes/${ep.id}/process`))}>Process again</button>}
         </div>
-        {needs && needs.step !== "review" && (
+        {needs && needs.step === "story_beat" && (
+          <div className="warn" style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start" }}>
+            <b>Story is not matching this source video.</b>
+            <span>{needs.message}</span>
+            {ep.story_beat && (
+              <span>
+                Matching <b>{ep.story_beat.matching_pct ?? "?"}%</b>
+                {" · "}not matching <b>{ep.story_beat.unmatching_pct ?? "?"}%</b>
+                {" · "}start {ep.story_beat.start} · middle {ep.story_beat.middle} · end {ep.story_beat.end}
+                {ep.story_beat.overlap_dub_start_ms != null && ep.story_beat.overlap_dub_end_ms != null
+                  ? ` · overlap in our video ${fmtDur(ep.story_beat.overlap_dub_start_ms / 1000)}–${fmtDur(ep.story_beat.overlap_dub_end_ms / 1000)}`
+                  : ""}
+              </span>
+            )}
+            <span className="muted">Later steps are stopped. You can still make only the matching part. The rest stays a gap. No B-roll on the missing part.</span>
+            <button className="primary" onClick={() => confirm("Make only the part that matches this source video? The rest stays empty.") && act(() => api.post(`/api/episodes/${ep.id}/story-beat/proceed`))}>Make the matching part</button>
+          </div>
+        )}
+        {needs && needs.step !== "review" && needs.step !== "story_beat" && (
           <div className="warn row-between">
             <span><b>Waiting for you:</b> {needs.message}</span>
             <button className="primary" onClick={goMatching}>Check matching</button>

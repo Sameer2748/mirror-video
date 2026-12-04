@@ -6,6 +6,7 @@ from .config import cfg
 from .db import now
 from .events import bus
 from .pipeline import steps as pipeline_steps, decisions as dec
+from .pipeline import story_beat as story_beat
 from . import cloud, deliver, envfile, scan, storage, timeline
 
 DONE = {"done", "skipped"}
@@ -20,7 +21,7 @@ def visit_head(chain, rows, done=None):
 # Website-disk misses after R2-only fetch. Retry ourselves — do not ask for Process or a Retry click.
 WORK_RETRY_STEPS = {"translate", "merged", "sharpness", "decisions", "facemap", "analyze", "lip_mesh",
                     "mksrt_src", "mksrt_dub", "proxy", "lip_gpu", "words_src", "words_dub",
-                    "sentences_src", "sentences_dub"}
+                    "sentences_src", "sentences_dub", "story_beat"}
 WORK_RETRY_MARKERS = ("config.json", "prep.json", "_unpack_tars/", "matching files", "lips_nets",
                       "ranges.json", "previous step", "No space left", "claude_sentences.py",
                       "_dynamic.srt")
@@ -1434,6 +1435,17 @@ class Runner:
         cmd = (j.get("params") or {}).get("cmd") or []
         return bool(cls._dynamic_srt_args(cmd))
 
+    def _story_beat_allows(self, j):
+        """Analyze only after the story-beat gate is done (ok, or the user said make the matching part)."""
+        by = self._jobs_by_step(j)
+        sj = by.get("story_beat")
+        if not sj:
+            return True
+        if sj.get("status") in DONE:
+            return True
+        work = ((j.get("params") or {}).get("ctx") or {}).get("W")
+        return bool(work and story_beat.allows_analyze(work))
+
     def _run_match(self, j):
         """Whisper through matching, then preview, sharpness, translation, on one CPU.
         The decision pause stays on the website."""
@@ -1441,9 +1453,12 @@ class Runner:
         show, ep, assets = self.episode_context(j["episode_id"])
         by = self._jobs_by_step(j)
         named, to_mark = [], []
+        beat_ok = self._story_beat_allows(j)
         for step in cloud.SCRIPT_CHAIN:
             sj = by.get(step)
             if not sj or sj["status"] in DONE:
+                continue
+            if step in ("analyze", "merged", "translate") and not beat_ok:
                 continue
             if step == "merged":
                 named.append(("merged", list(cloud.MERGED_CMD)))
@@ -1536,13 +1551,23 @@ class Runner:
             if name in ("tail", "render_tail"):
                 return self._run_cloud_tail(j)
             return self._run_cut(j)
-        missing = self._missing_work(ep["work_dir"], cloud.produced_work_files(name))
+        want = cloud.produced_work_files(name)
+        if name == "match":
+            ran = {n for n, _ in named}
+            want = []
+            if ran & {"sentences_src", "words_src", "mksrt_src"}:
+                want.append("sentences_src.json")
+            if ran & {"sentences_dub", "words_dub", "mksrt_dub"}:
+                want.append("sentences_dub.json")
+            if "analyze" in ran:
+                want.extend(["prep.json", cloud.CONFIG])
+        missing = self._missing_work(ep["work_dir"], want)
         if missing:
             try:
                 storage.fetch_work_files(show, ep, force=True)
             except Exception:
                 pass
-            missing = self._missing_work(ep["work_dir"], cloud.produced_work_files(name))
+            missing = self._missing_work(ep["work_dir"], want)
         if missing:
             raise RuntimeError(f"{name} finished without " + ", ".join(missing)
                                + " — not marking later steps done")
@@ -2242,6 +2267,38 @@ class Runner:
         cur = self.db.one("SELECT status, attempt FROM jobs WHERE id=?", (j["id"],))
         return not cur or (cur["attempt"] or 0) != (j["attempt"] or 0) or cur["status"] in ("done", "cancelled", "failed", "skipped")
 
+    def _fn_story_beat(self, j):
+        """After both sentence lists: pause if start/middle/end of the dub is not in this source video."""
+        work = j["params"]["ctx"]["W"]
+        if not self._wait_for_work_files(j, ["sentences_src.json", "sentences_dub.json"]):
+            return
+        existing = story_beat.load(work)
+        if existing and (existing.get("ok") or existing.get("proceed")):
+            self._set(j, status="done", progress=1, finished=now(),
+                      message=story_beat.warning_message(existing))
+            return
+        chat = None
+        try:
+            from . import ai
+            if ai.available():
+                chat = lambda prompt: ai.chat(prompt, model="claude-sonnet-5-5", max_tokens=1200)
+        except Exception:
+            chat = None
+        data = story_beat.check(work, chat=chat)
+        try:
+            show, ep, _ = self.episode_context(j["episode_id"])
+            storage.put_file(story_beat.path(work), storage.work_key(show, ep, story_beat.FILE))
+        except Exception:
+            pass
+        msg = story_beat.warning_message(data)
+        with open(j["log_path"], "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+        if data.get("ok"):
+            self._set(j, status="done", progress=1, finished=now(), message=msg)
+            return
+        self._set(j, status="needs_input", message=msg,
+                  item=f"{data.get('matching_pct')}/{data.get('unmatching_pct')}")
+
     def _fn_decisions_gate(self, j):
         work = j["params"]["ctx"]["W"]
         show, ep, _ = self.episode_context(j["episode_id"])
@@ -2605,6 +2662,18 @@ class Runner:
                            log_path=str(Path(ep["work_dir"]) / "logs" / f"run{run}_{k:02d}_{s['step']}.log"),
                            created=now())
             added.append(s["step"])
+        if "story_beat" in added:
+            aj = self.db.one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='analyze'",
+                             (ep_id, run))
+            sb = self.db.one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='story_beat'",
+                             (ep_id, run))
+            if aj and aj["status"] in DONE | {"running"}:
+                if sb and sb["status"] == "waiting":
+                    self._set(sb, status="skipped", message="matching already ran on this run")
+            elif aj and aj["status"] in ("waiting", "blocked"):
+                needs = list(aj.get("needs") or [])
+                if "story_beat" not in needs:
+                    self.db.update("jobs", aj["id"], needs=needs + ["story_beat"])
         return added
 
     def rerun_from(self, ep_id, step):

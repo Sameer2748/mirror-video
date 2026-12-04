@@ -122,9 +122,11 @@ def plan(show, episode, assets):
     add("sentences_dub", [py, str(PL / "claude_sentences.py"), "--work", str(W), "--side", "dub", "--out-json",
                           str(W / "sentences_dub.json"), "--out-srt", dub_match], ["words_dub"], ai=True,
         label="Dub sentences (Sonnet; CJK/Indic only, Latin skipped)")
+    add("story_beat", fn="story_beat", needs=["sentences_src", "sentences_dub"], resource="none",
+        label="Story beat check (start / middle / end)")
     add("analyze", [py, T("dubstitch.py"), "analyze", "--work", str(W), "--dub-srt", dub_match, "--dub-audio",
                     assets["dub_audio"], "--src-srt", src_match, "--src-video", assets["src_video"], "--models", M,
-                    "--clauses", C] + CL, ["words_src", "words_dub", "sentences_src", "sentences_dub"],
+                    "--clauses", C] + CL, ["story_beat"],
         label="Automatic matching")
     add("merged", fn="merged", needs=["analyze"], resource="none", label="Reading view (merged.txt)")
     add("decisions", fn="decisions_gate", needs=["merged"], resource="none", label="Check matching (decisions)")

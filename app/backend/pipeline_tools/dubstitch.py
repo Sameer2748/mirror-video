@@ -828,7 +828,12 @@ def cmd_analyze(a):
     dub, src = sides["dub"], sides["src"]
     sim = similarity([c.text for c in dub], [c.text for c in src], cfg["models"])
     auto = auto_match(sim)
-    save(a.work, "prep.json", dict(dub=[asdict(c) for c in dub], src=[asdict(c) for c in src],
+    try:
+        from dubstudio.pipeline.story_beat import drop_unmatched_auto
+        auto = drop_unmatched_auto(a.work, auto, dub)
+    except Exception:
+        pass
+    save(a.work, "prep.json", dict(dub=[asdict(c) for c in dub], src=[asdict(c) for c in src],)
                                    sim=[[round(x, 5) for x in r] for r in sim],
                                    auto={str(k): v for k, v in auto.items()}))
     def srcline(j): return f"SRC#{j} [{fmt(src[j].start_ms)}] {src[j].text!r}"

@@ -23,6 +23,12 @@ export type Episode = {
   batch_id?: number | null; have?: string[]; ready?: boolean;
   step?: string | null; step_label?: string | null; step_message?: string | null;
   steps_done?: number; steps?: number;
+  story_beat?: {
+    ok?: boolean; proceed?: boolean; start?: string; middle?: string; end?: string;
+    matching_pct?: number; unmatching_pct?: number; reason?: string;
+    need_other_source?: string | null;
+    overlap_dub_start_ms?: number; overlap_dub_end_ms?: number;
+  } | null;
 };
 export type BatchEpisode = {
   id: number; show_id: number; number: number; status: string; display_status?: string | null; progress?: number | null;

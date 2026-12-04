@@ -491,6 +491,11 @@ def _episode_full(eid):
     e["output_existing"] = sorted(c.name for c in out.iterdir() if not c.name.startswith(".")) if e["output_dir"] and out.is_dir() else []
     if e["status"] == "queued":
         e["queue_position"] = runner().queue_position(eid)
+    try:
+        from .pipeline import story_beat as _sb
+        e["story_beat"] = _sb.load(e["work_dir"])
+    except Exception:
+        e["story_beat"] = None
     return e
 
 
@@ -1472,6 +1477,23 @@ def delete_episode(eid: int):
 
 
 # ---------------- processing and the queue ----------------
+@app.post("/api/episodes/{eid}/story-beat/proceed")
+def story_beat_proceed(eid: int):
+    """User accepted a partial source file: match only the overlapping story, leave the rest as gaps."""
+    e = _get("episodes", eid)
+    from .pipeline import story_beat as sb
+    if not sb.load(e["work_dir"]):
+        raise HTTPException(409, "the story beat check has not run yet")
+    data = sb.proceed(e["work_dir"])
+    run = runner().latest_run(eid)
+    j = db().one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='story_beat'", (eid, run)) if run else None
+    if j and j["status"] == "needs_input":
+        runner()._set(j, status="done", progress=1, finished=now(),
+                      message=sb.warning_message(data) + " Making the matching part.")
+        runner().wake.set()
+    return {**_episode_full(eid), "story_beat": data}
+
+
 @app.post("/api/episodes/{eid}/process")
 def process(eid: int):
     """Put the episode in the line. It starts at once when the machine is free, else it waits its turn

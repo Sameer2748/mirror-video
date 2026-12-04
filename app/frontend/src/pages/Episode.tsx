@@ -10,11 +10,14 @@ import { RenderRow } from "./Renders";
 
 const TABS = [["files", "Files"], ["processing", "Processing"], ["matching", "Check matching"], ["outputs", "Deliverables"]] as const;
 
-function defaultTab(status: string) {
-  if (status === "new") return "files";
-  if (status === "needs_input") return "matching";
-  if (status === "review") return "processing";
-  if (status === "done") return "outputs";
+function defaultTab(ep: { status: string; jobs?: { step: string; status: string }[] }) {
+  if (ep.status === "new") return "files";
+  if (ep.status === "needs_input") {
+    if ((ep.jobs || []).some((j) => j.step === "story_beat" && j.status === "needs_input")) return "processing";
+    return "matching";
+  }
+  if (ep.status === "review") return "processing";
+  if (ep.status === "done") return "outputs";
   return "processing";
 }
 
@@ -40,7 +43,7 @@ export default function EpisodePage() {
   });
 
   if (!ep) return <div className="page"><ErrorBox error={err} /></div>;
-  const cur = tab || defaultTab(ep.status);
+  const cur = tab || defaultTab(ep);
   const go = (t: string) => nav(`/episodes/${eid}/${t}`);
   const canEdit = ep.jobs.some((j) => j.step === "groups" && j.status === "done");
   const prog = ep.jobs.length ? ep.jobs.reduce((a, j) => a + (["done", "skipped"].includes(j.status) ? 1 : j.progress || 0), 0) / ep.jobs.length : 0;

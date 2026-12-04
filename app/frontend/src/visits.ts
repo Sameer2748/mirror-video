@@ -7,7 +7,7 @@ export const VISITS: VisitDef[] = [
   { id: "fetch", title: "Get the files", steps: ["fetch"] },
   { id: "ingest", title: "Check files", steps: ["ingest"] },
   { id: "lip", title: "Lip scan", steps: ["lip_gpu", "lip_mesh", "lip_merge"], machine: "8 CPUs, from ingest" },
-  { id: "match", title: "Whisper → matching", steps: ["mksrt_dub", "mksrt_src", "words_dub", "sentences_dub", "words_src", "sentences_src", "analyze", "merged", "proxy", "sharpness", "translate"], machine: "one CPU" },
+  { id: "match", title: "Whisper → matching", steps: ["mksrt_dub", "mksrt_src", "words_dub", "sentences_dub", "words_src", "sentences_src", "story_beat", "analyze", "merged", "proxy", "sharpness", "translate"], machine: "one CPU" },
   { id: "decisions", title: "Check matching", steps: ["decisions"] },
   { id: "cut", title: "Sheet → library", steps: ["sheet", "manifest", "lipsync", "groups", "library", "captions"], machine: "one CPU, after matching" },
   { id: "facemap", title: "Face map", steps: ["facemap"], machine: "GPU, after library" },

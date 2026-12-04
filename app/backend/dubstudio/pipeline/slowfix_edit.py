@@ -223,6 +223,13 @@ for gi, g in enumerate(grp["groups"]):
 # One unit per SENTENCE (row) first. The subject is decided for each sentence; a neighbour joins it only when
 # the who-call gives the same people, so a row about someone else never borrows another row's B-roll.
 row_units = [make_unit([r], gi) for gi, rows in runs for r in rows]
+try:
+    from dubstudio.pipeline.story_beat import unmatched_row_set
+    _skip = unmatched_row_set(W)
+    if _skip:
+        row_units = [u for u in row_units if not any(r in _skip for r in u["rows"])]
+except Exception:
+    pass
 
 # ---------------- 2. who should be on screen: one text call per sentence ----------------
 if not row_units:

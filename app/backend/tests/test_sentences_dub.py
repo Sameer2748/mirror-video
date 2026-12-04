@@ -39,8 +39,9 @@ def test_wbm_plan_has_sentences_dub_before_analyze():
                    {"number": 1, "work_dir": "/w", "output_dir": "/o"},
                    {"src_video": "/v.mp4", "dub_audio": "/a.wav"})
     names = [s["step"] for s in st]
-    assert names.index("sentences_dub") < names.index("analyze")
+    assert names.index("sentences_dub") < names.index("story_beat") < names.index("analyze")
     by = {s["step"]: s for s in st}
-    assert "sentences_dub" in by["analyze"]["needs"]
+    assert by["analyze"]["needs"] == ["story_beat"]
+    assert "sentences_dub" in by["story_beat"]["needs"]
     cmd = " ".join(by["sentences_dub"]["cmd"])
     assert "--side dub" in cmd and "sentences_dub.json" in cmd
