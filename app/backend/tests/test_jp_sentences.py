@@ -25,7 +25,7 @@ def _tok(text, t0=0.0):
     i, chars = 0, list(text)
     while i < len(chars):
         ch = chars[i]
-        if ch in jp.TERM | jp.CLOSE | jp.OPEN | jp.COMMA | set("?!"):
+        if ch in jp.TERM | jp.CLOSE | jp.OPEN | jp.COMMA | set("?.!"):
             if words:
                 a, b, tx = words[-1]
                 extra = ch
@@ -81,6 +81,28 @@ def test_closer_then_narration_splits():
     assert texts[1].startswith("ウィルソン")
 
 
+def test_ascii_period_after_kana_is_a_sentence_end():
+    words = _tok("宴席だ.次の朝だった.")
+    texts = [r[2] for r in jp.split_words(words)]
+    assert texts == ["宴席だ.", "次の朝だった."]
+
+
+def test_ascii_period_does_not_split_doko_kara():
+    """HIH EP1: Whisper wrote どこ.からともなく as two cards."""
+    words = _tok("ウィルソン氏がどこ.からともなくチャーリーを見つけ出した。")
+    texts = [r[2] for r in jp.split_words(words)]
+    assert len(texts) == 1
+    assert "どこ.からともなく" in texts[0]
+
+
+def test_parentheses_are_not_a_sentence_end():
+    words = _tok("彼（チャーリー）は家に帰った。次の日だった。")
+    texts = [r[2] for r in jp.split_words(words)]
+    assert len(texts) == 2
+    assert "（チャーリー）" in texts[0]
+    assert texts[1].startswith("次の日")
+
+
 def test_short_question_is_kept():
     words = _tok("「え？」")
     texts = [r[2] for r in jp.split_words(words)]
@@ -106,6 +128,8 @@ def test_split_jp_text_matches_uploaded_script_head():
     assert parts[6].startswith("「おばあ様が熱心")
     assert parts[8].startswith("ウィルソン夫人")
     assert all("」「" not in p for p in parts)
+    assert jp.split_jp_text("どこ.からともなく見つけ出した。次だ。") == [
+        "どこ.からともなく見つけ出した。", "次だ。"]
 
 
 def test_live_ep1_5_transcriptions_have_clean_quote_cuts():

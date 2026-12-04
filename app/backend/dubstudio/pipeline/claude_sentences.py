@@ -251,6 +251,7 @@ def main():
     if jp_cut:
         out_spans = jp.attach_quotes(words, [(a, b) for a, b, _ in out_spans])
         out_spans = jp.merge_crumbs(words, out_spans)
+        out_spans = jp.merge_continuations(words, out_spans)
 
     rows = []
     for i, (a, b, tx) in enumerate(out_spans):
