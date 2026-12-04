@@ -3,6 +3,43 @@ format), or accept the automatic matches (Case A rows confirmed, unmatched rows 
 import json, re
 from pathlib import Path
 
+# One dub row may cover a short merged beat (two source lines, maybe one unused of the same beat).
+# HIH-JP-US EP1: AI full-read assigned S0–S9 to D0; overlap-gap then dropped the rest of the episode.
+MAX_SRC_SPAN = 3
+# Sheet may run with gaps; past this share the cut is junk (HIH-JP-US EP1: 173/199). Stop for Check matching.
+MAX_GAP_SHARE = 0.35
+
+
+def clip_src_span(s, max_span=MAX_SRC_SPAN):
+    """Keep a source span short so later unused lines stay for later dub rows."""
+    if isinstance(s, int):
+        return s
+    if not (isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) for x in s)):
+        return s
+    a, b = s[0], s[1]
+    if a > b:
+        a, b = b, a
+    if b - a + 1 > max_span:
+        return a
+    return [a, b] if a != b else a
+
+
+def gap_counts(work):
+    w = Path(work)
+    if not (w / "prep.json").is_file() or not (w / "decisions.json").is_file():
+        return 0, 0
+    p = json.loads((w / "prep.json").read_text())
+    D = json.loads((w / "decisions.json").read_text())
+    n = len(p.get("dub") or [])
+    g = len(D.get("gap") or {})
+    return g, n
+
+
+def too_many_gaps(work, max_frac=MAX_GAP_SHARE):
+    """True when matching gapped so many rows that render would play leftover footage, not the story."""
+    g, n = gap_counts(work)
+    return n > 0 and g / n > max_frac
+
 
 def flagged_rows(work):
     """Rows `sheet` refuses without a decision: unmatched + Case A."""

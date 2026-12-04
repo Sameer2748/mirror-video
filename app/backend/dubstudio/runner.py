@@ -2274,6 +2274,15 @@ class Runner:
                     dec.resolve_overlaps(work)
                 except Exception:
                     pass
+                if dec.too_many_gaps(work):
+                    g, n = dec.gap_counts(work)
+                    msg = (f"{g} of {n} rows were gapped after matching — "
+                           "Check matching (do not render)")
+                    cur = self.db.one("SELECT status, message FROM jobs WHERE id=?", (j["id"],))
+                    if cur["status"] != "needs_input" or cur["message"] != msg:
+                        self._set(j, status="needs_input", message=msg, item=str(g))
+                    time.sleep(1.0)
+                    continue
                 if cloud.stretch("cut"):
                     # mkdec checks the decisions. It runs as the first command of the cut visit, on the
                     # rented machine: this server does not have the pipeline scripts.

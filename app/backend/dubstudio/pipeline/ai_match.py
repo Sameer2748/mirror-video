@@ -33,8 +33,10 @@ How to read one row (the n-1/n+1 method):
    with a neighbour just so it has footage. (Not black: the scene edit covers a gap with B-roll of the same place.)
    A row IS matched when a source sentence carries its meaning: the same line reworded, a clause of it (then group),
    or an unused source line of the same moment.
-6. A row often tells TWO source sentences (the adaptation merged them): give it the span [a,b], so its clip shows
-   the whole moment and does not play in slow motion. The same for a nearby UNUSED line that belongs to its beat.
+6. A row may tell TWO source sentences (the adaptation merged them): give it a SHORT span [a,b] of at most 3
+   consecutive source lines of that same beat. Never dump S0–S9 (or any long unused block) onto an early dub row;
+   those later source lines belong to later dub rows. Slow motion is fixed by grouping clauses, not by stealing
+   the rest of the episode.
 7. A spoken line (quotes, "disse", a question to someone) should show the character who says it (mind the name list).
 8. After these checks, a row whose meaning no source sentence carries is NOT FOUND ("gap"). Do not force a match: say
    in the reason which neighbours / unused lines you checked and that the story is changed here.
@@ -194,6 +196,10 @@ def _build(p, flagged, props, model):
             rec["second_look"] = True
         if r in done:
             rec["note"] = "covered by an earlier group"; out.append(rec); continue
+        if act in ("assign", "group") and s is not None:
+            s = dec.clip_src_span(s)
+            d["src"] = s
+            rec["src"] = s
         if act == "gap" or (act in ("assign", "group") and s is None):
             spec.append(f'GAP({r},{json.dumps(_kw(p["dub"][r]["text"]), ensure_ascii=False)},{json.dumps(tag, ensure_ascii=False)})')
         elif act == "confirm":
@@ -319,8 +325,9 @@ def apply_group_rule(work, result, check, log=print):
 REVIEW = """You are now doing the FULL read of the manual (Step 2): every dub row is checked, not only the flagged
 ones. The automatic matcher pairs sentences by similarity and is often right, but it makes these mistakes, which a
 person reading the episode fixes:
-- a dub row that tells the beat of TWO source sentences gets only one of them (the other stays unused or goes to a
-  neighbour), so its clip shows half the moment and plays in slow motion -> "assign" the span [a,b];
+- a dub row that tells the beat of TWO source sentences gets only one of them -> "assign" a SHORT span [a,b]
+  of at most 3 consecutive source lines of that same beat. Do not assign a long unused block (S0-S9 on D0)
+  to fix slow motion; later source lines belong to later dub rows;
 - two or three dub rows that are clauses of ONE source sentence are spread over neighbouring sentences ->
   "group" them on that sentence (or span);
 - a row sent to the wrong moment (another character, another action, out of story order) -> "assign" the right line.
@@ -402,6 +409,7 @@ def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, w
                 except (TypeError, ValueError):
                     continue
                 if lo <= r <= hi and d.get("action") in ("assign", "group") and _valid_src(d.get("src"), ns):
+                    d = dict(d, src=dec.clip_src_span(d.get("src")))
                     changes[r] = d
     dec_of, groups = _decided(p, D, set(case_a))
     applied = []
@@ -550,7 +558,14 @@ def review_unused(work, p, spec, names, model, usage, log, case_a=(), per_call=8
             D.setdefault("unused_notes", {})[str(j)] = "AI: " + (d.get("reason") or "not told in the dub")
             continue
         f0, f1 = ext.get(r, cur[r])
-        ext[r] = (min(f0, j), max(f1, j))
+        f0, f1 = min(f0, j), max(f1, j)
+        if f1 - f0 + 1 > dec.MAX_SRC_SPAN:
+            report["left"].append(j)
+            D.setdefault("unused_notes", {})[str(j)] = (
+                "left unused: attaching it would give the neighbour more than "
+                f"{dec.MAX_SRC_SPAN} source lines")
+            continue
+        ext[r] = (f0, f1)
         report["attached"].append([j, r, d.get("reason") or ""])
     in_group = {m: g for g in D.get("groups", []) for m in g["members"]}
     for r, (f0, f1) in ext.items():

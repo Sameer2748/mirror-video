@@ -103,6 +103,32 @@ def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
     assert dec.overlap_pairs(w) == []
 
 
+def test_clip_src_span_keeps_later_source_for_later_rows():
+    assert dec.clip_src_span(4) == 4
+    assert dec.clip_src_span([10, 12]) == [10, 12]
+    assert dec.clip_src_span([0, 9]) == 0
+    assert dec.clip_src_span([3, 3]) == 3
+
+
+def test_too_many_gaps_blocks_a_mostly_gapped_episode(tmp_path):
+    w = tmp_path / "g"; w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(10)]
+    src = [{"text": f"S{i} word extra"} for i in range(10)]
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": {"0": {"src": 0, "kind": "DP match"}}}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {},
+        "gap": {str(i): "x" for i in range(1, 9)}, "unused_notes": {},
+    }))
+    assert dec.gap_counts(w) == (8, 10)
+    assert dec.too_many_gaps(w)
+    from dubstudio import cloud
+    try:
+        cloud.prepare_cut_decisions(w, log=lambda m: None)
+        raise AssertionError("mostly-gapped cut must not send")
+    except RuntimeError as ex:
+        assert "of 10 rows were gapped" in str(ex)
+
+
 def test_cover_flagged_keeps_groups_and_fills_leftover_case_a(tmp_path):
     """AI matching can leave a Case A row and an unmatched row; do not wipe the group."""
     w = tmp_path / "jp"; w.mkdir()
