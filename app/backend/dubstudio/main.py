@@ -1504,6 +1504,13 @@ def story_beat_proceed(eid: int):
     if not sb.load(e["work_dir"]):
         raise HTTPException(409, "the story beat check has not run yet")
     data = sb.proceed(e["work_dir"])
+    try:
+        from . import storage
+        show = db().one("SELECT * FROM shows WHERE id=?", (e["show_id"],))
+        if show and storage.configured():
+            storage.put_file(sb.path(e["work_dir"]), storage.work_key(show, e, sb.FILE))
+    except Exception:
+        pass
     run = runner().latest_run(eid)
     j = db().one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='story_beat'", (eid, run)) if run else None
     if j and j["status"] == "needs_input":
