@@ -1800,6 +1800,46 @@ def _versions(eid):
     return [{**{k: v for k, v in r.items() if k != "body"}, "base": (r["body"] or {}).get("base")} for r in rows]
 
 
+def _put_timeline_draft(eid, tl, work=None):
+    """Autosave: one Postgres row per episode (survives a website restart). The file is only a local cache."""
+    saved = time.time()
+    tl = dict(tl)
+    tl["saved"] = saved
+    body = {k: tl.get(k) for k in ("base", "total_ms", "clips", "approved", "saved")}
+    body["v2"] = tl.get("v2") or []
+    body["tracks"] = tl.get("tracks") or {}
+    body["version"] = tl.get("version") or 0
+    if db().one("SELECT episode_id FROM timeline_drafts WHERE episode_id=?", (eid,)):
+        db().ex("UPDATE timeline_drafts SET body=?, saved=?, version=? WHERE episode_id=?",
+                (body, saved, body["version"], eid))
+    else:
+        db().ex("INSERT INTO timeline_drafts (episode_id, body, saved, version) VALUES (?,?,?,?)",
+                (eid, body, saved, body["version"]))
+    if work:
+        Path(work).mkdir(parents=True, exist_ok=True)
+        (Path(work) / "timeline_draft.json").write_text(json.dumps(tl, ensure_ascii=False))
+    return tl
+
+
+def _get_timeline_draft(eid, work=None):
+    row = db().one("SELECT body, saved, version FROM timeline_drafts WHERE episode_id=?", (eid,))
+    draft = dict(row["body"]) if row and isinstance(row.get("body"), dict) else None
+    if draft is not None:
+        draft["saved"] = float(row["saved"] or draft.get("saved") or 0)
+        draft.setdefault("version", row.get("version") or 0)
+    file_draft = tlm._load(Path(work) / "timeline_draft.json") if work else None
+    if file_draft and (not draft or float(file_draft.get("saved") or 0) > float(draft.get("saved") or 0)):
+        # leftover disk draft from before Postgres: keep the newer one and write it into the table
+        draft = _put_timeline_draft(eid, file_draft, work)
+    return draft
+
+
+def _clear_timeline_draft(eid, work=None):
+    db().ex("DELETE FROM timeline_drafts WHERE episode_id=?", (eid,))
+    if work:
+        (Path(work) / "timeline_draft.json").unlink(missing_ok=True)
+
+
 def _current_timeline(eid, work):
     v1 = tlm.build_v1(work)
     if v1 is None:
@@ -1810,7 +1850,7 @@ def _current_timeline(eid, work):
     tl["holes"] = v1.get("holes") or []
     if row:
         tl["version"] = row["version"]
-    draft = tlm._load(Path(work) / "timeline_draft.json")
+    draft = _get_timeline_draft(eid, work)
     if draft and draft.get("base") == v1["base"] and draft.get("saved", 0) > (row["created"] if row else 0):
         draft["draft"] = True; draft.setdefault("version", tl.get("version", 0)); tl = draft
     return tl
@@ -1890,8 +1930,8 @@ def save_timeline(eid: int, body: dict = Body(...)):
     tl, fl, counts, probs = _check(eid, body, work)
     tl["base"] = v1["base"]
     if body.get("draft"):
-        tl["saved"] = time.time(); tl["version"] = body.get("version", 0)
-        (Path(work) / "timeline_draft.json").write_text(json.dumps(tl, ensure_ascii=False))
+        tl["version"] = body.get("version", 0)
+        _put_timeline_draft(eid, tl, work)
         return {"draft": True, "counts": counts, "problems": probs}
     if probs:
         raise HTTPException(400, "; ".join(probs[:5]))
@@ -1983,7 +2023,7 @@ def _kick_render(eid, body, note=None, force=False):
     v = _new_version(eid, tl, "render", note or "rendered")
     tlm.write_manifest(work, tl, v)
     drop_previous_render(work, e.get("output_dir"))
-    (Path(work) / "timeline_draft.json").unlink(missing_ok=True)
+    _clear_timeline_draft(eid, work)
     _, _, _, ctx = _ep_ctx(eid)
     _deliver_en_srt(work, ctx)
     show_ = _get("shows", e["show_id"])

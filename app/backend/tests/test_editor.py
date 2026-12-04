@@ -102,6 +102,22 @@ def test_write_manifest_keeps_the_pipeline_copy(tmp_path):
     assert json.loads((w / tlm.PIPELINE_COPY).read_text()).get("dub_studio") is None
 
 
+def test_autosave_draft_is_kept_when_the_disk_file_is_gone(env):
+    """KOTU EP10: autosave used to live only as timeline_draft.json on the website box."""
+    from dubstudio import main as M
+    c = env["client"]; s = make_show(c, env["show"])
+    e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 10}).json(); eid = e["id"]
+    w = Path(e["work_dir"])
+    write_manifest(w, [(0, 1000, 0, 1000), (1000, 2000, 5000, 6000)], 2000)
+    tl = tlm.build_v1(w)
+    tl["clips"][1]["s0"], tl["clips"][1]["s1"] = 7000, 7500
+    M._put_timeline_draft(eid, tl, w)
+    (w / "timeline_draft.json").unlink(missing_ok=True)
+    again = M._get_timeline_draft(eid, w)
+    assert not (w / "timeline_draft.json").exists()
+    assert again["clips"][1]["s0"] == 7000 and again["clips"][1]["s1"] == 7500
+
+
 def test_review_gate_render_and_render_again(env):
     c = env["client"]; s = make_show(c, env["show"])
     e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json(); eid = e["id"]
@@ -117,6 +133,10 @@ def test_review_gate_render_and_render_again(env):
     tl["clips"][1]["s0"], tl["clips"][1]["s1"] = 950, 1750
     assert c.put(f"/api/episodes/{eid}/timeline", json={**tl, "draft": True}).json()["draft"] is True
     assert c.get(f"/api/episodes/{eid}/timeline").json()["timeline"]["draft"] is True
+    # Postgres (or SQLite) holds the draft: dropping the website-disk file must not lose the edit
+    (Path(ep["work_dir"]) / "timeline_draft.json").unlink(missing_ok=True)
+    again = c.get(f"/api/episodes/{eid}/timeline").json()["timeline"]
+    assert again.get("draft") is True and again["clips"][1]["s0"] == 950
     assert c.put(f"/api/episodes/{eid}/timeline", json=tl).json()["version"] == 1
     # a hole is refused
     bad = json.loads(json.dumps(tl)); bad["clips"][2]["t0"] = 2100

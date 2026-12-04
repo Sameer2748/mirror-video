@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS mapping (
 CREATE TABLE IF NOT EXISTS timeline_versions (
   id INTEGER PRIMARY KEY, episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE, version INTEGER NOT NULL,
   parent INTEGER, made_by TEXT, note TEXT, body TEXT NOT NULL, created REAL, UNIQUE(episode_id, version));
+CREATE TABLE IF NOT EXISTS timeline_drafts (
+  episode_id INTEGER NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
+  body TEXT NOT NULL, saved REAL NOT NULL, version INTEGER);
 CREATE TABLE IF NOT EXISTS flags (
   id INTEGER PRIMARY KEY, episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE, version INTEGER,
   clip_id TEXT, kind TEXT, severity TEXT, message TEXT, status TEXT DEFAULT 'open', created REAL);
@@ -94,7 +97,12 @@ CREATE INDEX IF NOT EXISTS ix_sessions_token ON sessions(token);
 CREATE INDEX IF NOT EXISTS ix_uploads_ep ON uploads(episode_id, id);
 """
 
-# Existing libraries get these on open (CREATE INDEX IF NOT EXISTS).
+# Existing libraries get these on open (CREATE INDEX / TABLE IF NOT EXISTS).
+EXTRA_TABLES = (
+    """CREATE TABLE IF NOT EXISTS timeline_drafts (
+  episode_id INTEGER NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
+  body TEXT NOT NULL, saved REAL NOT NULL, version INTEGER)""",
+)
 EXTRA_INDEXES = (
     "CREATE INDEX IF NOT EXISTS ix_jobs_status ON jobs(status)",
     "CREATE INDEX IF NOT EXISTS ix_jobs_ep_run_status ON jobs(episode_id, run, status)",
@@ -248,6 +256,8 @@ class DB:
         for table, col, decl in ADDED_COLUMNS:
             if col not in self._columns(table, conn):
                 self._run(conn, f"ALTER TABLE {table} ADD COLUMN {col} {_pg_schema(decl) if self.url else decl}")
+        for sql in EXTRA_TABLES:
+            self._run(conn, _pg_schema(sql) if self.url else sql)
         for sql in EXTRA_INDEXES:
             self._run(conn, sql)
         if not self.url:

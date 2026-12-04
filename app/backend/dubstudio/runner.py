@@ -256,6 +256,10 @@ class Runner:
         reset_work_for_new_run(ep["work_dir"])
         clear_output_dir(ep["output_dir"])
         try:
+            self.db.ex("DELETE FROM timeline_drafts WHERE episode_id=?", (ep_id,))
+        except Exception:
+            pass
+        try:
             storage.drop_cloud_work(show, ep)
         except Exception:
             pass
