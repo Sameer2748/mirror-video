@@ -103,6 +103,41 @@ def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
     assert dec.overlap_pairs(w) == []
 
 
+def test_cover_flagged_keeps_groups_and_fills_leftover_case_a(tmp_path):
+    """AI matching can leave a Case A row and an unmatched row; do not wipe the group."""
+    w = tmp_path / "jp"; w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(4)]
+    src = [{"text": f"S{i} word extra"} for i in range(4)]
+    auto = {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "Case A reuse"}}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [{"members": [0, 2], "src": 0, "reason": "AI group"}],
+        "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {},
+    }))
+    assert dec.missing(w) == [1, 3]
+    assert dec.cover_flagged(w) == [1, 3]
+    D = json.loads((w / "decisions.json").read_text())
+    assert D["groups"][0]["members"] == [0, 2]
+    assert "1" in D["confirm"] and "3" in D["gap"]
+    assert dec.missing(w) == []
+
+
+def test_prepare_cut_covers_leftover_case_a_before_sheet(tmp_path):
+    from dubstudio import cloud
+    w = tmp_path / "cut"; w.mkdir()
+    dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(3)]
+    src = [{"text": f"S{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 900} for i in range(3)]
+    auto = {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "Case A reuse"}}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps(
+        {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}))
+    notes = []
+    cloud.prepare_cut_decisions(w, log=notes.append)
+    D = json.loads((w / "decisions.json").read_text())
+    assert "1" in D["confirm"] and "2" in D["gap"]
+    assert notes and "covered 2 leftover" in notes[-1]
+
+
 def test_prepare_cut_rewrites_spec_after_old_r2_fetch(tmp_path):
     """Retry used to fetch the old spec.py from R2 after resolve; mkdec then rebuilt groups 0."""
     from dubstudio import cloud

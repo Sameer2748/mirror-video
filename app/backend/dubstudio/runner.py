@@ -10,6 +10,13 @@ from . import cloud, deliver, envfile, scan, storage, timeline
 
 DONE = {"done", "skipped"}
 ACTIVE = {"running"}
+
+
+def visit_head(chain, rows, done=None):
+    """First step in a one-machine visit that is not finished. Leftover riders (fast_trim after
+    scene_edit already done) must start this, not stay waiting for the head step."""
+    done = DONE if done is None else done
+    return next((s for s in chain if (rows.get(s) or {}).get("status") not in done | {None}), None)
 # Website-disk misses after R2-only fetch. Retry ourselves — do not ask for Process or a Retry click.
 WORK_RETRY_STEPS = {"translate", "merged", "sharpness", "decisions", "facemap", "analyze", "lip_mesh",
                     "mksrt_src", "mksrt_dub", "proxy", "lip_gpu", "words_src", "words_dub",
@@ -810,16 +817,18 @@ class Runner:
                 continue
             if cloud.stretch("match") and j["step"] in cloud.SCRIPT_CHAIN:
                 rows = self._jobs_by_step(j)
-                first = next((s for s in cloud.SCRIPT_CHAIN
-                              if (rows.get(s) or {}).get("status") not in DONE | {None}), None)
+                first = visit_head(cloud.SCRIPT_CHAIN, rows)
                 if first and j["step"] != first:
                     continue
                 if first == "translate" and self._translate_needs_dynsrt(rows.get("translate") or j):
                     # Dynamic SRT is made on the render tail. Do not start a match visit for it.
                     if (rows.get("render") or {}).get("status") not in DONE:
                         continue
-            if cloud.stretch("scene") and j["step"] in cloud.SCENE_CHAIN and j["step"] != "scene_edit":
-                continue
+            if cloud.stretch("scene") and j["step"] in cloud.SCENE_CHAIN:
+                rows = self._jobs_by_step(j)
+                first = visit_head(cloud.SCENE_CHAIN, rows)
+                if first and j["step"] != first:
+                    continue
             if cloud.chain_wanted() and j["step"] in ("dynsrt", "scene_sheet", "qc", "check"):
                 # First pass rides in render_tail. A Retry of QC/check after render is already
                 # done must still rent a box — otherwise the episode sits "waiting" with idle CPUs.
@@ -1117,6 +1126,10 @@ class Runner:
             return self._run_match(j)
         if not force_local and j["step"] == "sheet" and cloud.stretch("cut"):
             return self._run_cut(j)
+        if (not force_local and j["step"] in ("use_scene", "fast_trim")
+                and cloud.stretch("scene") and cloud.ai_key_allowed()):
+            ctx = (j["params"] or {}).get("ctx") or {}
+            return self._run_scene_visit(j, Path(ctx["W"]), ctx.get("library_dir"))
         if not force_local and cloud.chain_wanted() and j["step"] in cloud.CHAIN:
             return self._run_cloud_tail(j)
         # A step that already rode in a visit is not sent again on its own. A retry of one of those steps
@@ -2250,12 +2263,11 @@ class Runner:
                 continue
             if envfile.flag("DUBSTUDIO_AUTO_GATES", False):
                 self._auto_ai(j, work)
-                if miss:
-                    try:
-                        dec.accept_auto(work)
-                    except Exception:
-                        pass
-                    miss = dec.missing(work)
+                try:
+                    dec.cover_flagged(work)
+                except Exception:
+                    pass
+                miss = dec.missing(work)
             if miss == []:
                 self._write_spec(work)
                 try:
@@ -2422,8 +2434,10 @@ class Runner:
         by = self._jobs_by_step(j)
         script = cloud.stage_scene(work)
         named, to_mark = [], []
-        named.append(("scene_edit", [str(cfg.pipeline_python), str(script), str(work), str(library)]))
-        to_mark.append(j)
+        se = by.get("scene_edit")
+        if se and se["status"] not in DONE:
+            named.append(("scene_edit", [str(cfg.pipeline_python), str(script), str(work), str(library)]))
+            to_mark.append(se)
         use = by.get("use_scene")
         if use and use["status"] not in DONE:
             app_root = Path(work) / "_app"
@@ -2439,6 +2453,8 @@ class Runner:
         if ft and ft["status"] not in DONE and (ft["params"] or {}).get("cmd"):
             named.append(("fast_trim", self._expand(ft["params"]["cmd"])))
             to_mark.append(ft)
+        if not named:
+            raise RuntimeError("the scene visit has no leftover command")
         self._send_visit(j, "scene", named, to_mark, t0, "scene edit through fast trim on one rented machine")
 
     @staticmethod
@@ -2475,7 +2491,10 @@ class Runner:
         return len(s["segments"])
 
     def _fn_use_scene(self, j):
-        n = self.use_scene(j["params"]["ctx"]["W"])
+        ctx = j["params"]["ctx"]
+        if cloud.stretch("scene") and cloud.ai_key_allowed():
+            return self._run_scene_visit(j, Path(ctx["W"]), ctx.get("library_dir"))
+        n = self.use_scene(ctx["W"])
         with open(j["log_path"], "a", encoding="utf-8") as f:
             f.write(f"{n} pieces\n")
         self._set(j, status="done", progress=1, finished=now(), message=f"the scene edit is the edit list: {n} pieces")

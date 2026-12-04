@@ -9,7 +9,7 @@ def flagged_rows(work):
     p = json.loads((Path(work) / "prep.json").read_text())
     auto = {int(k): v for k, v in p["auto"].items()}
     unmatched = [i for i in range(len(p["dub"])) if i not in auto]
-    case_a = [i for i, v in auto.items() if v.get("kind") == "Case A reuse"]
+    case_a = [i for i, v in auto.items() if "Case A" in str(v.get("kind") or "")]
     return p, unmatched, sorted(case_a)
 
 
@@ -22,6 +22,36 @@ def accept_auto(work):
     (Path(work) / "decisions.json").write_text(json.dumps(d, indent=1, ensure_ascii=False))
     resolve_overlaps(work)
     return {"confirmed": len(case_a), "gaps": len(unmatched)}
+
+
+def cover_flagged(work):
+    """Put leftover Case A rows in confirm and leftover unmatched rows in gap. Keep existing groups/assigns.
+
+    AI matching only rewrites flagged rows and can miss a few (HIH-JP-US EP1 DUB#170/178/193).
+    `accept_auto` would wipe those groups; this only fills what `sheet` still refuses."""
+    w = Path(work)
+    if not (w / "prep.json").is_file():
+        return []
+    empty = {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}
+    if not (w / "decisions.json").is_file():
+        (w / "decisions.json").write_text(json.dumps(empty, indent=1, ensure_ascii=False))
+    miss = missing(w)
+    if not miss:
+        return []
+    p, unmatched, case_a = flagged_rows(w)
+    D = json.loads((w / "decisions.json").read_text())
+    unmatched_set = set(unmatched)
+    case_a_set = set(case_a)
+    for i in miss:
+        if i in case_a_set:
+            D.setdefault("confirm", {})[str(i)] = (
+                "accepted automatically in Dub Studio (not read by meaning)")
+        elif i in unmatched_set:
+            D.setdefault("gap", {})[str(i)] = (
+                "no automatic match (accepted automatically in Dub Studio)")
+    spec = to_spec(p, D, "# Step 2 decisions (flagged leftovers covered)")
+    from_spec(w, spec)
+    return miss
 
 
 def from_spec(work, spec_text):

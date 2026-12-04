@@ -1034,11 +1034,13 @@ def prepare_cut_decisions(W, log=print):
         return
     try:
         dec.refresh_spec(W)
+        covered = dec.cover_flagged(W)
         spec, joined, extra = dec.resolve_overlaps(W)
     except Exception as ex:
         log(f"cut spec: left decisions as fetched ({ex})")
         return
-    log(f"cut spec: joined {len(joined)} neighbour group(s), resolved {len(extra)} far overlap(s)")
+    log(f"cut spec: joined {len(joined)} neighbour group(s), resolved {len(extra)} far overlap(s)"
+        + (f", covered {len(covered)} leftover row(s)" if covered else ""))
     return spec, joined, extra
 
 

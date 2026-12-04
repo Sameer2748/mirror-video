@@ -1,7 +1,16 @@
 from pathlib import Path
 
 from dubstudio.db import DB
-from dubstudio.runner import Runner, NOISE, is_key_limit_error
+from dubstudio.runner import Runner, NOISE, is_key_limit_error, visit_head
+
+
+def test_scene_visit_head_is_leftover_fast_trim():
+    chain = ("scene_edit", "use_scene", "fast_trim")
+    rows = {"scene_edit": {"status": "done"}, "use_scene": {"status": "done"},
+            "fast_trim": {"status": "waiting"}}
+    assert visit_head(chain, rows) == "fast_trim"
+    waiting = {s: {"status": "waiting"} for s in chain}
+    assert visit_head(chain, waiting) == "scene_edit"
 
 
 def test_progress_from_tool_lines():
