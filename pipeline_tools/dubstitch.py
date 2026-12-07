@@ -3579,11 +3579,12 @@ def cmd_lipsync(a):
         sent.append(dict(idx=j, start_ms=c.start_ms, end_ms=c.end_ms, text=c.text, lips=[[round(x, 2), round(y, 2)] for x, y in hits],
                          lip_s=round(sec, 2), speaking=sec >= a.min_lip))
     speaking = {d["idx"] for d in sent if d["speaking"]}
-    lipset = {s_["it_idx"] for s_ in segs if rows[s_["it_idx"]]["src"] is not None and s_["it_idx"] not in repeat_rows
+    playable = [s_ for s_ in segs if not s_.get("black") and s_.get("it_idx") in rows]
+    lipset = {s_["it_idx"] for s_ in playable if rows[s_["it_idx"]]["src"] is not None and s_["it_idx"] not in repeat_rows
               and any(j in speaking for j in range(rows[s_["it_idx"]]["src"], rows[s_["it_idx"]]["src_last"] + 1))}
     # footage already taken: grouped rows keep their manifest windows; lip rows their sentence (then their planned window)
     taken = {s_["it_idx"]: ((rows[s_["it_idx"]]["src_start"], rows[s_["it_idx"]]["src_end"]) if s_["it_idx"] in lipset
-                            else (s_["us_start_ms"], s_["us_end_ms"])) for s_ in segs if s_["it_idx"] not in repeat_rows}
+                            else (s_["us_start_ms"], s_["us_end_ms"])) for s_ in playable if s_["it_idx"] not in repeat_rows}
     plan = {}
     for k, s_ in enumerate(segs):
         i = s_["it_idx"]
