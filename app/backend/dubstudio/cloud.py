@@ -1423,7 +1423,8 @@ def stage_current_app(work):
     pipe = dest / "pipeline"
     pipe.mkdir()
     src_pipe = pkg / "pipeline"
-    for name in ("__init__.py", "library.py", "translate_ai.py", "translate_visit.py", "story_beat.py"):
+    for name in ("__init__.py", "library.py", "library_cast.py", "translate_ai.py", "translate_visit.py",
+                 "story_beat.py"):
         src = src_pipe / name
         if src.is_file():
             shutil.copy2(src, pipe / name)
@@ -1526,7 +1527,7 @@ def stage_scene(work):
     if pinit.is_file():
         shutil.copy2(pinit, pipe / "__init__.py")
     for name in ("slowfix_edit.py", "keep_grouping.py", "apply_scene.py", "broll_policy.py", "who_rows.py",
-                 "story_beat.py"):
+                 "library_cast.py", "story_beat.py"):
         src = pkg / "pipeline" / name
         if src.is_file():
             shutil.copy2(src, pipe / name)

@@ -24,6 +24,9 @@ def _app_dir(script):
     return script.parents[2]
 sys.path.insert(0, str(_app_dir(__file__)))          # app/backend, or /opt/app on the CPU worker
 from dubstudio import ai  # noqa: E402
+from dubstudio.pipeline.library_cast import (  # noqa: E402
+    apply_people_map, build_cast_content, complete_cast_content, frame_sample_indexes,
+    stray_people)
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -140,6 +143,10 @@ for x, y in zip(b, b[1:]):
     if shots and y - x < 0.4: shots[-1][1] = y; continue          # a sliver joins the shot before
     shots.append([x, y])
 src = json.load(open(W / "sentences_src.json"))["sentences"]
+try:
+    dub_sentences = json.load(open(W / "sentences_dub.json"))["sentences"]
+except Exception:
+    dub_sentences = []
 lip_iv = [tuple(v) for v in (json.load(open(W / "lipsync.json")).get("intervals") or [])]
 M = json.load(open(W / "manifest_groups.json"))["segments"]
 ov = lambda a0, a1, b0, b1: max(0.0, min(a1, b1) - max(a0, b0))
@@ -174,24 +181,21 @@ def text_at(x, y, pad=1.0):
 with ThreadPoolExecutor(6) as ex: list(ex.map(strip, range(len(shots))))
 cache_p = OUT / "_claude_cache.json"; cache = json.load(open(cache_p)) if cache_p.exists() else {}
 
-# ---- 1. the cast: names from the narration, looks from the frames ----
+# ---- 1. the cast: names from BOTH scripts + frames (always include the last shots) ----
 if "cast" not in cache:
-    sample = list(range(0, len(shots), max(1, len(shots) // 14)))[:14]
-    content = [{"type": "text", "text":
-        "These are frames from one episode of a drama (each image = 3 frames of one shot) and its whole narration. List the "
-        "characters who appear ON SCREEN: name (from the narration) and how to recognise them (hair, clothes, age), and the "
-        "places (scenes) of the episode in order. Answer only JSON: {\"cast\": [{\"name\": ..., \"look\": ...}], "
-        "\"places\": [..]}\n\nNarration:\n" + " ".join(s["text"] for s in src)}]
-    for k in sample:
-        content += [{"type": "text", "text": f"shot at {fmt(shots[k][0])}:"}, {"type": "image_url", "image_url": {"url": b64(strip(k))}}]
+    sample = frame_sample_indexes(len(shots))
+    frames = [{"label": f"shot {k} at {fmt(shots[k][0])}:", "data_url": b64(strip(k))} for k in sample]
+    content = build_cast_content(src, dub_sentences, frames)
     text, _ = ai.chat(content, max_tokens=4000)
     cache["cast"] = ai.extract_json(text, "cast"); json.dump(cache, open(cache_p, "w"), indent=1)
 cast = cache["cast"]
-cast_txt = "\n".join(f"- {c['name']}: {c['look']}" for c in cast["cast"])
+cast_txt = "\n".join(
+    f"- {c['name']}" + (f" (also {', '.join(c['also_called'])})" if c.get("also_called") else "")
+    + f": {c.get('look') or ''}" for c in cast["cast"])
 print("cast:", [c["name"] for c in cast["cast"]], "places:", cast.get("places"))
 
 RULES = """For EACH shot answer:
-- people: the names (from the cast) of everyone visible; "" if nobody; a person not in the cast = a short description.
+- people: the canonical cast names of everyone visible; "" if nobody. If you truly cannot map them, a short description.
 - place: where it is (kitchen, car, office, ...).
 - type: one of "reaction" (a face showing a feeling: looking, listening, smiling, worried), "neutral" (a person just sitting /
   standing / looking with no special action), "talking" (the mouth clearly speaks), "action" (a specific story action or
@@ -313,6 +317,26 @@ for k, (x, y) in enumerate(shots):
                      in_first=k in first_shots, text=text_at(x, y, 0)[:300]))
 for r in rows:
     if r["location"] == "mixed": r["broll"] = "no"
+# Named roles that only showed up as descriptions (or late in the episode) get a second Claude pass.
+if "cast_complete" not in cache:
+    stray = stray_people(rows, cast)
+    if stray:
+        text, _ = ai.chat(complete_cast_content(cast, stray, src, dub_sentences), max_tokens=4000)
+        cache["cast_complete"] = ai.extract_json(text, "cast")
+        json.dump(cache, open(cache_p, "w"), indent=1, ensure_ascii=False)
+    else:
+        cache["cast_complete"] = {"cast": cast.get("cast") or [], "map": {}}
+comp = cache.get("cast_complete") or {}
+if comp.get("cast"):
+    keep_places = cast.get("places")
+    cast = dict(cast, cast=comp["cast"])
+    if keep_places and not cast.get("places"):
+        cast["places"] = keep_places
+    cache["cast"] = cast
+    json.dump(cache, open(cache_p, "w"), indent=1, ensure_ascii=False)
+if comp.get("map"):
+    rows = apply_people_map(rows, comp["map"])
+print("cast complete:", [c["name"] for c in cast["cast"]], flush=True)
 def _plain(o):
     """Claude sometimes puts raw control characters in a label; those break json.load on the face-map worker."""
     if isinstance(o, str):

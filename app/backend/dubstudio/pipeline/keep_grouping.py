@@ -18,6 +18,69 @@ def shares_picture(prev_us0, prev_us1, us0, us1, join=0.05):
     return False
 
 
+HAIRLINE_S = 0.40  # nothing shorter plays: a flash in a 5–6 s take looks jumpy (EP165 shot 81 was 0.14 s)
+
+
+def absorb_hairline_pieces(pieces, min_s=HAIRLINE_S):
+    """Fold a flash piece into its neighbour. Own+own keeps one source span; own+B-roll
+    only moves the dub join so the flash never plays."""
+    if not pieces:
+        return []
+    out = [dict(p) for p in pieces]
+    if len(out) < 2:
+        return out
+    changed = True
+    while changed:
+        changed = False
+        i = 0
+        while i < len(out):
+            d = out[i]["it1"] - out[i]["it0"]
+            if d + 1e-6 >= min_s or len(out) < 2:
+                i += 1
+                continue
+            if i + 1 < len(out):
+                nxt = out[i + 1]
+                nxt["it0"] = out[i]["it0"]
+                if nxt.get("own") and out[i].get("own"):
+                    nxt["us0"] = min(out[i]["us0"], nxt["us0"])
+                    nxt["shot"] = nxt.get("shot") or out[i].get("shot")
+                out.pop(i)
+                changed = True
+                continue
+            prev = out[i - 1]
+            prev["it1"] = out[i]["it1"]
+            if prev.get("own") and out[i].get("own"):
+                prev["us1"] = max(prev["us1"], out[i]["us1"])
+            out.pop(i)
+            changed = True
+    return merge_continuous_own(out)
+
+
+def cuts_without_hairline(t0, t1, bounds, min_s=HAIRLINE_S):
+    """Sentence bounds must not emit a piece shorter than min_s."""
+    t0, t1 = float(t0), float(t1)
+    inner = [t for t in bounds if t0 + min_s < t < t1 - min_s]
+    return [t0] + inner + [t1]
+
+
+def merge_continuous_own(pieces):
+    """One timeline clip while own source is the same take (sentence bounds are not cuts)."""
+    out = []
+    for p in pieces or []:
+        q = dict(p)
+        if (
+            out and q.get("own") and out[-1].get("own")
+            and out[-1].get("shot") == q.get("shot")
+            and abs(out[-1]["us1"] - q["us0"]) <= 0.05
+            and abs(out[-1]["it1"] - q["it0"]) <= 0.05
+        ):
+            out[-1]["it1"] = q["it1"]
+            out[-1]["us1"] = q["us1"]
+            continue
+        out.append(q)
+    return out
+
+
 def grouping_takes(segs, shot=None):
     """One piece per grouping segment (contiguous or overlapping US stays one piece). Shot labels are not cuts."""
     out = []

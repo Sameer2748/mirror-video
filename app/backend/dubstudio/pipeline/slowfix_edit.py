@@ -22,10 +22,12 @@ def _app_dir(script):
 
 sys.path.insert(0, str(_app_dir(__file__)))
 from dubstudio import ai  # noqa: E402
-from dubstudio.pipeline.keep_grouping import grouping_takes  # noqa: E402
+from dubstudio.pipeline.keep_grouping import (  # noqa: E402
+    absorb_hairline_pieces, cuts_without_hairline, grouping_takes)
 from dubstudio.pipeline.broll_policy import (  # noqa: E402
-    LONG_BROLL_S, allow_slow_own_after_broll, hole_broll_s, is_long_broll_hole,
-    max_broll_shots)
+    LONG_BROLL_S, allow_slow_own_after_broll, editor_broll_catalog, hole_broll_s,
+    is_long_broll_hole, is_usable_broll, max_broll_shots)
+from dubstudio.pipeline.library_cast import expand_cast_names, who_cast_lines  # noqa: E402
 from dubstudio.pipeline.who_rows import complete_who, missing_units  # noqa: E402
 
 _pt = Path(__file__).resolve().parents[2] / "pipeline_tools"
@@ -67,7 +69,8 @@ lib_doc = json.load(open(lib_path))
 LIB = lib_doc["shots"]
 LIBN = {r["n"]: r for r in LIB}
 SH = {r["n"]: r for r in LIB}
-CAST = [c["name"] for c in (lib_doc.get("cast") or {}).get("cast") or []]
+CAST = expand_cast_names(lib_doc.get("cast") or {})
+CAST_PROMPT = "; ".join(who_cast_lines(lib_doc.get("cast") or {})) or ", ".join(CAST)
 FACE = {}
 for cand in (LIBD / "face_map.json", W / "broll_library" / "face_map.json",
              W / "naming_test" / "images_decisions_flow4.json"):
@@ -85,6 +88,9 @@ ov = lambda a0, a1, b0, b1: max(0.0, min(a1, b1) - max(a0, b0))
 def people_of(n):
     if n is None:
         return []
+    libp = list((LIBN.get(n) or {}).get("people") or [])
+    if libp:
+        return libp
     rec = FACE.get(str(n)) or FACE.get(n) or FACE.get(int(n) if str(n).isdigit() else n) or {}
     if isinstance(rec, dict) and rec.get("people") and not rec.get("persons"):
         return list(rec.get("people") or [])
@@ -99,7 +105,7 @@ def people_of(n):
                 names.append(nm)
     if names:
         return names
-    return list((LIBN.get(n) or {}).get("people") or [])
+    return libp
 
 
 def cast_of(n):
@@ -254,9 +260,9 @@ if missing_units(row_units, who):
             "; ".join(f"shot {p['shot']}: {', '.join(p['people']) or 'nobody'}" for p in u["parts"])
             for u in units)
         prompt = (
-            "A dubbed drama episode (German). The dub may use other names for the same people "
-            "(Francis = Frankie, Ida or Ayla = Isla, Keira = Kira, Becca = Rebecca Allen).\n"
-            f"Cast (use exactly these names): {', '.join(CAST)}.\n\n"
+            "A dubbed drama episode (German). The dub may use other names for the same people; "
+            "use the canonical cast name (never substitute a different lead).\n"
+            f"Cast (use exactly these names): {CAST_PROMPT}.\n\n"
             "For each dub line below (one per row) decide who the viewer should SEE on screen while this dub line plays.\n"
             "- Narration: the person the line is about, or who acts or reacts in it. Use the previous line when the "
             "line says he / she / they.\n"
@@ -299,6 +305,13 @@ if UNTIL:
     for k, u in enumerate(units):
         u["k"] = k
     print(f"test until {UNTIL:.0f}s: {len(units)} units", flush=True)
+ONLY_G = os.environ.get("SLOWFIX_GROUPS") or ""
+if ONLY_G.strip():
+    want = {int(x) for x in ONLY_G.split(",") if x.strip()}
+    units = [u for u in units if u["group"] in want]
+    for k, u in enumerate(units):
+        u["k"] = k
+    print(f"test groups {sorted(want)}: {len(units)} units", flush=True)
 print(f"{len(units)} slow units ({len(row_units)} sentences), {sum(len(u['rows']) for u in units)} rows, "
       f"{sum(u['t1'] - u['t0'] for u in units):.1f} s of {grp['total_ms'] / 1000:.1f} s", flush=True)
 
@@ -393,8 +406,8 @@ def _group_brief(gi, g, us):
         f"grouping note: {g.get('why') or g.get('note') or '-'}\n"
         f"scene-edit leftover units (slow after in-range sub-split): {leftover}\n"
         f"{unused_txt}\n"
-        f"location: {loc}\n"
-        f"same-place B-roll available: {btxt}\n"
+        f"location label: {loc} (Opus may pick another place from the complete B-roll list)\n"
+        f"same-place B-roll (hint only): {btxt}\n"
         + "\n".join(lines)
     )
 
@@ -404,7 +417,7 @@ RANK_WHY = {
     1: "more than one of those people, nobody else",
     2: "one-person reaction of someone who should be on screen",
     3: "one person from the line (not labelled reaction)",
-    4: "those people plus someone extra",
+    4: "empty establishing of the place",
 }
 
 MAIN_SHARE = 0.2
@@ -432,6 +445,8 @@ def candidates(need, loc, scene, avoid, mid):
         if any(ov(r["start"], r["end"], a, b) > 0.05 for a, b in avoid):
             continue
         c = set(cast_of(r["n"]))
+        if c - need:
+            continue
         if need:
             if c == need:
                 rank = 0
@@ -441,7 +456,7 @@ def candidates(need, loc, scene, avoid, mid):
                 rank = 2
             elif len(c) == 1 and c < need:
                 rank = 3
-            elif need < c:
+            elif not c:
                 rank = 4
             else:
                 continue
@@ -459,35 +474,45 @@ continuity matter more than hitting 0.80x.
 
 You already have: German dub times, English source times, matching, unused source between matches (already
 in the grouping cut when the scene is continuous), lip-scan (moving mouth), who is in each shot, who should
-be on screen, pictures of the current shots, and a RANKED list of every allowed B-roll for this group
-(people + place + duration). Rank 1 is the closest people+place match. You pick which shot to use.
+be on screen, pictures of the current shots, and the COMPLETE usable B-roll library for this episode
+(reaction / neutral / establishing, not mixed/flashback). Same-place / same-people shots are listed first
+as a hint. You pick which shot to use. Place labels are often messy (riding field vs riding arena vs
+tree-lined area vs garden path) — if the picture is the same world and the right people, you MAY pick it.
 
 Edit like a human:
 1. Play the MATCHED source on the line it belongs to. If people are talking in that source, the German
    line must sit on that same talking footage. Never replace a talking mouth with B-roll from another
    time in the episode (that looks like a glitch).
-2. A continuous lip-sync / conversation (several German rows on one source sentence or one take) stays
-   ONE piece of picture. keep_whole=true. Do not cut B-roll into the middle of that chain.
+2. A continuous lip-sync / conversation stays ONE matched picture for the talking part. Do not cut B-roll
+   into the middle of that chain (that puts the next mouth on this line). You MAY add B-roll in the pause
+   BEFORE the first speech or AFTER the last speech of this group when the take is slower than 0.80x.
+   keep_whole=true only when you are not adding B-roll.
 3. Slightly slow matched picture (even 0.45–0.80x) is better than a jump cut. Do not B-roll just to
    chase 0.80x. If you do add B-roll, aim so the own clip reaches about 0.80x, not 1.0x.
-4. B-roll is allowed only when: (a) there is no matched picture for that dub time, (b) a long pause with
-   nobody to show, or (c) the clip shows the WRONG person and a same-place reaction of the right person
-   exists. Put B-roll in a pause (before/after speech), never on the talking mouth. Each B-roll ≥2.0 s.
+4. B-roll is allowed when: (a) there is no matched picture for that dub time, (b) a long pause with
+   nobody to show, (c) the clip shows the WRONG person and a reaction of the right person exists, or
+   (d) a slow leftover or slow lip take has a pause and a sensible cutaway in the library. Put B-roll
+   in a pause (before/after speech), never on the talking mouth. Each B-roll ≥2.0 s.
    Short leftover (~2 s of B-roll to reach 0.80x): at most ONE shot; if no single shot fits, keep_whole
    (two–three cuts there look jumpy). Long leftover/pause (needs 8 s or more to reach 0.80x, e.g. 20 s
-   of dub on 0.6 s of source): you MAY use several ranked B-rolls of the right people and place (at most
-   3 shots) to cover that pause. Do not refuse B-roll on a long hole just because one shot is too short.
-5. Pick the B-roll from the RANKED list only (shot number must be on that list). Prefer a higher rank
-   (exact people, same place). You MAY pick a lower rank if the picture is a better reaction for this
-   line (a one-person reaction of someone in a multi-person line is allowed). Do not invent a shot.
+   of dub on 0.6 s of source): you MAY use several B-rolls of the right people (at most 3 shots) to cover
+   that pause. Do not refuse B-roll on a long hole just because one shot is too short.
+5. Pick the B-roll from the COMPLETE list only (shot number must be on that list). Prefer the people
+   this line is about. A one-person reaction of someone in this line is allowed. You MAY pick someone
+   who is not speaking when this line is ABOUT them (thinking of them, looking at them, a flash of
+   who they mean). Do not pick a random third person (Tom talking to Sameer about each other must not
+   cut to Manish). Extra-person shots are marked EXTRA — only use them as that kind of reference.
+   Empty establishing of the place is allowed. If the grouping take is already the right story, or
+   you are not sure the B-roll is better, keep_whole. Code will throw the B-roll away if it is worse
+   than grouping. Do not invent a shot.
 6. Unused *middle* inside a lip group take is already in the grouping cut — keep it. Unused *edges*
    (listed below) are NOT in the grouping cut. Matching stays on the matched line until you opt in.
 7. You may attach unused before/after ONLY when ALL of these hold: (a) this is a leftover narration
    group, not a lip-sync group, (b) the leftover is slower than 0.80x, (c) the unused is immediately
    adjacent and nobody else is matched to it, (d) using it will NOT put another line's talking mouth
    on this line or this line's mouth on another. If any of those fail, unused=none.
-8. Lip-sync / conversation groups: unused=none always. Slightly slow matched picture is better than
-   stealing unused that unsyncs the match.
+8. Lip-sync / conversation groups: unused=none always (do not steal unused edges). B-roll in a pause
+   is allowed as in (2). Slightly slow matched talking footage is still better than covering the mouth.
 9. At most 3 visual transitions in a sentence. Do not retime every sentence. Other rows keep grouping.
 10. If a B-roll source is 1.3 s, it may play 2 s (steal 0.7 s from the previous own clip). Code does that.
 11. If you are not sure, keep_whole and unused=none. A safe matched cut beats unused fill or B-roll.
@@ -511,7 +536,7 @@ for u in units:
     if u["group"] not in seen_g:
         seen_g.append(u["group"])
         slow_gs.append(u["group"])
-keep_plan = plan_p.is_file()
+keep_plan = plan_p.is_file() and os.environ.get("SLOWFIX_REPLAN", "").lower() not in ("1", "true", "yes")
 if keep_plan:
     broll_plan = {int(k): v for k, v in json.load(open(plan_p)).items()}
     print(f"editor plan: {len(broll_plan)} groups from cache ({EDITOR})", flush=True)
@@ -541,29 +566,39 @@ else:
                 need |= {n for n in (w.get("listener") or []) if n in CAST}
         avoid = [(g["us0"] / 1000, g["us1"] / 1000)]
         mid = (g["us0"] + g["us1"]) / 2000
-        ranked = [(rank, r) for rank, r in candidates(sorted(need), loc, scene, avoid, mid)
-                  if r["n"] not in own_ns]
-        br_ns = [r["n"] for _, r in ranked]
+        catalog = editor_broll_catalog(
+            LIB, need=sorted(need), allowed=sorted(need), loc=loc, own_ns=own_ns, avoid=avoid,
+            mid=mid, people_of=people_of, cast=CAST, strict_people=False)
+        br_ns = [row["n"] for row in catalog]
         lines = []
-        for i, (rank, r) in enumerate(ranked, 1):
-            dur = r["end"] - r["start"]
+        for i, row in enumerate(catalog, 1):
+            r = row["shot"]
+            dur = row["dur"]
+            place = "same place" if row["same_place"] else f"other place ({r.get('location')})"
             lines.append(
-                f"  {i}. shot {r['n']} | rank {rank} ({RANK_WHY.get(rank, '')}) | {r.get('type')} | "
-                f"{r.get('location')} | {dur:.1f}s source ({r['start']:.1f}-{r['end']:.1f}s) | "
+                f"  {i}. shot {r['n']} | {place} | people-hint {row['people_rank']}"
+                f"{' | EXTRA PERSON' if row.get('extra') else ''} | {r.get('type')} | "
+                f"{dur:.1f}s source ({r['start']:.1f}-{r['end']:.1f}s) | "
                 f"people: {', '.join(people_of(r['n'])) or 'place/nobody'}")
-        ranked_txt = ("RANKED B-roll for this group (pick one shot number from this list, or keep_whole).\n"
-                      f"Who should be on screen: {', '.join(sorted(need)) or 'place'}. Location: {loc}.\n"
-                      + ("\n".join(lines) if lines else "  (none passed the people+place filter)"))
+        ranked_txt = (
+            "B-roll list for this group (pick a shot number from this list, or keep_whole).\n"
+            "Same-place / same-people are first. EXTRA PERSON shots are last — only if this line is "
+            "about them. You may pick another place when labels differ but the picture is the same "
+            "world (riding field vs riding arena, garden path vs tree-lined area).\n"
+            f"Who should be on screen: {', '.join(sorted(need)) or 'place'}. "
+            f"Grouping location label: {loc}.\n"
+            + ("\n".join(lines) if lines else "  (library has no usable reaction/neutral/establishing B-roll)"))
         content = [{"type": "text", "text": EDITOR_RULES + "\n\n" + brief + "\n\n" + ranked_txt
                     + "\n\nPictures of the CURRENT grouping shots:"}]
         for n in own_ns[:6]:
             r = LIBN.get(n) or {}
             content += _img(n, f"CURRENT shot {n} {r.get('type')} {r.get('location')} "
                             f"{', '.join(people_of(n)) or 'nobody'} {r.get('start', 0):.1f}-{r.get('end', 0):.1f}s")
-        if ranked:
-            content.append({"type": "text", "text": "Pictures of the top ranked B-roll (full list is in the text):"})
-            for rank, r in ranked[:8]:
-                content += _img(r["n"], f"B-ROLL shot {r['n']} rank {rank} {r.get('type')} {r.get('location')} "
+        if catalog:
+            content.append({"type": "text", "text": "Pictures of the first B-roll options (full list is in the text):"})
+            for row in catalog[:8]:
+                r = row["shot"]
+                content += _img(r["n"], f"B-ROLL shot {r['n']} {r.get('type')} {r.get('location')} "
                                 f"{', '.join(people_of(r['n'])) or 'nobody'} "
                                 f"{r['start']:.1f}-{r['end']:.1f}s ({r['end']-r['start']:.1f}s)")
         text, usage = ai.chat(content, model=EDITOR, max_tokens=800, reasoning={"effort": "low"})
@@ -581,7 +616,7 @@ else:
                      unused="none", unused_s=0, why="editor JSON fail")
         p["g"] = gi
         measured[gi] = p
-        print(f"  editor G{gi}: {len(ranked)} ranked brolls keep_whole={p.get('keep_whole')} row={p.get('row')} "
+        print(f"  editor G{gi}: {len(catalog)} library brolls keep_whole={p.get('keep_whole')} row={p.get('row')} "
               f"broll={p.get('broll_s')} {p.get('where')} shot={p.get('shot')} "
               f"unused={p.get('unused')} {p.get('unused_s')} | {p.get('why')}", flush=True)
     if not keep_plan:
@@ -699,18 +734,23 @@ def allowed(x, y, p0, p1, n, narration=False):
 
 
 def fill(L, t_start, need, loc, scene, avoid, mid, prev_shot=None, narration=False, max_pieces=MAX_BROLL_PIECES,
-         prefer_shot=None):
+         prefer_shot=None, allowed_people=None):
     """B-roll pieces that cover L seconds of dub from t_start. None if it cannot be done.
     max_pieces caps how many B-roll shots we cut in (each extra shot is another transition)."""
-    cands = candidates(need, loc, scene, avoid, mid)
-    if prefer_shot is not None:
-        pref = [(rank, r) for rank, r in cands if r["n"] == prefer_shot]
-        rest = [(rank, r) for rank, r in cands if r["n"] != prefer_shot]
-        if not pref and prefer_shot in LIBN:
-            r = LIBN[prefer_shot]
-            if r.get("broll") == "yes" and r.get("type") in SHARED:
-                pref = [(-1, r)]
-        cands = pref + rest
+    allowed_people = allowed_people if allowed_people is not None else need
+    catalog = editor_broll_catalog(
+        LIB, need=need, allowed=allowed_people, loc=loc, own_ns=(), avoid=avoid, mid=mid,
+        people_of=people_of, cast=CAST, strict_people=True)
+    cands = []
+    seen = set()
+    if prefer_shot is not None and prefer_shot in LIBN and is_usable_broll(LIBN[prefer_shot]):
+        cands.append((-1, LIBN[prefer_shot]))
+        seen.add(prefer_shot)
+    for row in catalog:
+        if row["n"] in seen:
+            continue
+        seen.add(row["n"])
+        cands.append((row["people_rank"], row["shot"]))
     pieces, R, t, last = [], L, t_start, prev_shot
     tried = 0
     while R > 0.02 and tried < max_pieces:
@@ -754,12 +794,13 @@ def fill(L, t_start, need, loc, scene, avoid, mid, prev_shot=None, narration=Fal
     return pieces
 
 
-def fill_one(L, t_start, need, loc, scene, avoid, mid, prev_shot=None, narration=False, prefer_shot=None):
+def fill_one(L, t_start, need, loc, scene, avoid, mid, prev_shot=None, narration=False, prefer_shot=None,
+             allowed_people=None):
     """One B-roll shot covering L seconds of dub, speed 0.8–1.25. None if no single shot can do it."""
     if L < MIN_BROLL - 1e-6:
         return None
     return fill(L, t_start, need, loc, scene, avoid, mid, prev_shot, narration, max_pieces=1,
-                prefer_shot=prefer_shot)
+                prefer_shot=prefer_shot, allowed_people=allowed_people)
 
 
 def n_jumps(pieces):
@@ -808,6 +849,18 @@ def steal_for_min_broll(pieces):
                 d["it1"] = d["it0"] + new_own
             break
     return out
+
+
+def own_grouping_parts(u):
+    """Matched take as grouping segments, not one clip per library shot (EP165 0.14 s flash)."""
+    shot = u["parts"][0]["shot"] if u["parts"] else None
+    parts = []
+    for p in grouping_takes(u["segs"], shot):
+        q = dict(p)
+        q.pop("kept_grouping", None)
+        q["own"] = True
+        parts.append(q)
+    return parts or list(u["parts"])
 
 
 def own_scaled(parts, t_start, speed):
@@ -881,9 +934,10 @@ def solve(u):
                     return None
                 if max_pieces > 1 and S / own_d < LO - 0.05:
                     return None
-            own_after = own_scaled(u["parts"], u["t0"], S / own_d)
+            own_src = own_grouping_parts(u)
+            own_after = own_scaled(own_src, u["t0"], S / own_d)
             e_after = mouth_error(u, own_after, u["t0"])
-            own_before = own_scaled(u["parts"], u["t0"] + b, S / own_d)
+            own_before = own_scaled(own_src, u["t0"] + b, S / own_d)
             e_before = mouth_error(u, own_before, u["t0"] + b)
             broll_first = e_after is not None and e_before is not None and e_before < e_after
             if u.get("broll_where") == "after":
@@ -895,7 +949,8 @@ def solve(u):
                 return None
             t_b = u["t0"] if broll_first else u["t0"] + own_d
             got = fill(b, t_b, broll_need, u["loc"], u["scene"], avoid, mid, narration=not u["dialogue"],
-                       max_pieces=max_pieces, prefer_shot=u.get("broll_shot"))
+                       max_pieces=max_pieces, prefer_shot=u.get("broll_shot"),
+                       allowed_people=right_people)
             if not got:
                 return None
             own = own_before if broll_first else own_after
@@ -937,7 +992,7 @@ def solve(u):
             if not u["dialogue"] and own_types <= {"reaction", "neutral"} and mouth_in(
                     min(p["us0"] for p in u["parts"]), max(p["us1"] for p in u["parts"])) < 0.05:
                 got = fill_one(D, u["t0"], broll_need, u["loc"], u["scene"], avoid, mid, narration=not u["dialogue"],
-                               prefer_shot=u.get("broll_shot"))
+                               prefer_shot=u.get("broll_shot"), allowed_people=right_people)
                 if got and n_jumps(got) <= MAX_TRANSITIONS:
                     res.update(pieces=got, choice="one B-roll for the whole sentence")
                     return res
@@ -1017,10 +1072,10 @@ def solve(u):
         else:
             L = lengths[id(v)]
             got = fill(L, t, broll_need, u["loc"], u["scene"], avoid, mid, seq[-1]["shot"] if seq else None,
-                       narration=not u["dialogue"], max_pieces=1)
+                       narration=not u["dialogue"], max_pieces=1, allowed_people=right_people)
             if got is None:
                 got = fill(L, t, broll_need, u["loc"], u["scene"], avoid, mid, seq[-1]["shot"] if seq else None,
-                           narration=not u["dialogue"], max_pieces=2)
+                           narration=not u["dialogue"], max_pieces=2, allowed_people=right_people)
             if got:
                 seq += got
             else:
@@ -1086,6 +1141,7 @@ for u in units:
     r = solve(u)
     if r.get("pieces"):
         r["pieces"] = steal_for_min_broll(r["pieces"])
+        r["pieces"] = absorb_hairline_pieces(r["pieces"])
     keep_if_worse(u, r)
     out = [(p["us1"] - p["us0"]) / max(p["it1"] - p["it0"], 1e-6) for p in r["pieces"]]
     out = [sp for sp in out if not (LO - 0.005 <= sp <= HI + 0.005)]
@@ -1115,11 +1171,12 @@ for s in grp["segments"]:
     parts_ = []
     for p in r["pieces"]:
         span_ = max(p["it1"] - p["it0"], 1e-9)
-        cuts = [p["it0"]] + [t for t in bounds if p["it0"] + 1e-3 < t < p["it1"] - 1e-3] + [p["it1"]]
+        cuts = cuts_without_hairline(p["it0"], p["it1"], bounds)
         for a0, a1 in zip(cuts, cuts[1:]):
             f0 = p["us0"] + (a0 - p["it0"]) / span_ * (p["us1"] - p["us0"])
             f1 = p["us0"] + (a1 - p["it0"]) / span_ * (p["us1"] - p["us0"])
             parts_.append(dict(p, it0=a0, it1=a1, us0=f0, us1=f1))
+    parts_ = absorb_hairline_pieces(parts_)
     for p in parts_:
         row = row_of((p["it0"] + p["it1"]) / 2)
         dub_ms = (p["it1"] - p["it0"]) * 1000

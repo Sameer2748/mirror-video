@@ -1,4 +1,5 @@
-from dubstudio.pipeline.keep_grouping import grouping_takes, fit_overlapping_ms
+from dubstudio.pipeline.keep_grouping import (
+    absorb_hairline_pieces, cuts_without_hairline, grouping_takes, fit_overlapping_ms)
 
 
 def test_keep_grouping_is_one_take_not_one_clip_per_library_shot():
@@ -32,6 +33,43 @@ def test_overlapping_tom_rows_become_one_forward_take():
     for a, b in zip(segs, segs[1:]):
         assert b["us_start_ms"] + 1 >= a["us_end_ms"]
         assert a["us_start_ms"] <= b["us_start_ms"]
+
+
+def test_hairline_own_slice_folds_into_next_own():
+    """EP165 DE#92: shot 81 was 0.14 s at the head of an 11 s take."""
+    pieces = [
+        dict(shot=81, us0=379.1, us1=379.2, it0=508.6, it1=508.74, own=True),
+        dict(shot=82, us0=379.2, us1=382.17, it0=508.74, it1=512.83, own=True),
+        dict(shot=109, us0=529.84, us1=536.64, it0=512.83, it1=519.63, own=False),
+    ]
+    got = absorb_hairline_pieces(pieces)
+    assert len(got) == 2
+    assert got[0]["own"] is True
+    assert got[0]["shot"] == 82
+    assert abs(got[0]["it0"] - 508.6) < 1e-6
+    assert abs(got[0]["us0"] - 379.1) < 1e-6
+    assert got[1]["shot"] == 109
+
+
+def test_same_shot_sentence_splits_are_one_clip():
+    pieces = [
+        dict(shot=58, us0=251.44, us1=254.28, it0=338.70, it1=342.25, own=True),
+        dict(shot=58, us0=254.28, us1=254.92, it0=342.25, it1=343.05, own=True),
+        dict(shot=58, us0=254.92, us1=258.32, it0=343.05, it1=347.30, own=True),
+        dict(shot=19, us0=73.12, us1=78.00, it0=347.30, it1=353.39, own=False),
+    ]
+    from dubstudio.pipeline.keep_grouping import absorb_hairline_pieces
+    got = absorb_hairline_pieces(pieces)
+    assert len(got) == 2
+    assert got[0]["shot"] == 58 and abs(got[0]["it1"] - 347.30) < 1e-6
+
+
+def test_sentence_bounds_cannot_emit_a_flash_clip():
+    """A 0.14 s slice in a 5–6 s take must not become its own cut."""
+    cuts = cuts_without_hairline(508.6, 512.83, [508.74, 510.0])
+    durs = [b - a for a, b in zip(cuts, cuts[1:])]
+    assert all(d >= 0.40 - 1e-6 for d in durs)
+    assert 508.74 not in cuts
 
 
 def test_keep_grouping_stays_two_takes_when_source_jumps():
