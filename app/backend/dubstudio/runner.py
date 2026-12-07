@@ -1440,13 +1440,17 @@ class Runner:
         return bool(cls._dynamic_srt_args(cmd))
 
     def _story_beat_allows(self, j):
-        """Analyze only after the story-beat gate is done (ok, or the user said make the matching part)."""
+        """Analyze only after the story-beat gate is done (ok, or the user said make the matching part).
+
+        Job status `done` is not enough: IMTS 261 had story_beat marked done with
+        proceed=False, matching ran the whole dub, then Check matching stopped on the missing half.
+        """
         by = self._jobs_by_step(j)
         sj = by.get("story_beat")
         if not sj:
             return True
-        if sj.get("status") in DONE:
-            return True
+        if sj.get("status") not in DONE | {"needs_input"}:
+            return False
         work = ((j.get("params") or {}).get("ctx") or {}).get("W")
         return bool(work and story_beat.allows_analyze(work))
 

@@ -495,6 +495,22 @@ def test_fetch_does_not_clobber_newer_local_decisions(r2):
     assert (work / "decisions.json").read_bytes() == b'{"gap":"new"}'
 
 
+def test_fetch_does_not_clobber_proceeded_story_beat(r2):
+    """IMTSDEUSWSUBS 261: Make the matching part wrote proceed locally; force-fetch restored proceed=false."""
+    from dubstudio import storage
+    c = r2["client"]
+    s = c.post("/api/shows", json={"name": "Show", "code": "SHOW", "folder": str(r2["show"]), "preset": "WBM"}).json()
+    ep = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 19}).json()
+    import dubstudio.main as main
+    e = main.db().one("SELECT * FROM episodes WHERE id=?", (ep["id"],))
+    storage.put_bytes(storage.work_key(s, e, "story_beat.json"), b'{"proceed": false, "ok": false}')
+    work = Path(e["work_dir"])
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "story_beat.json").write_text('{"proceed": true, "ok": false}', encoding="utf-8")
+    storage.fetch_work_files(s, e, force=True)
+    assert json.loads((work / "story_beat.json").read_text())["proceed"] is True
+
+
 def test_stale_failed_uploads_do_not_block_cleanup(r2):
     """EP7: older failed rows of the same kind must not stop disk cleanup after a later send succeeded."""
     from dubstudio import storage

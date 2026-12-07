@@ -143,3 +143,39 @@ def test_match_visit_waits_for_story_beat(tmp_path, monkeypatch):
     runner._run_match(job("mksrt_dub"))
     assert "analyze" not in sent.get("steps", [])
     assert "merged" not in sent.get("steps", [])
+
+
+def test_match_visit_does_not_run_when_story_beat_done_without_proceed(tmp_path, monkeypatch):
+    """Live IMTSDEUSWSUBS 261: story_beat job was `done` but proceed was still false."""
+    from dubstudio.runner import Runner
+    from dubstudio import cloud
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "sentences_src.json").write_text("{}")
+    (work / "sentences_dub.json").write_text("{}")
+    (work / "story_beat.json").write_text(json.dumps({
+        "ok": False, "proceed": False, "matching_pct": 51, "unmatching_pct": 49,
+        "overlap_dub_start_ms": 770, "overlap_dub_end_ms": 421000,
+    }))
+    log = tmp_path / "job.log"
+    ctx = {"W": str(work)}
+    def job(step, status="waiting"):
+        return {"id": hash(step) % 10000, "episode_id": 1, "run": 1, "step": step, "status": status,
+                "log_path": str(log), "params": {"cmd": ["{py}", "dubstitch.py", step], "ctx": ctx}}
+    sent = {}
+    monkeypatch.setattr(cloud, "run_chain", lambda *a, **k: sent.update(steps=[n for n, _ in a[3]]) or {"ok": True, "rc": 0})
+    runner = Runner(None)
+    runner._jobs_by_step = lambda j: {
+        "mksrt_dub": job("mksrt_dub"),
+        "sentences_src": job("sentences_src"),
+        "sentences_dub": job("sentences_dub"),
+        "story_beat": job("story_beat", "done"),
+        "analyze": job("analyze"),
+        "merged": job("merged"),
+    }
+    runner.episode_context = lambda eid: ({"code": "X"}, {"id": 1, "number": 1, "work_dir": str(work)}, {})
+    runner._set = lambda j, **vals: None
+    runner._expand = lambda cmd: cmd
+    runner._wait_for_work_files = lambda *a, **k: True
+    runner._run_match(job("mksrt_dub"))
+    assert "analyze" not in sent.get("steps", [])

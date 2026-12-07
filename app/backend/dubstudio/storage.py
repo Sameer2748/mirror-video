@@ -910,6 +910,15 @@ def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False):
         if not _work_wanted(rel):
             continue
         p = W / rel
+        # User clicked Make the matching part: local story_beat.json has proceed=True.
+        # Force-fetch from an older R2 copy was wiping that flag (IMTSDEUSWSUBS 261).
+        if rel.endswith("story_beat.json") and p.is_file():
+            try:
+                local = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                local = None
+            if isinstance(local, dict) and local.get("proceed"):
+                continue
         if p.exists() and p.stat().st_size == o["size"]:
             continue
         if p.exists() and o.get("modified"):

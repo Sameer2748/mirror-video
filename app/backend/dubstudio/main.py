@@ -1509,11 +1509,13 @@ def story_beat_proceed(eid: int):
         show = db().one("SELECT * FROM shows WHERE id=?", (e["show_id"],))
         if show and storage.configured():
             storage.put_file(sb.path(e["work_dir"]), storage.work_key(show, e, sb.FILE))
-    except Exception:
-        pass
+    except Exception as ex:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(502, f"matching-part flag did not reach the cloud: {ex}")
     run = runner().latest_run(eid)
     j = db().one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='story_beat'", (eid, run)) if run else None
-    if j and j["status"] == "needs_input":
+    if j and j["status"] in ("needs_input", "done"):
         runner()._set(j, status="done", progress=1, finished=now(),
                       message=sb.warning_message(data) + " Making the matching part.")
         runner().wake.set()
