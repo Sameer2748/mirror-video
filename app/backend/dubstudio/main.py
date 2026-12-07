@@ -2434,19 +2434,29 @@ def _source_video_here(eid):
 def _source_video_for_measure(eid):
     """A path or a signed link the subtitle measurement can read.
 
-    The editor often plays the picture from cloud storage after the local copy was
-    cleared. Measuring that same file is what puts the zoom on the final frame."""
+    Prefer the original source, including the copy in R2. The 540p editor proxy is a
+    fallback only: measuring that is what left KOTU 199 at 1.16× (last yellow line)."""
+    e = _get("episodes", eid)
+    show = _get("shows", e["show_id"])
+    a = db().one("SELECT path, r2_key FROM assets WHERE episode_id=? AND kind='src_video' AND role='input'", (eid,))
+    if a and a.get("path") and Path(a["path"]).exists() and Path(a["path"]).name != tlm.PROXY:
+        return a["path"]
+    if storage.configured() and a:
+        key = None
+        if a.get("r2_key") and storage.head(a["r2_key"]):
+            key = a["r2_key"]
+        elif a.get("path"):
+            cand = storage.input_key(show, e, "src_video", Path(a["path"]).name)
+            if storage.head(cand):
+                key = cand
+        if key:
+            return storage.presign(key, seconds=3600)
     path = _source_video_here(eid)
     if path:
         return path
-    if not storage.configured():
-        return None
-    e = _get("episodes", eid)
-    show = _get("shows", e["show_id"])
-    a = db().one("SELECT r2_key FROM assets WHERE episode_id=? AND kind='src_video' AND role='input'", (eid,))
-    if a and a.get("r2_key"):
-        return storage.presign(a["r2_key"], seconds=3600)
-    return storage.media_link(show, e, tlm.PROXY, seconds=3600)
+    if storage.configured():
+        return storage.media_link(show, e, tlm.PROXY, seconds=3600)
+    return None
 
 
 def _cached_source_sub_zoom(show, ep, work):
@@ -2461,16 +2471,16 @@ def _cached_source_sub_zoom(show, ep, work):
 
 
 @app.get("/api/episodes/{eid}/source-sub-zoom")
-def source_sub_zoom(eid: int):
+def source_sub_zoom(eid: int, refresh: bool = False):
     """How far to zoom this episode's source so the burned-in subtitles fall off the bottom.
 
     Prefer the number already stored (`source_zoom.json`). Measure only when that file is
-    missing, then keep it in the work folder and in R2 so Review can zoom after cleanup
-    with no source on this box — including before the first Render."""
+    missing (or `refresh=1`), then keep it in the work folder and in R2 so Review can zoom
+    after cleanup with no source on this box — including before the first Render."""
     e = _get("episodes", eid)
     show = _get("shows", e["show_id"])
     work = Path(e["work_dir"])
-    cached = _cached_source_sub_zoom(show, e, work)
+    cached = None if refresh else _cached_source_sub_zoom(show, e, work)
     if cached:
         return cached
     src = _source_video_for_measure(eid)

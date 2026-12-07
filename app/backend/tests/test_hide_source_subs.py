@@ -96,3 +96,28 @@ def test_preview_uses_the_stored_worker_zoom_when_the_source_is_gone(env):
     assert got.status_code == 200, got.text
     assert got.json()["found"] is True and got.json()["zoom"] == 1.37
     assert got.json()["band_top"] == 790
+
+
+def test_refresh_replaces_a_stale_proxy_zoom(env, monkeypatch):
+    """KOTU 199: editor kept 1.16× from an old 540p last-line measure until refresh."""
+    from dubstudio import subzoom
+    from dubstudio import main as api
+    c = env["client"]
+    show = c.post("/api/shows", json={
+        "name": "Burned subs", "code": "SHOW2", "folder": str(env["show"]), "preset": "NEW",
+        "profile": {"hide_source_subs": True, "dub_lang": "it", "src_lang": "en"},
+    }).json()
+    ep = c.post(f"/api/shows/{show['id']}/episodes", json={"number": 199}).json()
+    work = Path(ep["work_dir"])
+    work.mkdir(parents=True, exist_ok=True)
+    subzoom.write(work, {"found": True, "zoom": 1.164, "height": 540, "band_top": 470, "samples": 12})
+    monkeypatch.setattr(api, "_source_video_for_measure", lambda eid: "/v.mp4")
+    monkeypatch.setattr(api.subzoom, "measure", lambda src, samples=12: {
+        "found": True, "zoom": 1.339, "height": 1080, "band_top": 828, "samples": 10,
+    })
+    assert c.get(f"/api/episodes/{ep['id']}/source-sub-zoom").json()["zoom"] == 1.164
+    got = c.get(f"/api/episodes/{ep['id']}/source-sub-zoom?refresh=1")
+    assert got.status_code == 200, got.text
+    assert got.json()["zoom"] == 1.339
+    assert got.json()["height"] == 1080
+    assert json.loads((work / "source_zoom.json").read_text())["zoom"] == 1.339
