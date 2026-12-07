@@ -44,3 +44,12 @@ def test_near_src_hint_lists_the_gift_line_for_the_jumper():
     assert "Do NOT keep that far source" in hint
     # gift S4 is in the local list even if password scored higher globally
     assert "S4" in hint
+
+
+def test_thoughts_and_orders_group_with_neighbour_not_gap():
+    """Old Step-2 read: added thoughts/orders use neighbour footage; only a real extra event is a gap."""
+    assert "belong to the beat around them" in am.RULES
+    assert "Declare a genuine gap only after all of this finds nothing (that is rare)" in am.RULES
+    assert "Never give it a neighbour's footage and never group it" not in am.RULES
+    assert "short reaction, thought or order inside that moment" in am.SECOND
+    assert "never a neighbour's footage" not in am.SECOND

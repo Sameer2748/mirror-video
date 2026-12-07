@@ -27,19 +27,19 @@ How to read one row (the n-1/n+1 method):
    quickly."; "Poteva incassare il colpo." = "...but she could handle it." -> then the rows are a GROUP on it.
 3. If neither neighbour covers it, go to n+-2; a pair can grow into a 3- or 4-row group.
 4. Check nearby UNUSED source lines ("Viola si fece avanti." = "Heather made her presence known.").
-5. A line the adaptation ADDED -- an event or detail ("she grabbed a coffee cup and smashed it against the wall"), an
-   interjection ("Merda."), an inner question, a thought or an order that NO source sentence says -- is NOT FOUND
-   ("gap"): the story is changed there (owner, 2026-10-29). Never give it a neighbour's footage and never group it
-   with a neighbour just so it has footage. (Not black: the scene edit covers a gap with B-roll of the same place.)
-   A row IS matched when a source sentence carries its meaning: the same line reworded, a clause of it (then group),
-   or an unused source line of the same moment.
+5. Short lines the adaptation added -- an interjection ("Merda."), an inner question ("E adesso?"), a thought
+   ("Devo andarmene da qui.") or an order ("Smettila, le ordino Demetrio.") -- belong to the beat around them: group
+   them with the neighbour whose footage shows that moment, or give them an unused source line of the same moment.
+   BUT a line the adaptation added that tells an EVENT or detail no source line tells (e.g. "she grabbed a coffee cup
+   and smashed it against the wall" where the source only has "God, you are a terrible liar.") is a GAP: never give
+   it the footage of another sentence. A gap is not black: the scene edit covers it with B-roll
+   (a reaction / neutral shot of the same place), never with another line's footage.
 6. A row may tell TWO source sentences (the adaptation merged them): give it a SHORT span [a,b] of at most 3
    consecutive source lines of that same beat. Never dump S0–S9 (or any long unused block) onto an early dub row;
    those later source lines belong to later dub rows. Slow motion is fixed by grouping clauses, not by stealing
    the rest of the episode.
 7. A spoken line (quotes, "disse", a question to someone) should show the character who says it (mind the name list).
-8. After these checks, a row whose meaning no source sentence carries is NOT FOUND ("gap"). Do not force a match: say
-   in the reason which neighbours / unused lines you checked and that the story is changed here.
+8. Declare a genuine gap only after all of this finds nothing (that is rare).
 
 Which decision to write (one per flagged row):
 - "group": rows that are clauses of one source sentence (or a short added line with its neighbour's beat): give ALL
@@ -48,8 +48,7 @@ Which decision to write (one per flagged row):
   wrong automatic match). A row that would play very slow: group it with a real neighbour instead -- only when that
   neighbour's sentence carries this row's meaning (an added event the source never tells stays a gap).
 - "confirm": the suggested source (shown as -> [S]) is right.
-- "gap" (NOT FOUND): no source sentence carries the row's meaning (an added line, the story is changed here). Say in
-  the reason what you checked.
+- "gap": nothing fits, after steps 1-5. Say in the reason what you checked.
 Prefer story order. A source sentence may serve several dub rows only through a group. Two neighbouring rows must
 never show the same source footage as separate rows: make them one group.
 If this row and a FAR row (more than 3 cards away) both point at the same source, do not keep that far source.
@@ -195,14 +194,13 @@ def near_src_hint(p, row, other):
 
 SECOND = """A first read answered "gap" (no footage) for dub row D{row}: "{reason}".
 Read it again with the manual's checks, one by one, before accepting a gap:
-1. Does the source sentence of D{prev} or D{next} say what this row says (a clause or a paraphrase of it -- NOT a
-   line the adaptation added: event, interjection, thought, order)? -> "group" with that neighbour (members = the
+1. Does the source sentence of D{prev} or D{next} carry this row's beat (a clause, a paraphrase, the same moment,
+   a short reaction, thought or order inside that moment -- NOT an added event the source never tells)? -> "group" with that neighbour (members = the
    consecutive rows, the neighbour included; src = the neighbour's source sentence or a span over both).
 2. The same with D{prev2} / D{next2}.
 3. Is there an UNUSED source line between the neighbours' sources that shows this moment (same characters --
    mind the name list -- same action, story order)? -> "assign" it.
-4. If no source sentence carries this row's meaning (a line the adaptation added: event, interjection, thought,
-   order): "gap" (NOT FOUND, the story is changed here) -- never a neighbour's footage. Say what you checked.{note}
+4. Only if all fail: "gap", saying what you checked.{note}
 Answer ONLY with JSON {{"decisions":[{{"row":{row},"action":...,"src":...,"members":[...],"reason":"...","confidence":0.0-1.0}}]}}."""
 
 
