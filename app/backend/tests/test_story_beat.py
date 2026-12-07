@@ -37,6 +37,24 @@ def test_same_story_start_middle_end_is_ok(tmp_path):
     assert data["matching_pct"] >= 70
 
 
+def test_claude_empty_json_does_not_block_de_en_full_overlap(tmp_path):
+    """Live GODSEED/IMTS: Claude returned no JSON; lexical DE vs EN cannot score start/end."""
+    work = tmp_path / "deen"
+    work.mkdir()
+    dub = [f"Francis blickte auf das Foto und ging zum Reitclub {i}" for i in range(24)]
+    src = [f"Frankie looked at the photo and walked to the riding club {i}" for i in range(24)]
+    _sents(work, "dub", dub)
+    _sents(work, "src", src)
+
+    def boom(_prompt):
+        raise ValueError("no JSON in model reply: ")
+
+    data = sb.check(work, chat=boom)
+    assert data["matching_pct"] >= 70
+    assert data["ok"] is True
+    assert data["via"] == "lexical"
+
+
 def test_source_start_in_our_middle_is_not_ok(tmp_path):
     work = tmp_path / "off"
     work.mkdir()

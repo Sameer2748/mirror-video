@@ -173,7 +173,19 @@ def finalize(work, dub, src, raw):
     unmatched_share = max(0.0, 1.0 - overlap / total)
     start, end = str(raw.get("start") or "none"), str(raw.get("end") or "none")
     beats_ok = start == "same" or end == "same"
-    ok = beats_ok and unmatched_share < MAX_UNMATCHED
+    # DE vs EN lexical overlap is ~0, so start/end stay "none" even when the overlap
+    # window is the whole dub. Claude empty-JSON then blocked every such episode
+    # (Sameer, live: matching 100% / start none / end none). Do not stop later steps
+    # unless the clock itself says a big piece is missing, or lexical found src-in-our-middle.
+    via = str(raw.get("via") or "")
+    cross_lang_guess = (
+        via == "lexical"
+        and start == "none"
+        and end == "none"
+        and str(raw.get("middle") or "") == "same"
+        and unmatched_share < MAX_UNMATCHED
+    )
+    ok = unmatched_share < MAX_UNMATCHED and (beats_ok or cross_lang_guess)
     match_pct = int(round((1.0 - unmatched_share) * 100))
     data = {
         "ok": ok,
@@ -209,11 +221,17 @@ def check(work, chat=None):
         })
     raw = None
     if chat is not None:
-        try:
-            raw = _claude_check(dub, src, chat)
-        except Exception as ex:
+        last_ex = None
+        for _try in range(2):
+            try:
+                raw = _claude_check(dub, src, chat)
+                last_ex = None
+                break
+            except Exception as ex:
+                last_ex = ex
+        if raw is None:
             raw = lexical_guess(dub, src)
-            raw["reason"] = f"Claude failed ({str(ex)[:120]}); used lexical guess"
+            raw["reason"] = f"Claude failed ({str(last_ex)[:120]}); used lexical guess"
     if raw is None:
         raw = lexical_guess(dub, src)
     return finalize(work, dub, src, raw)
