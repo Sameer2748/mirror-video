@@ -235,6 +235,97 @@ def test_bookends_zooms_opening_when_auto_zoom_file_is_on(tmp_path, monkeypatch)
     assert D.source_hide_zoom(str(work), json.loads((work / "config.json").read_text())) > 1.1
 
 
+def _font(size: int):
+    for p in (
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        try:
+            from PIL import ImageFont
+            return ImageFont.truetype(p, size)
+        except OSError:
+            continue
+    from PIL import ImageFont
+    return ImageFont.load_default()
+
+
+def _outline_clip(path: Path, color, lines, bar_top: int, size=(640, 360)):
+    """Burned-in words only: no bar/box, dark stroke, white or yellow fill. Same look as GODSEED source."""
+    w, h = size
+    im = Image.new("RGB", (w, h), (70, 110, 90))
+    d = ImageDraw.Draw(im)
+    d.ellipse((w // 2 - 140, 20, w // 2 + 140, 250), fill=(198, 148, 128))
+    font = _font(22 if h < 500 else 36)
+    y = bar_top
+    for line in lines:
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, 2)):
+            d.text((w // 2, y + dy), line, fill=(15, 15, 15), font=font, anchor="mt")
+            d.text((w // 2 + dx, y), line, fill=(15, 15, 15), font=font, anchor="mt")
+        d.text((w // 2, y), line, fill=color, font=font, anchor="mt")
+        y += 32 if h < 500 else 48
+    png = path.with_suffix(".png")
+    im.save(png)
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(png), "-t", "2",
+                    "-r", "10", "-pix_fmt", "yuv420p", str(path)], check=True)
+    return png
+
+
+def _bottom_has_glyphs(path: Path, yellow=False) -> bool:
+    im = np.asarray(Image.open(path).convert("RGB"))
+    band = im[int(im.shape[0] * 0.68):]
+    r, g, b = band[:, :, 0].astype(int), band[:, :, 1].astype(int), band[:, :, 2].astype(int)
+    if yellow:
+        return float(((r > 190) & (g > 160) & (b < 150)).mean()) > 0.003
+    mn = np.minimum(np.minimum(r, g), b)
+    mx = np.maximum(np.maximum(r, g), b)
+    return float(((mn > 198) & ((mx - mn) < 42)).mean()) > 0.003
+
+
+def test_outline_only_white_words_zoom_off_the_bottom(tmp_path):
+    src = tmp_path / "outline_white.mp4"
+    png = _outline_clip(src, (245, 245, 245),
+                        ["That one word kept echoing", "through the air."], 230)
+    assert _bottom_has_glyphs(png)
+    z = subzoom.measure(src)
+    assert z["found"] and z["zoom"] > 1.15
+    out = tmp_path / "zoomed.png"
+    _zoomed(src, out, z["zoom"])
+    assert not _bottom_has_glyphs(out)
+    w = D.measure_source_sub_zoom(str(src))
+    assert w["found"] and abs(w["zoom"] - z["zoom"]) < 0.05
+
+
+def test_outline_only_yellow_words_zoom_off_the_bottom(tmp_path):
+    src = tmp_path / "outline_yellow.mp4"
+    png = _outline_clip(src, (250, 210, 20),
+                        ["That one word kept echoing", "through the air."], 230)
+    assert _bottom_has_glyphs(png, yellow=True)
+    z = subzoom.measure(src)
+    assert z["found"] and z["zoom"] > 1.15
+    out = tmp_path / "zoomed.png"
+    _zoomed(src, out, z["zoom"])
+    assert not _bottom_has_glyphs(out, yellow=True)
+
+
+def test_outline_four_lines_use_the_first_line_not_the_last(tmp_path):
+    """A 4-line words-only card used to zoom only the last line, so the top lines stayed on screen."""
+    src = tmp_path / "four.mp4"
+    png = _outline_clip(src, (245, 245, 245),
+                        ["That entire hall, which a", "short", "while ago had been so", "silent, as"], 200)
+    one = tmp_path / "one.mp4"
+    _outline_clip(one, (245, 245, 245), ["Stratton."], 300)
+    a = subzoom.measure(src)
+    b = subzoom.measure(one)
+    assert a["found"] and b["found"]
+    assert a["zoom"] > b["zoom"] + 0.08
+    out = tmp_path / "four_zoom.png"
+    _zoomed(src, out, a["zoom"])
+    assert not _bottom_has_glyphs(out)
+    assert _bottom_has_glyphs(png)
+
+
 def _yellow_src(path: Path, seconds=3.0, fps=25):
     """1080 square source like KOTU: yellow burned-in captions on the bottom."""
     w = h = 1080

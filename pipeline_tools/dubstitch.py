@@ -1247,26 +1247,48 @@ def zoom_for_band(top_frac):
     so a one-line card and a two-line card do not jump the framing."""
     if top_frac <= 0 or top_frac >= 0.98:
         return 1.0
-    keep = min(0.97, max(top_frac - 0.012, 0.42))
+    keep = min(0.97, max(top_frac - 0.02, 0.42))
     return round(min(2.4, max(1.0, 1.0 / keep)), 3)
 
 
-def _band_top_fraction(gray):
+def _caption_row_mask(im):
+    """Rows that look like burned-in captions: a solid pale bar, or white/yellow words with no box."""
+    import numpy as np
+    if im.ndim == 2:
+        frac = (im > 170).mean(axis=1)
+        return (frac > 0.015) & (frac < 0.92)
+    r = im[:, :, 0].astype(np.int16)
+    g = im[:, :, 1].astype(np.int16)
+    b = im[:, :, 2].astype(np.int16)
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    white = (mn > 198) & ((mx - mn) < 42)
+    yellow = (r > 190) & (g > 160) & (b < 150) & (((r + g) // 2 - b) > 60)
+    bar = (mn > 170) & ((mx - mn) < 28)
+    gf = (white | yellow).mean(axis=1)
+    bf = bar.mean(axis=1)
+    words = (gf > 0.008) & (gf < 0.50)
+    bars = (bf > 0.11) & (bf < 0.92)
+    return words | bars
+
+
+def _band_top_fraction(im):
     """Top of the burned-in caption in the lower part of this frame, as a fraction of height.
 
-    Same rule as dubstudio/subzoom.py. A short partly-bright run that starts inside the
-    lower band is a caption. A run already bright at the top of that band is the picture."""
-    h, w = gray.shape
+    Same rule as dubstudio/subzoom.py. Words-only cards (white or yellow, no bar) are stacked
+    lines with dark gaps; those gaps are closed so the first line sets the zoom."""
+    h, w = (im.shape[0], im.shape[1])
     if h < 8 or w < 8:
         return None
-    frac = (gray > 170).mean(axis=1)
-    y0 = int(h * 0.58)
-    rows = (frac[y0:] > 0.015) & (frac[y0:] < 0.92)
+    rows = _caption_row_mask(im)
+    y0 = int(h * 0.50)
+    band = rows[y0:]
+    gap_max = max(12, int(h * 0.08))
     runs = []
     start = None
     gap = 0
     last = None
-    for i, on in enumerate(rows):
+    for i, on in enumerate(band):
         if on:
             if start is None:
                 start = i
@@ -1274,14 +1296,22 @@ def _band_top_fraction(gray):
             last = i
         elif start is not None:
             gap += 1
-            if gap > 5:
+            if gap > gap_max:
                 runs.append((start, last))
                 start = None
     if start is not None:
         runs.append((start, last))
-    min_h = max(3, int(h * 0.018))
-    max_h = max(min_h, int(h * 0.18))
-    good = [(a, b) for a, b in runs if a > 0 and min_h <= (b - a + 1) <= max_h]
+    min_h = max(3, int(h * 0.012))
+    max_h = max(min_h, int(h * 0.38))
+    good = []
+    for a, b in runs:
+        if a <= 0:
+            continue
+        if not (min_h <= (b - a + 1) <= max_h):
+            continue
+        if (y0 + b) < h * 0.70:
+            continue
+        good.append((a, b))
     if not good:
         return None
     a, _b = max(good, key=lambda r: r[1])
@@ -1306,11 +1336,12 @@ def measure_source_sub_zoom(video, samples=12):
     for t in times:
         raw = subprocess.run(
             ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
-             "-vf", f"scale={sw}:{sh},format=gray", "-f", "rawvideo", "-"],
+             "-vf", f"scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
             capture_output=True).stdout
-        if len(raw) < sw * sh:
+        need = sw * sh * 3
+        if len(raw) < need:
             continue
-        im = np.frombuffer(raw[: sw * sh], np.uint8).reshape(sh, sw)
+        im = np.frombuffer(raw[:need], np.uint8).reshape(sh, sw, 3)
         top = _band_top_fraction(im)
         if top is not None:
             tops.append(top)

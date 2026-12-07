@@ -21,28 +21,51 @@ def zoom_for_band(top_frac: float) -> float:
     just past the bottom edge, with a small margin so the glyphs are not cut in half."""
     if top_frac <= 0 or top_frac >= 0.98:
         return 1.0
-    keep = min(0.97, max(top_frac - 0.012, 0.42))
+    keep = min(0.97, max(top_frac - 0.02, 0.42))
     return round(min(2.4, max(1.0, 1.0 / keep)), 3)
 
 
-def _band_top_fraction(gray: np.ndarray):
+def _caption_row_mask(im: np.ndarray) -> np.ndarray:
+    """Rows that look like burned-in captions: a solid pale bar, or white/yellow words with no box."""
+    if im.ndim == 2:
+        frac = (im > 170).mean(axis=1)
+        return (frac > 0.015) & (frac < 0.92)
+    r = im[:, :, 0].astype(np.int16)
+    g = im[:, :, 1].astype(np.int16)
+    b = im[:, :, 2].astype(np.int16)
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    white = (mn > 198) & ((mx - mn) < 42)
+    yellow = (r > 190) & (g > 160) & (b < 150) & (((r + g) // 2 - b) > 60)
+    bar = (mn > 170) & ((mx - mn) < 28)
+    gf = (white | yellow).mean(axis=1)
+    bf = bar.mean(axis=1)
+    words = (gf > 0.008) & (gf < 0.50)
+    bars = (bf > 0.11) & (bf < 0.92)
+    return words | bars
+
+
+def _band_top_fraction(im: np.ndarray):
     """Top of the burned-in caption in the lower part of this frame, as a fraction of height.
 
-    A caption is a short run of rows that are partly bright (the glyphs, or a solid bar)
-    and that begins inside the lower part of the frame. A bright floor, a lamp or a white
-    shirt is already bright at the top of that band, so that run is the picture, not a
-    caption. None when no caption run is there."""
-    h, w = gray.shape
+    Words-only cards (white or yellow glyphs, no bar) are stacked lines with dark gaps.
+    Those gaps are closed so the top of the first line sets the zoom, not the last line.
+    A run already on at the top of the band is the picture (floor, shirt), not a caption."""
+    if im.ndim == 2:
+        h, w = im.shape
+    else:
+        h, w = im.shape[:2]
     if h < 8 or w < 8:
         return None
-    frac = (gray > 170).mean(axis=1)
-    y0 = int(h * 0.58)
-    rows = (frac[y0:] > 0.015) & (frac[y0:] < 0.92)
+    rows = _caption_row_mask(im)
+    y0 = int(h * 0.50)
+    band = rows[y0:]
+    gap_max = max(12, int(h * 0.08))
     runs = []
     start = None
     gap = 0
     last = None
-    for i, on in enumerate(rows):
+    for i, on in enumerate(band):
         if on:
             if start is None:
                 start = i
@@ -50,14 +73,22 @@ def _band_top_fraction(gray: np.ndarray):
             last = i
         elif start is not None:
             gap += 1
-            if gap > 5:
+            if gap > gap_max:
                 runs.append((start, last))
                 start = None
     if start is not None:
         runs.append((start, last))
-    min_h = max(3, int(h * 0.018))
-    max_h = max(min_h, int(h * 0.18))
-    good = [(a, b) for a, b in runs if a > 0 and min_h <= (b - a + 1) <= max_h]
+    min_h = max(3, int(h * 0.012))
+    max_h = max(min_h, int(h * 0.38))
+    good = []
+    for a, b in runs:
+        if a <= 0:
+            continue
+        if not (min_h <= (b - a + 1) <= max_h):
+            continue
+        if (y0 + b) < h * 0.70:
+            continue
+        good.append((a, b))
     if not good:
         return None
     a, _b = max(good, key=lambda r: r[1])
@@ -84,11 +115,12 @@ def measure(video, samples: int = 12) -> dict:
     for t in times:
         raw = subprocess.run(
             [cfg.ffmpeg, "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
-             "-vf", f"scale={sw}:{sh},format=gray", "-f", "rawvideo", "-"],
+             "-vf", f"scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
             capture_output=True).stdout
-        if len(raw) < sw * sh:
+        need = sw * sh * 3
+        if len(raw) < need:
             continue
-        im = np.frombuffer(raw[: sw * sh], np.uint8).reshape(sh, sw)
+        im = np.frombuffer(raw[:need], np.uint8).reshape(sh, sw, 3)
         top = _band_top_fraction(im)
         if top is not None:
             tops.append(top)
