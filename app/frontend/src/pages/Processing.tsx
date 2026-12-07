@@ -60,8 +60,8 @@ export default function Processing({ ep, reload, goMatching }: { ep: Episode; re
                   : ""}
               </span>
             )}
-            <span className="muted">Later steps are stopped. You can still make only the matching part. The rest stays a gap. No B-roll on the missing part.</span>
-            <button className="primary" onClick={() => confirm("Make only the part that matches this source video? The rest stays empty.") && act(() => api.post(`/api/episodes/${ep.id}/story-beat/proceed`))}>Make the matching part</button>
+            <span className="muted">Make the matching part: we render that slice so you can use it in the editor. The missing half stays black. Separate: rows not found in the middle stay gaps until you fill them, then Render.</span>
+            <button className="primary" onClick={() => confirm("Render only the part that matches this source video? The missing half stays black.") && act(() => api.post(`/api/episodes/${ep.id}/story-beat/proceed`))}>Make the matching part</button>
           </div>
         )}
         {needs && needs.step !== "review" && needs.step !== "story_beat" && (
@@ -72,7 +72,7 @@ export default function Processing({ ep, reload, goMatching }: { ep: Episode; re
         )}
         {needs && needs.step === "review" && (
           <div className="callout" style={{ margin: "10px 0 0" }}>
-            <span className="grow"><b>Ready for review.</b> <span className="muted">Render as-is if there is no gap, or open the editor to check first.</span></span>
+            <span className="grow"><b>Ready for review.</b> <span className="muted">If only the missing source-half is black, Render. If rows in the middle have no match, fill those gaps in the editor first, then Render.</span></span>
             <button className="primary" onClick={() => {
               if (!confirm(`Render EP ${ep.number} from its current timeline (no editor)?`)) return;
               act(() => api.post(`/api/episodes/${ep.id}/timeline/render`));

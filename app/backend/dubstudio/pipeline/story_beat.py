@@ -341,5 +341,6 @@ def warning_message(d):
         f"{d.get('unmatching_pct')}% does not. "
         f"Start {d.get('start')}, middle {d.get('middle')}, end {d.get('end')}. "
         f"{d.get('reason') or ''}{extra} "
-        "Later steps are stopped. You can still make only the matching part (gaps stay empty, no B-roll there)."
+        "You can still make only the matching part: that slice is rendered (missing half stays black). "
+        "Rows with no match in the middle stay gaps for the editor, then you Render."
     ).strip()

@@ -6,7 +6,7 @@ from pathlib import Path
 # One dub row may cover a short merged beat (two source lines, maybe one unused of the same beat).
 # HIH-JP-US EP1: AI full-read assigned S0–S9 to D0; overlap-gap then dropped the rest of the episode.
 MAX_SRC_SPAN = 3
-# Sheet may run with gaps; past this share the cut is junk (HIH-JP-US EP1: 173/199). Stop for Check matching.
+# Not-found rows stay gaps for the editor (review), they do not park Check matching.
 MAX_GAP_SHARE = 0.35
 
 
@@ -56,18 +56,12 @@ def gap_counts(work):
 
 
 def too_many_gaps(work, max_frac=MAX_GAP_SHARE):
-    """True when matching gapped so many rows that render would play leftover footage, not the story.
+    """Do not stop the run here.
 
-    Story-beat gaps (user already accepted a partial source file) do not count."""
-    g, n = gap_counts(work)
-    if n <= 0:
-        return False
-    from .story_beat import story_gap_n
-    story = story_gap_n(work)
-    other, rest = g - story, n - story
-    if rest <= 0:
-        return False
-    return other / rest > max_frac
+    Missing-source half (Make the matching part): keep going and render that slice; the rest stays black.
+    Rows not found in the middle: keep going, leave gaps, editor fills them, then Render.
+    """
+    return False
 
 
 def flagged_rows(work):

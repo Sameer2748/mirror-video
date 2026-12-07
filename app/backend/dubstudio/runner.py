@@ -2339,15 +2339,6 @@ class Runner:
                     dec.resolve_overlaps(work)
                 except Exception:
                     pass
-                if dec.too_many_gaps(work):
-                    g, n = dec.gap_counts(work)
-                    msg = (f"{g} of {n} rows were gapped after matching — "
-                           "Check matching (do not render)")
-                    cur = self.db.one("SELECT status, message FROM jobs WHERE id=?", (j["id"],))
-                    if cur["status"] != "needs_input" or cur["message"] != msg:
-                        self._set(j, status="needs_input", message=msg, item=str(g))
-                    time.sleep(1.0)
-                    continue
                 try:
                     for rel in ("decisions.json", "spec.py", "ai_auto.json", "prep.json"):
                         p = Path(work) / rel
@@ -2636,12 +2627,12 @@ class Runner:
                         if not (Path(work) / "manifest_groups.json").is_file():
                             storage.fetch_work_files(show, ep, force=True)
                         v1 = timeline.build_v1(work)
-                        black = (timeline.gaps(v1) if v1 else None) or (v1 or {}).get("holes") or []
-                        if v1 and not black:
+                        fill = bool(v1 and timeline.needs_editor_fill(v1))
+                        if v1 and not fill:
                             timeline.request_render(work, v1.get("version") or 1)
-                            self._set(j, message="no black gap: first draft render started")
+                            self._set(j, message="no middle gap: first draft render started")
                             continue
-                        if black:
+                        if fill:
                             self._set(j, status="needs_input",
                                       message="black gap in the cut: fill it in the editor, then press Render")
                     except Exception:

@@ -122,8 +122,11 @@ def test_review_gate_render_and_render_again(env):
     c = env["client"]; s = make_show(c, env["show"])
     e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json(); eid = e["id"]
     c.post(f"/api/episodes/{eid}/process")
-    wait_for(lambda: any(j["step"] == "decisions" and j["status"] == "needs_input" for j in c.get(f"/api/episodes/{eid}").json()["jobs"]))
-    c.post(f"/api/episodes/{eid}/decisions/auto")
+    wait_for(lambda: any(j["step"] == "decisions" and j["status"] in ("needs_input", "done")
+                        for j in c.get(f"/api/episodes/{eid}").json()["jobs"]))
+    if any(j["step"] == "decisions" and j["status"] == "needs_input"
+           for j in c.get(f"/api/episodes/{eid}").json()["jobs"]):
+        c.post(f"/api/episodes/{eid}/decisions/auto")
     ep = wait_for(lambda: (lambda x: x if x["status"] == "review" else None)(c.get(f"/api/episodes/{eid}").json()))
     assert next(j for j in ep["jobs"] if j["step"] == "render")["status"] == "waiting"
     d = c.get(f"/api/episodes/{eid}/timeline").json()
@@ -323,3 +326,39 @@ def test_list_render_goes_ahead_when_flags_are_open_but_there_is_no_gap(env):
     assert d["counts"]["red"] >= 1 and d["problems"] == []
     r = c.post(f"/api/episodes/{eid}/timeline/render", json={})
     assert r.status_code == 200, r.text
+
+
+def test_story_beat_black_does_not_block_render(tmp_path):
+    """Missing source-half is a black clip; first draft / validate still allow render of the matching part."""
+    w = tmp_path / "w"; w.mkdir()
+    (w / "manifest_groups.json").write_text(json.dumps(dict(total_ms=4000, segments=[
+        dict(kind="clip", it_idx=0, it_start_ms=0, it_end_ms=2000, us_start_ms=0, us_end_ms=2000,
+             it_text="ok", us_text="ok", stretch_factor=1.0, note=""),
+        dict(kind="clip", black=True, it_idx=-1, it_start_ms=2000, it_end_ms=4000, us_start_ms=0, us_end_ms=0,
+             it_text="", us_text="", stretch_factor=0, note="story beat: no source in this video"),
+    ], groups=[])))
+    tl = tlm.build_v1(w)
+    assert tl["clips"][1].get("black")
+    assert tlm.needs_editor_fill(tl) is False
+    assert tlm.validate(tl) == []
+    m = tlm.to_manifest(tl, w, 1)
+    assert any(s.get("black") for s in m["segments"])
+
+
+def test_middle_not_found_stays_a_gap_for_the_editor(tmp_path):
+    """A not-found row in the overlapping half is a hole; do not auto-render until the editor fills it."""
+    w = tmp_path / "w"; w.mkdir()
+    write_manifest(w, [(0, 1000, 0, 1000), (1000, 2000, 1000, 2000), (2000, 3000, 2000, 3000)], 3000)
+    (w / "prep.json").write_text(json.dumps({"dub": [
+        {"text": "a", "start_ms": 0, "end_ms": 1000},
+        {"text": "b", "start_ms": 1000, "end_ms": 2000},
+        {"text": "c", "start_ms": 2000, "end_ms": 3000},
+    ], "src": [], "auto": {"0": {"src": 0}, "2": {"src": 2}}}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {},
+        "gap": {"1": "no automatic match"}, "unused_notes": {},
+    }))
+    tl = tlm.build_v1(w)
+    assert tl["holes"] and tl["holes"][0]["row"] == 1
+    assert tlm.needs_editor_fill(tl) is True
+    assert any("gap" in p for p in tlm.validate(tl))

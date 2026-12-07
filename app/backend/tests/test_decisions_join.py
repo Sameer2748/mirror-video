@@ -128,7 +128,8 @@ def test_full_read_too_far_skips_penniless_row_jumping_to_the_password_scene():
     assert dec.full_read_too_far((4, 4), 4) is False
 
 
-def test_too_many_gaps_blocks_a_mostly_gapped_episode(tmp_path):
+def test_too_many_gaps_does_not_block_cut_when_rows_are_gapped(tmp_path):
+    """Not-found rows are gaps for the editor; matching still sends the cut."""
     w = tmp_path / "g"; w.mkdir()
     dub = [{"text": f"D{i} word extra"} for i in range(10)]
     src = [{"text": f"S{i} word extra"} for i in range(10)]
@@ -138,13 +139,9 @@ def test_too_many_gaps_blocks_a_mostly_gapped_episode(tmp_path):
         "gap": {str(i): "x" for i in range(1, 9)}, "unused_notes": {},
     }))
     assert dec.gap_counts(w) == (8, 10)
-    assert dec.too_many_gaps(w)
+    assert dec.too_many_gaps(w) is False
     from dubstudio import cloud
-    try:
-        cloud.prepare_cut_decisions(w, log=lambda m: None)
-        raise AssertionError("mostly-gapped cut must not send")
-    except RuntimeError as ex:
-        assert "of 10 rows were gapped" in str(ex)
+    cloud.prepare_cut_decisions(w, log=lambda m: None)
 
 
 def test_cover_flagged_keeps_groups_and_fills_leftover_case_a(tmp_path):

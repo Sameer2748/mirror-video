@@ -45,9 +45,13 @@ Grouping does **not** attach unused before/after. Matched takes stay as matching
 
 Scene-edit **Opus** may attach one adjacent unused piece on a **slow leftover** only when all of these hold: leftover (not lip), slower than 0.80×, unused immediately before/after with nobody else matched (40 ms guard), and it will not put another line's mouth on this line. Code refuses unused on lip groups even if Opus asks. If unsure, unused=none.
 
-## Scene edit — do not reopen
+## Scene edit — do not reopen (except B-roll list + slow-lip pauses)
 
-B-roll only for slow leftovers (and wrong-person). Lip-sync conversation already in range stays the grouping take. Fast leftovers: `fast_trim` from last after scene edit.
+Matching, groups, lip **play** (each lip line keeps its own source), unused-edge on leftovers only, 0.8–1.25×, and step order stay locked.
+
+Sameer (EP165, 2026-12-07): Opus gets the usable B-roll library (place is a hint). Fill does not chain a third person. Opus may pick one extra person only when the line is about them (thinking / looking / referring). If B-roll is worse than grouping, keep grouping. No on-screen piece under **0.40 s** (a flash in a 5–6 s take looks jumpy). Hairline library-shot slices and sentence-bound splits fold into the neighbour — keep grouping is still one take. Slow **lip** groups may get B-roll in the pause before first speech or after last speech — never on the talking mouth, never unused-edge. Caps unchanged: each B-roll ≥2 s, short hole one shot or none, long hole (≥8 s to reach 0.80×) at most 3 shots, ≤3 transitions.
+
+In-range lip-sync conversation stays the grouping take. Fast leftovers: `fast_trim` from last after scene edit.
 
 **Keep grouping is one take.** Shot-library labels are for who is on screen, not extra cuts. If Opus (or the fallback) keeps grouping, write the grouping segment(s) — do not emit one clip per library shot. EP71: one leftover unit over shots 123–134 became 39 flashes and extra transitions; Opus had said keep as one slowed piece.
 
@@ -97,5 +101,6 @@ IMTS 69/70. IMTS leftover 197–258. Show **IMTSITDE** (including future queue).
 | EP71 IT#16 ×0.02 (Kira look) | `trim_shared_footage` clashed leftover vs **each lip-group slice**, padded 80 ms into the next slice, looped 50×; scene-edit/QC used **group** 1.25× | Clash leftover vs the **lip-group span**; trim **every** leftover row in that group (not only IT#16); never pad 80 ms inside that span; scene-edit leftover units + QC case 7 use **clip** source/dub; Opus only on those leftovers |
 | EP71 ~04:42 Tom four times (IT#49–51) | Leftover rows kept overlapping US of one close-up; unused-edge + `fast_trim` from last on **each** row rewound the same face; editor pink marks = source jump | Overlapping leftover US = **one forward span** (groups + `grouping_takes` + `fast_trim`); QC case 8 fails leftover rewind |
 | Leftover vs lip (IT#61 80ms, 27–28 ×0.12, leftover growing into next lip) | Unused-edge / leftover-span / trim each wrote US; overlapping lip was treated as free; leftover one-span took min–max into the next lip take | One owner: leftover source **must not occupy another group's take** (`enforce_leftover_off_others` after unused-edge and leftover-span). Lip group is never the cut. Slow leftover next to a lip group goes to scene-edit, not into the lip picture |
+| Two “not found” stops mixed together (IMTS 261 vs middle unmatched lines) | Check matching parked the whole ep when many rows had no US line | **Missing source-half:** Make the matching part, run, **render that slice** (rest stays black). **Middle not-found:** do not stop Check matching; leave gaps; fill in the editor; **then** Render |
 
 EP71 check after the locked grouping + unused-middle: diverted US 102.14–108.38, lunch 108.38–110.99, stretch 1.324× (same as the good local QC). First-draft rebuild (timeline v3): 156/156 segments encoded, final check passed, 703.640 s.

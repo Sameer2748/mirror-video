@@ -1040,11 +1040,6 @@ def prepare_cut_decisions(W, log=print):
     except Exception as ex:
         log(f"cut spec: left decisions as fetched ({ex})")
         spec = None
-    if dec.too_many_gaps(W):
-        g, n = dec.gap_counts(W)
-        raise RuntimeError(
-            f"cannot send cut: {g} of {n} rows were gapped after matching — "
-            "Check matching (do not render)")
     if spec is None:
         return
     log(f"cut spec: joined {len(joined)} neighbour group(s), resolved {len(extra)} far overlap(s)"

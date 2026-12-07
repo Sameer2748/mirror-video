@@ -100,7 +100,8 @@ def test_proceed_gaps_the_missing_half_and_skips_too_many_gaps(tmp_path):
     assert D.keep_story_black(work, 15000, 20000) is False
 
 
-def test_ordinary_too_many_gaps_still_blocks(tmp_path):
+def test_ordinary_not_found_does_not_stop_matching_gate(tmp_path):
+    """Middle not-found rows stay gaps for the editor; Check matching does not park the run."""
     w = tmp_path / "g"
     w.mkdir()
     dub = [{"text": f"D{i} word extra"} for i in range(10)]
@@ -110,7 +111,7 @@ def test_ordinary_too_many_gaps_still_blocks(tmp_path):
         "groups": [], "assign": {}, "confirm": {}, "repeat": {},
         "gap": {str(i): "x" for i in range(1, 9)}, "unused_notes": {},
     }))
-    assert dec.too_many_gaps(w)
+    assert dec.too_many_gaps(w) is False
 
 
 def test_match_visit_waits_for_story_beat(tmp_path, monkeypatch):

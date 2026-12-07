@@ -66,6 +66,8 @@ def same_picture_take(a, b, src_eps=40, speed_eps=0.02):
         return False
     if abs(_speed(a) - _speed(b)) > speed_eps:
         return False
+    if bool(a.get("black")) != bool(b.get("black")):
+        return False
     return True
 
 
@@ -125,20 +127,48 @@ def build_v1(work):
         for k2 in ("broll", "zoom", "pan_x", "pan_y"):  # scene edit zoom; inspector Motion pan
             if s.get(k2) is not None and s.get(k2) is not False:
                 c[k2] = s[k2]
+        if s.get("black"):
+            c["black"] = True
         c["orig"] = dict(t0=c["t0"], t1=c["t1"], s0=c["s0"], s1=c["s1"])
         clips.append(c)
-    if is_scene_edit(work):                           # the scene edit already placed every not-matched line (gap plan)
-        holes = []
-    else:
-        clips, holes = _cut_holes(clips, _matching_notes(Path(work))["not_found"])
+    # Story-beat missing half stays a black clip (render that matching part).
+    # Middle not-found rows stay holes for the editor even after scene-edit.
+    notes = _matching_notes(Path(work))["not_found"]
+    story = set()
+    try:
+        from .pipeline.story_beat import unmatched_indices
+        story = unmatched_indices(work)
+    except Exception:
+        pass
+    middle = [g for g in notes if int(g.get("row", -1)) not in story]
+    clips, holes = _cut_holes(clips, middle)
     clips = merge_render_takes(clips)
     return dict(base=base_id(m), total_ms=m["total_ms"], clips=clips, v2=[], approved=[], version=0, holes=holes)
 
 
 def holes(work):
-    """The rows no footage was found for: [{row, t0, t1, text}] (they start as gaps on V1)."""
+    """Middle not-found rows (editor must fill). Story-beat missing half is not listed here."""
+    story = set()
+    try:
+        from .pipeline.story_beat import unmatched_indices
+        story = unmatched_indices(work)
+    except Exception:
+        pass
     return [dict(row=g["row"], t0=float(g["t0"]), t1=float(g["t1"]), text=g.get("text", ""))
-            for g in _matching_notes(Path(work))["not_found"] if g["t1"] - g["t0"] >= 34]
+            for g in _matching_notes(Path(work))["not_found"]
+            if g["t1"] - g["t0"] >= 34 and int(g.get("row", -1)) not in story]
+
+
+def needs_editor_fill(tl):
+    """True when a middle not-found hole is still empty. Story-beat black clips do not count."""
+    if tl.get("holes"):
+        return True
+    black_spans = [(c["t0"], c["t1"]) for c in (tl.get("clips") or []) if c.get("black")]
+    for g in gaps(tl):
+        if any(_overlap(g["t0"], g["t1"], a, b) > 0 for a, b in black_spans):
+            continue
+        return True
+    return False
 
 
 def is_scene_edit(work):
@@ -285,7 +315,7 @@ def flatten(tl):
                         row=c.get("row"), dub_text=c.get("dub_text", ""), src_text=c.get("src_text", ""),
                         note=c.get("note") or "", tin=c.get("tin") if abs(a - c["t0"]) < 1 else None,
                         media=c.get("media"), broll=c.get("broll"), zoom=c.get("zoom"),
-                        pan_x=c.get("pan_x"), pan_y=c.get("pan_y")))
+                        pan_x=c.get("pan_x"), pan_y=c.get("pan_y"), black=bool(c.get("black"))))
     return out
 
 
@@ -313,6 +343,11 @@ def flags(tl, ctx, limits, markers=None):
             out[c["id"]] = [dict(kind="hidden", sev="info", msg="covered by a V2 clip: not seen")]
             continue
         edited = any(abs(c[k] - c["orig"][k]) > 1 for k in ("t0", "t1", "s0", "s1")) if c.get("orig") else True
+        if c.get("black"):
+            f.append(dict(kind="story_black", sev="info",
+                          msg="no source in this video (matching part); stays black"))
+            out[c["id"]] = f
+            continue
         if src <= 0:
             f.append(dict(kind="gap", sev="red", msg="no footage in this slot"))
         else:
@@ -648,6 +683,8 @@ def validate(tl, src_duration_ms=None, media_ms=None):
             if a["t1"] - b["t0"] > 1:
                 probs.append(f"{name}: {label(a)} and {label(b)} overlap at {fmt(b['t0'])}")
     for c in all_clips(tl):
+        if c.get("black"):
+            continue
         if c["t1"] - c["t0"] < 34:
             probs.append(f"{label(c)} at {fmt(c['t0'])} is shorter than one frame")
         if c["s1"] - c["s0"] < 34:
@@ -665,7 +702,10 @@ def validate(tl, src_duration_ms=None, media_ms=None):
         probs.append("V1 is hidden (the eye on V1): show it again before rendering")
     else:
         holes = tl.get("holes") or []
+        black_spans = [(c["t0"], c["t1"]) for c in tl["clips"] if c.get("black")]
         for g in gaps(tl):
+            if any(_overlap(g["t0"], g["t1"], a, b) > 0 for a, b in black_spans):
+                continue
             h = next((h for h in holes if _overlap(h["t0"], h["t1"], g["t0"], g["t1"]) > 0), None)
             why = f" (IT#{h['row']}: no footage was found for it)" if h else ""
             probs.append(f"gap (black screen) at {fmt(g['t0'])}–{fmt(g['t1'])}{why}: fill it with a clip")
@@ -678,6 +718,12 @@ def to_manifest(tl, work, version):
     segs = []
     flat = flatten(tl)
     for k, c in enumerate(flat):                       # what plays: V2 over V1 (a hair-thin gap goes to the clip before)
+        if c.get("black"):
+            segs.append(dict(kind="clip", black=True, it_idx=-1,
+                             it_start_ms=round(c["t0"], 3), it_end_ms=round(c["t1"], 3),
+                             us_start_ms=0, us_end_ms=0, it_text="", us_text="", stretch_factor=0,
+                             orig=[c["t0"], c["t1"], 0, 0], note="story beat: no source in this video"))
+            continue
         if c.get("gap"):
             continue
         if k + 1 < len(flat) and flat[k + 1].get("gap") and flat[k + 1]["t1"] - flat[k + 1]["t0"] < HAIRLINE_MS:
