@@ -1077,6 +1077,79 @@ def story_black_seg(t0, t1):
                 orig=[t0, t1, 0, 0], note="story beat: no source in this video")
 
 
+def _clamp_end_off_blacks(old_end, new_end, blacks):
+    """Lip silence used to be given to the previous picture even across a story-black hole."""
+    end = new_end
+    for bl in blacks:
+        b0 = bl["it_start_ms"]
+        if old_end <= b0 + 1 < end:
+            end = min(end, b0)
+    return end
+
+
+def _clamp_start_off_blacks(old_start, new_start, blacks):
+    start = new_start
+    for bl in blacks:
+        b1 = bl["it_end_ms"]
+        if start < b1 < old_start + 1:
+            start = max(start, b1)
+    return start
+
+
+def stitch_groups_timeline(work, out, blacks, total_ms):
+    """After grouping, the dub timeline must run 0→end with no hole and no overlap.
+
+    Story-black clips are pulled out before grouping so lip-slot writes see two pictures as
+    neighbours (GODSEED 193a/197). Put unmatched time back as black; do not change who is
+    in a lip group. A hole inside the overlapping story is absorbed by the previous picture.
+    """
+    pics = [s for s in (out or []) if not s.get("black")]
+    pics.sort(key=lambda s: (s["it_start_ms"], s["it_end_ms"]))
+    for s in pics:
+        for bl in blacks or []:
+            b0, b1 = bl["it_start_ms"], bl["it_end_ms"]
+            if s["it_end_ms"] <= b0 + 1 or s["it_start_ms"] >= b1 - 1:
+                continue
+            if s["it_start_ms"] < b0:
+                s["it_end_ms"] = min(s["it_end_ms"], b0)
+            elif s["it_end_ms"] > b1:
+                s["it_start_ms"] = max(s["it_start_ms"], b1)
+            else:
+                s["it_end_ms"] = s["it_start_ms"]
+    pics = [s for s in pics if s["it_end_ms"] - s["it_start_ms"] >= 1]
+    pics.sort(key=lambda s: (s["it_start_ms"], s["it_end_ms"]))
+    for prev, cur in zip(pics, pics[1:]):
+        if cur["it_start_ms"] < prev["it_end_ms"] - 1:
+            cur["it_start_ms"] = prev["it_end_ms"]
+    pics = [s for s in pics if s["it_end_ms"] - s["it_start_ms"] >= 1]
+    filled, t = [], 0.0
+    def _unmatched(a, b):
+        if b - a < 1:
+            return False
+        if keep_story_black(work, a, b):
+            return True
+        return any(min(b, bl["it_end_ms"]) - max(a, bl["it_start_ms"]) > 1 for bl in (blacks or []))
+    for s in pics:
+        if s["it_start_ms"] > t + 1:
+            if _unmatched(t, s["it_start_ms"]):
+                filled.append(story_black_seg(t, s["it_start_ms"]))
+            elif filled:
+                filled[-1]["it_end_ms"] = s["it_start_ms"]
+            else:
+                s["it_start_ms"] = t
+        filled.append(s)
+        t = s["it_end_ms"]
+    if t < total_ms - 1:
+        if _unmatched(t, total_ms) or not filled:
+            filled.append(story_black_seg(t, total_ms))
+        else:
+            filled[-1]["it_end_ms"] = total_ms
+    if filled:
+        filled[0]["it_start_ms"] = 0
+        filled[-1]["it_end_ms"] = total_ms
+    return filled or [story_black_seg(0, total_ms)]
+
+
 def _story_beat_doc(work):
     p = os.path.join(work, "story_beat.json")
     if not os.path.isfile(p):
@@ -3097,8 +3170,12 @@ def cmd_groups(a):
             p_ = lip.get(s_["it_idx"])                         # goes to the neighbouring grouped row
             if p_ and "slot" in p_:
                 s_["it_start_ms"], s_["it_end_ms"] = p_["slot"]
-                if k: segs[k - 1]["it_end_ms"] = p_["slot"][0]
-                if k + 1 < len(segs): segs[k + 1]["it_start_ms"] = p_["slot"][1]
+                if k:
+                    segs[k - 1]["it_end_ms"] = _clamp_end_off_blacks(
+                        segs[k - 1]["it_end_ms"], p_["slot"][0], blacks)
+                if k + 1 < len(segs):
+                    segs[k + 1]["it_start_ms"] = _clamp_start_off_blacks(
+                        segs[k + 1]["it_start_ms"], p_["slot"][1], blacks)
         bad = [s_["it_idx"] for s_ in segs if s_["it_end_ms"] <= s_["it_start_ms"]]
         if bad: raise SystemExit(f"lip-sync slots leave rows {bad} without time -- re-run `lipsync` after `manifest`")
         # ---- lip groups: lip-sync rows that follow each other in the source stay ONE group (no transition).
@@ -3282,8 +3359,7 @@ def cmd_groups(a):
         k = g["first_seg"]
         if "break_before" not in g: g["break_before"] = brk.get(k, "start" if k == 0 else f"block of {a.size} rows")
     out = [s for g in groups for s in g["segments"]]
-    if blacks:
-        out = sorted(list(out) + blacks, key=lambda s: s["it_start_ms"])
+    out = stitch_groups_timeline(a.work, out, blacks, total_ms)
     nf = clamp_to_fade(out, source_fade_ms(a.work, cfg["src_video"]))
     if nf: print(f"{nf} clip(s) ended before the source's closing fade to black")
     for x, y in zip(out, out[1:]):
