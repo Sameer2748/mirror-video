@@ -60,7 +60,7 @@ export default function Processing({ ep, reload, goMatching }: { ep: Episode; re
                   : ""}
               </span>
             )}
-            <span className="muted">Make the matching part: we render that slice so you can use it in the editor. The missing half stays black. Separate: rows not found in the middle stay gaps until you fill them, then Render.</span>
+            <span className="muted">Missing start or missing end: we render the matching slice (no B-roll on the missing half). If start and end both match but a hole sits in the middle, that gap waits for you in the editor, then Render.</span>
             <button className="primary" onClick={() => confirm("Render only the part that matches this source video? The missing half stays black.") && act(() => api.post(`/api/episodes/${ep.id}/story-beat/proceed`))}>Make the matching part</button>
           </div>
         )}

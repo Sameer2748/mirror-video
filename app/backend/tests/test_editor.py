@@ -362,3 +362,25 @@ def test_middle_not_found_stays_a_gap_for_the_editor(tmp_path):
     assert tl["holes"] and tl["holes"][0]["row"] == 1
     assert tlm.needs_editor_fill(tl) is True
     assert any("gap" in p for p in tlm.validate(tl))
+
+
+def test_missing_end_not_found_is_not_an_editor_hole(tmp_path):
+    """Start found, last half not in this source: do not wait for the editor (EP199b)."""
+    w = tmp_path / "w"; w.mkdir()
+    write_manifest(w, [(0, 1000, 0, 1000), (1000, 2000, 1000, 2000)], 3000)
+    (w / "story_beat.json").write_text(json.dumps({
+        "ok": False, "proceed": False, "start": "same", "end": "none",
+        "overlap_dub_start_ms": 0, "overlap_dub_end_ms": 2000, "matching_pct": 55,
+    }))
+    (w / "prep.json").write_text(json.dumps({"dub": [
+        {"text": "a", "start_ms": 0, "end_ms": 1000},
+        {"text": "b", "start_ms": 1000, "end_ms": 2000},
+        {"text": "c", "start_ms": 2000, "end_ms": 3000},
+    ], "src": [], "auto": {"0": {"src": 0}, "1": {"src": 1}}}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {},
+        "gap": {"2": "not found last half"}, "unused_notes": {},
+    }))
+    tl = tlm.build_v1(w)
+    assert tl["holes"] == []
+    assert tlm.needs_editor_fill(tl) is False

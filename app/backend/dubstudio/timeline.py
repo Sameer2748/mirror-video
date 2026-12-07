@@ -160,15 +160,10 @@ def holes(work):
 
 
 def needs_editor_fill(tl):
-    """True when a middle not-found hole is still empty. Story-beat black clips do not count."""
-    if tl.get("holes"):
-        return True
-    black_spans = [(c["t0"], c["t1"]) for c in (tl.get("clips") or []) if c.get("black")]
-    for g in gaps(tl):
-        if any(_overlap(g["t0"], g["t1"], a, b) > 0 for a, b in black_spans):
-            continue
-        return True
-    return False
+    """True when start and end of the story are in this source but a middle not-found hole is empty.
+
+    Missing start or missing end (EP199b) is not listed in holes: that half stays black and we render."""
+    return bool(tl.get("holes"))
 
 
 def is_scene_edit(work):

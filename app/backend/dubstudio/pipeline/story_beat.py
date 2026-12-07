@@ -243,6 +243,23 @@ def proceed(work):
     return save(work, d)
 
 
+def is_edge_miss(d):
+    """True when this source file covers the start or the end, but not both.
+
+    Missing last half (EP199b) or missing first half: black + render, no B-roll.
+    Start and end both found, hole in the middle: editor fills that gap.
+    """
+    if not d or d.get("ok"):
+        return False
+    start_ok = str(d.get("start") or "none") != "none"
+    end_ok = str(d.get("end") or "none") != "none"
+    return start_ok != end_ok
+
+
+def uses_overlap_window(d):
+    return bool(d and (d.get("proceed") or is_edge_miss(d)))
+
+
 def _cue_ms(row):
     if isinstance(row, dict):
         return int(row.get("start_ms") or 0), int(row.get("end_ms") or 0)
@@ -251,11 +268,18 @@ def _cue_ms(row):
 
 def unmatched_indices(work, dub=None):
     d = load(work)
-    if not d or not d.get("proceed"):
+    if not uses_overlap_window(d):
         return set()
     ov0, ov1 = _ms(d, "overlap_dub_start_ms"), _ms(d, "overlap_dub_end_ms")
     if dub is None:
         dub = _rows(work, "dub")
+    if not dub:
+        p = Path(work) / "prep.json"
+        if p.is_file():
+            try:
+                dub = (json.loads(p.read_text(encoding="utf-8")).get("dub") or [])
+            except (OSError, ValueError):
+                dub = []
     out = set()
     for i, row in enumerate(dub):
         a, b = _cue_ms(row)
@@ -310,13 +334,27 @@ def story_gap_n(work, decisions=None):
 
 
 def unmatched_row_set(work):
-    return unmatched_indices(work)
+    """Rows that must not get B-roll: missing start/end half, and any not-found gap (middle waits for the editor)."""
+    out = unmatched_indices(work)
+    p = Path(work) / "decisions.json"
+    if not p.is_file():
+        return out
+    try:
+        D = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    for k in (D.get("gap") or {}):
+        try:
+            out.add(int(k))
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def unmatched_covers(work, t0, t1):
     """True when this leftover (seconds on the dub) sits in the missing story span."""
     d = load(work)
-    if not d or not d.get("proceed"):
+    if not uses_overlap_window(d):
         return False
     a, b = t0 * 1000, t1 * 1000
     ov0, ov1 = _ms(d, "overlap_dub_start_ms"), _ms(d, "overlap_dub_end_ms")

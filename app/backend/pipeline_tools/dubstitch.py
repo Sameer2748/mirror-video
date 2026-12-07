@@ -1088,12 +1088,21 @@ def _story_beat_doc(work):
     return d if isinstance(d, dict) else None
 
 
-def keep_story_black(work, t0, t1):
-    """True when this silence sits in the unmatched story-beat half (do not absorb).
+def _story_edge_miss(d):
+    if not d or d.get("ok"):
+        return False
+    start_ok = str(d.get("start") or "none") != "none"
+    end_ok = str(d.get("end") or "none") != "none"
+    return start_ok != end_ok
 
+
+def keep_story_black(work, t0, t1):
+    """True when this silence sits in the unmatched story-beat half (do not absorb, no B-roll).
+
+    Missing start or missing end (EP199b) even if the user has not clicked proceed yet.
     Reads work/story_beat.json so a rented worker does not need dubstudio.pipeline imported."""
     d = _story_beat_doc(work)
-    if not d or not d.get("proceed"):
+    if not d or not (d.get("proceed") or _story_edge_miss(d)):
         return False
     try:
         ov0 = int(d.get("overlap_dub_start_ms") or 0)
@@ -1107,7 +1116,7 @@ def keep_story_black(work, t0, t1):
 def drop_story_unmatched(work, auto, dub):
     """Same as story_beat.drop_unmatched_auto, from story_beat.json (worker has no dubstudio.pipeline)."""
     d = _story_beat_doc(work)
-    if not d or not d.get("proceed") or not auto:
+    if not d or not (d.get("proceed") or _story_edge_miss(d)) or not auto:
         return auto
     try:
         ov0 = int(d.get("overlap_dub_start_ms") or 0)

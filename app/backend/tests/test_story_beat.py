@@ -100,6 +100,50 @@ def test_proceed_gaps_the_missing_half_and_skips_too_many_gaps(tmp_path):
     assert D.keep_story_black(work, 15000, 20000) is False
 
 
+def test_missing_end_is_edge_not_middle_even_without_proceed(tmp_path):
+    """EP199b: start matches, source ends early. Last-half not-found is black+render, not an editor hole / B-roll."""
+    work = tmp_path / "end"
+    work.mkdir()
+    _sents(work, "dub", [f"deal secret dragon {i}" for i in range(12)] + [f"later sect message {i}" for i in range(12)])
+    _sents(work, "src", [f"deal secret dragon {i}" for i in range(12)])
+    (work / "story_beat.json").write_text(json.dumps({
+        "ok": False, "proceed": False, "start": "same", "middle": "none", "end": "none",
+        "overlap_dub_start_ms": 0, "overlap_dub_end_ms": 11900, "matching_pct": 50,
+    }))
+    dub = [{"text": "x", "start_ms": i * 1000, "end_ms": i * 1000 + 900} for i in range(24)]
+    assert 20 in sb.unmatched_indices(work, dub)
+    assert 0 not in sb.unmatched_indices(work, dub)
+    assert sb.unmatched_covers(work, 20.0, 21.0) is True
+    assert sb.unmatched_covers(work, 2.0, 3.0) is False
+    (work / "decisions.json").write_text(json.dumps({
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {},
+        "gap": {str(i): "not found" for i in range(12, 24)}, "unused_notes": {},
+    }))
+    skip = sb.unmatched_row_set(work)
+    assert 20 in skip and 12 in skip
+    import sys
+    from pathlib import Path as P
+    sys.path.insert(0, str(P(__file__).resolve().parents[1] / "pipeline_tools"))
+    import dubstitch as D
+    assert D.keep_story_black(work, 20000, 21000) is True
+    assert D.keep_story_black(work, 2000, 3000) is False
+
+
+def test_start_and_end_found_middle_gap_waits_for_editor(tmp_path):
+    work = tmp_path / "mid"
+    work.mkdir()
+    (work / "story_beat.json").write_text(json.dumps({
+        "ok": True, "proceed": False, "start": "same", "middle": "same", "end": "same",
+        "overlap_dub_start_ms": 0, "overlap_dub_end_ms": 9000, "matching_pct": 100,
+    }))
+    dub = [{"text": "x", "start_ms": i * 1000, "end_ms": i * 1000 + 900} for i in range(10)]
+    assert sb.unmatched_indices(work, dub) == set()
+    (work / "decisions.json").write_text(json.dumps({
+        "gap": {"4": "no automatic match"}, "groups": [], "assign": {}, "confirm": {}, "repeat": {}, "unused_notes": {},
+    }))
+    assert 4 in sb.unmatched_row_set(work)
+
+
 def test_ordinary_not_found_does_not_stop_matching_gate(tmp_path):
     """Middle not-found rows stay gaps for the editor; Check matching does not park the run."""
     w = tmp_path / "g"
