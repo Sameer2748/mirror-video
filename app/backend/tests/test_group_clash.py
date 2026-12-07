@@ -88,6 +88,22 @@ def test_leftover_beside_lip_group_is_not_eaten():
     assert b["us_start_ms"] == 90640 and b["us_end_ms"] == 93240
 
 
+def test_story_black_seg_does_not_crash_group_span():
+    """IMTS WSUBS 261: a black hole in `out` is not in `gi`; clash used to KeyError id(s)."""
+    st = load_stitch()
+    a = _seg(10, 0, 1000, 0, 800)
+    b = _seg(18, 2000, 3000, 900, 1600)
+    hole = dict(kind="clip", it_idx=-1, it_start_ms=1000, it_end_ms=2000,
+                us_start_ms=0, us_end_ms=0, stretch_factor=1.0, note="", black=True)
+    out = [a, hole, b]
+    gi = {id(a): 0, id(b): 1}
+    lip = {18: {}}
+    assert st.group_footage_clash(out, gi, set(), lip) == []
+    assert st.trim_shared_footage(out, gi, set(), lip=lip) == 0
+    a0, a1 = st._group_us_span(out, gi, 0)
+    assert (a0, a1) == (0, 800)
+
+
 def test_lip_window_spill_is_trimmed_not_raised():
     """157's lip window ran 113 ms into 156. 157 is lip-sync and keeps the overlap."""
     st = load_stitch()

@@ -2449,13 +2449,15 @@ def clamp_to_fade(segs, fade, margin=100):
 
 
 def _group_us_span(out, gi, idx):
-    ss = [s for s in out if gi[id(s)] == idx]
+    ss = [s for s in out if gi.get(id(s)) == idx]
+    if not ss:
+        return 0, 0
     return min(s["us_start_ms"] for s in ss), max(s["us_end_ms"] for s in ss)
 
 
 def _lip_group_ids(out, gi, lip):
     lip = lip or {}
-    return {gi[id(s)] for s in out if s["it_idx"] in lip}
+    return {gi[id(s)] for s in out if id(s) in gi and s.get("it_idx") in lip}
 
 
 def group_footage_clash(out, gi, repeat_rows, lip=None):
