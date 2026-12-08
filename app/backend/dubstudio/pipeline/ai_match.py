@@ -8,7 +8,7 @@ with decisions.from_spec (which re-checks every index against its text).
 
 CLI:  python -m dubstudio.pipeline.ai_match <work_dir> [--model claude-sonnet-5-5] [--apply]
 """
-import argparse, json, sys, time
+import argparse, json, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .. import ai
@@ -30,6 +30,7 @@ How to read one row (the n-1/n+1 method):
 5. Short lines the adaptation added -- an interjection ("Merda."), an inner question ("E adesso?"), a thought
    ("Devo andarmene da qui.") or an order ("Smettila, le ordino Demetrio.") -- belong to the beat around them: group
    them with the neighbour whose footage shows that moment, or give them an unused source line of the same moment.
+   Never write "gap" for a thought, inner question, interjection, or order — those always use neighbour footage.
    BUT a line the adaptation added that tells an EVENT or detail no source line tells (e.g. "she grabbed a coffee cup
    and smashed it against the wall" where the source only has "God, you are a terrible liar.") is a GAP: never give
    it the footage of another sentence. A gap is not black: the scene edit covers it with B-roll
@@ -200,8 +201,67 @@ Read it again with the manual's checks, one by one, before accepting a gap:
 2. The same with D{prev2} / D{next2}.
 3. Is there an UNUSED source line between the neighbours' sources that shows this moment (same characters --
    mind the name list -- same action, story order)? -> "assign" it.
-4. Only if all fail: "gap", saying what you checked.{note}
+4. Only if all fail: "gap", saying what you checked. Never gap a thought, inner question, interjection, or
+   order — group with the neighbour (step 1).{note}
 Answer ONLY with JSON {{"decisions":[{{"row":{row},"action":...,"src":...,"members":[...],"reason":"...","confidence":0.0-1.0}}]}}."""
+
+
+THOUGHT_GAP_RE = re.compile(
+    r"added (?:thought|interjection|order|inner(?:\s+\w+)?|reaction|dialogue)"
+    r"|inner question|inner[- ]voice",
+    re.I,
+)
+
+
+def _src_from_decisions(D, p, r):
+    """Source index/span already playing for dub row r, or None if that row is a gap."""
+    if str(r) in (D.get("gap") or {}):
+        return None
+    for g in D.get("groups") or []:
+        if r in (g.get("members") or []):
+            return g.get("src")
+    a = (D.get("assign") or {}).get(str(r))
+    if a and a.get("src") is not None:
+        return a["src"]
+    auto = (p.get("auto") or {}).get(str(r)) or {}
+    return auto.get("src")
+
+
+def attach_thought_gaps(p, D, log=print):
+    """Old n-1/n+1 read: a gap next to a row that already has footage uses that neighbour.
+
+    Claude still writes "gap" when the source line is missing or garbled (TAB old-canvas vs Italy).
+    Italy (Nov) placed those rows because the FR source contained them; here we keep the same
+    grouping the skill used when n-1 or n+1 was already matched.
+    """
+    gap = D.setdefault("gap", {})
+    assign = D.setdefault("assign", {})
+    nd = len(p.get("dub") or [])
+    moved = []
+    for k in sorted(gap, key=lambda x: int(x)):
+        r = int(k)
+        why = str(gap[k] or "")
+        src = nb = None
+        for cand in (r - 1, r + 1, r - 2, r + 2):
+            if cand < 0 or cand >= nd:
+                continue
+            src = _src_from_decisions(D, p, cand)
+            if src is not None:
+                nb = cand
+                break
+        if src is None:
+            continue
+        gap.pop(k)
+        assign[str(r)] = {
+            "dub_prefix": ((p["dub"][r].get("text") or "")[:30] if r < nd else ""),
+            "src": src,
+            "src_prefix": "",
+            "reason": f"n-1/n+1 group with neighbour D{nb}. {why}",
+        }
+        moved.append(r)
+    if moved:
+        log(f"grouped gaps with neighbour (n-1/n+1): {moved}")
+    return moved
 
 
 def _ask(prompt, model, usage, log, label):
@@ -328,6 +388,7 @@ def propose(work, model=None, workers=4, log=print, names_csv=None):
         for r, d in found.items():
             props[r] = dict(d, second_look=True)
         log(f"second look found footage for {len(found)} of {len(gaps)}: {sorted(found)}")
+        # props still holding "gap" for thoughts/orders: flip them before _build (see attach_thought_gaps)
 
     spec_text, out = _build(p, flagged, props, model)
     (w / "spec_ai.py").write_text(spec_text)
@@ -792,6 +853,14 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
         log(f"far overlapping footage resolved (repeat or gap): {extra_rep}")
     counts = {k: len(v) for k, v in json.loads((w / "decisions.json").read_text()).items()}
     D = json.loads((w / "decisions.json").read_text())
+    moved = attach_thought_gaps(p, D, log=log)
+    if moved:
+        spec = dec.to_spec(p, D, "# Step 2 decisions by AI (Dub Studio, automatic)")
+        counts = dec.from_spec(w, spec)
+        spec, extra_join, extra_rep = dec.resolve_overlaps(w, spec)
+        r.setdefault("joined", []).extend(extra_join)
+        D = json.loads((w / "decisions.json").read_text())
+        counts = {k: len(v) for k, v in D.items()}
     by_row = {x["row"]: x for x in r["proposals"]}
     not_found = sorted(int(k) for k in D["gap"])
     low = [dict(row=x["row"], confidence=x.get("confidence"), reason=x.get("reason") or "")

@@ -49,7 +49,45 @@ def test_near_src_hint_lists_the_gift_line_for_the_jumper():
 def test_thoughts_and_orders_group_with_neighbour_not_gap():
     """Old Step-2 read: added thoughts/orders use neighbour footage; only a real extra event is a gap."""
     assert "belong to the beat around them" in am.RULES
+    assert "Never write \"gap\" for a thought" in am.RULES
     assert "Declare a genuine gap only after all of this finds nothing (that is rare)" in am.RULES
     assert "Never give it a neighbour's footage and never group it" not in am.RULES
     assert "short reaction, thought or order inside that moment" in am.SECOND
+    assert "Never gap a thought" in am.SECOND
     assert "never a neighbour's footage" not in am.SECOND
+
+
+def test_attach_thought_gaps_uses_matched_neighbour():
+    """Same as Italy n-1/n+1: a gap between matched rows takes the neighbour, including an added event."""
+    p = {
+        "dub": [{"text": f"d{i}"} for i in range(5)],
+        "src": [{"text": f"s{i}"} for i in range(5)],
+        "auto": {"0": {"src": 0}, "2": {"src": 2}},
+    }
+    D = {
+        "groups": [],
+        "assign": {"2": {"src": 2, "reason": "x"}},
+        "confirm": {},
+        "repeat": {},
+        "gap": {
+            "1": "AI: 'Era assurdo' is an added interjection.",
+            "3": "The dog running off is an added event. No source line carries it.",
+        },
+        "unused_notes": {},
+    }
+    moved = am.attach_thought_gaps(p, D, log=lambda *_: None)
+    assert moved == [1, 3]
+    assert "1" not in D["gap"] and "3" not in D["gap"]
+    assert D["assign"]["1"]["src"] == 0
+    assert D["assign"]["3"]["src"] == 2
+
+
+def test_gap_without_neighbour_stays_not_found():
+    p = {
+        "dub": [{"text": "only gap"}],
+        "src": [{"text": "s0"}],
+        "auto": {},
+    }
+    D = {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {"0": "nothing nearby"}, "unused_notes": {}}
+    assert am.attach_thought_gaps(p, D, log=lambda *_: None) == []
+    assert "0" in D["gap"]
