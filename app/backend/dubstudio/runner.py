@@ -175,6 +175,7 @@ class Runner:
         # (that 502'd the site: parked-media + daily cleanup in a tight loop).
         self._file_wait_at = {}
         self._retried_producer = set()
+        self._job_threads = {}  # job id -> Thread; watchdog only retries when this is dead
 
     # ---------- lifecycle ----------
     def start(self):
@@ -770,7 +771,7 @@ class Runner:
             if j["status"] != "running":
                 continue
             msg = j.get("message") or ""
-            if (msg == "starting" or "sending the files" in msg) and cloud.holds_cpu_machine(j["step"]):
+            if (msg in ("starting", "packing files") or "sending the files" in msg) and cloud.holds_cpu_machine(j["step"]):
                 packing += 1
             # P8: a job already on RunPod must not fill cpu_slots. Those slots are for new sends
             # when the queue is waiting and boxes are idle.
@@ -782,16 +783,17 @@ class Runner:
         cloud_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])}
         cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
                          if o["status"] == "running" and cloud.holds_cpu_machine(o["step"]))
-        # How many new CPU visits we pack on this website tick. 4 left ~17 RunPod boxes idle
-        # while episodes sat on "retry". 12 fills a 30-worker pool without dumping 30 tars at once (P5).
-        PACK_AT_ONCE = max(1, envfile.number("DUBSTUDIO_PACK_AT_ONCE", 12))
+        # How many new CPU visits we pack on this website tick. 12 parallel tars on Render
+        # killed the worker thread before it logged (God Seed analyze, TGS ep31). 3 packs
+        # still fills the farm; later ticks send the rest once a tar is on the wire.
+        PACK_AT_ONCE = max(1, envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3))
         # Face map is per episode: work tar + video + broll_library live under that episode's folder.
         # The GPU worker wipes /work /out /files before each job, so a reused machine cannot see the last ep.
         # gpu_slots (not show) is the cap — several IMTS face maps may run at once.
         for j in jobs:
-            if j["status"] == "running" and (j.get("message") or "") == "starting" and j.get("started") \
-                    and now() - j["started"] > 120:
-                # The worker thread died before it logged anything (TGS ep31 reading view). Queue it again.
+            if j["status"] == "running" and self._worker_thread_dead(j):
+                # Only retry when the thread is actually gone. Packing a match visit can sit on
+                # "starting" for minutes; treating that as death started 12 new tars on top of the old ones.
                 self._set(j, status="waiting", progress=0, message="the worker thread died; trying again")
                 continue
             if j["status"] in ("running", "needs_input"):
@@ -869,7 +871,10 @@ class Runner:
                 packing += 1
             self.cancelled.discard(j["id"])
             self._set(j, status="running", started=now(), progress=0, message="starting")
-            threading.Thread(target=self._run_job, args=(j["id"],), daemon=True).start()
+            th = threading.Thread(target=self._run_job, args=(j["id"],), daemon=True, name=f"job-{j['id']}")
+            with self.lock:
+                self._job_threads[j["id"]] = th
+            th.start()
         self._episode_status()
 
     def _episode_status(self):
@@ -983,10 +988,32 @@ class Runner:
         except Exception:
             pass
 
+    def _worker_thread_dead(self, j):
+        """True when a running job has no live thread and has had time to start one."""
+        started = j.get("started")
+        if not started or now() - started < 30:
+            return False
+        with self.lock:
+            th = self._job_threads.get(j["id"])
+        if th is not None and th.is_alive():
+            return False
+        return True
+
     def _run_job(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-        prm = j["params"]
-        Path(j["log_path"]).parent.mkdir(parents=True, exist_ok=True)
+        if not j:
+            return
+        prm = j["params"] or {}
+        log_path = j.get("log_path") or ""
+        if log_path:
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write("worker started\n")
+                    f.flush()
+            except Exception:
+                pass
+        self._set(j, message="packing files")
         timed = prm.get("fn") not in self.UNTIMED
         t_start = time.time(); s_start = self._spend() if timed else "NA"
         try:
@@ -1044,6 +1071,7 @@ class Runner:
         finally:
             with self.lock:
                 self.procs.pop(job_id, None)
+                self._job_threads.pop(job_id, None)
             if timed:
                 st = (self.db.one("SELECT status FROM jobs WHERE id=?", (job_id,)) or {}).get("status")
                 if st in ("done", "failed"):

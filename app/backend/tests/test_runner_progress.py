@@ -528,3 +528,41 @@ def test_queue_view_loads_every_episode_jobs_in_two_queries(tmp_path, monkeypatc
     assert {e["id"] for e in view["working"]} == set(ids)
     assert view["waiting"] == []
     assert len(job_sql) == 2
+
+
+def test_tick_does_not_requeue_a_live_starting_thread(tmp_path, monkeypatch):
+    """Packing can sit on starting for >2 min. A live thread must not be treated as dead."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="TGSEED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=65, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    jid = db.insert("jobs", episode_id=eid, run=1, step="analyze", ord=1, status="running",
+                    needs=[], resource="cpu", message="starting", started=time.time() - 200)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._recover_missing_work = lambda: None
+    r.start_next = lambda: None
+    r._episode_status = lambda: None
+
+    class Live:
+        def is_alive(self):
+            return True
+
+    r._job_threads[jid] = Live()
+    r._tick()
+    assert db.one("SELECT status, message FROM jobs WHERE id=?", (jid,))["status"] == "running"
+    assert db.one("SELECT message FROM jobs WHERE id=?", (jid,))["message"] == "starting"
+
+    class Dead:
+        def is_alive(self):
+            return False
+
+    r._job_threads[jid] = Dead()
+    r._tick()
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "waiting"
+    assert "worker thread died" in (row["message"] or "")

@@ -53,7 +53,9 @@ SETTINGS = {
     "CLOUD_PIECES": "8",
     "UPLOAD_MODE": "direct",                      # the browser PUTs straight to R2
     "MAX_ACTIVE_EPISODES": "30",
+    "DUBSTUDIO_PACK_AT_ONCE": "3",
     "DUBSTUDIO_CPU_SLOTS": "30",
+    "DUBSTUDIO_GPU_SLOTS": "10",
     "DUBSTUDIO_FILL_CPUS": "true",
     "PYTHONUNBUFFERED": "1",
     # One uvicorn process per container. Render picks WEB_CONCURRENCY from the CPU count (2 here), and a second
