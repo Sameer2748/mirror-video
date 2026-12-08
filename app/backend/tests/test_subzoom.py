@@ -44,6 +44,42 @@ def _bottom_is_caption(path: Path) -> bool:
     return float(im[-12:, :].mean()) > 160
 
 
+def test_saved_zoom_ignores_a_found_false_cache(tmp_path):
+    """IMTSDEUSWSUBS 312: a miss must not look like a stored zoom."""
+    subzoom.write(tmp_path, {"found": False, "zoom": 1.0, "height": 1080, "band_top": None, "samples": 1})
+    assert subzoom.saved(tmp_path) is None
+
+
+def test_render_remeasures_when_zoom_cache_is_a_miss(tmp_path):
+    """Render used to keep found:false and skip zoom. It must measure the source instead."""
+    src = tmp_path / "src.mp4"
+    _clip(src, 300, "burned in")
+    dub = tmp_path / "dub.wav"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                    str(dub)], check=True)
+    work = tmp_path / "W"
+    work.mkdir()
+    (work / "config.json").write_text(json.dumps({
+        "src_video": str(src), "dub_audio": str(dub), "manifest": "manifest_groups.json", "out_fps": 10,
+    }))
+    (work / "manifest_groups.json").write_text(json.dumps({"segments": [
+        {"it_idx": 0, "it_start_ms": 0, "it_end_ms": 400, "us_start_ms": 0, "us_end_ms": 400,
+         "stretch_factor": 1, "it_text": "source"},
+    ]}))
+    (work / "source_zoom.json").write_text(json.dumps({
+        "found": False, "zoom": 1.0, "height": 360, "band_top": None, "samples": 1,
+    }), encoding="utf-8")
+    D.cmd_render(Namespace(work=str(work), manifest=None, out=None, subs="zoom", workers=1, max_seconds=100000))
+    cfgj = json.loads((work / "config.json").read_text())
+    assert cfgj["source_sub_zoom"] > 1.1
+    cached = json.loads((work / "source_zoom.json").read_text())
+    assert cached["found"] is True and cached["zoom"] > 1.1
+    png = tmp_path / "out.png"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-i", str(work / "segs_groups" / "0000.mp4"),
+                    "-frames:v", "1", str(png)], check=True)
+    assert not _bottom_is_caption(png)
+
+
 def test_saved_zoom_is_read_without_the_source_file(tmp_path):
     subzoom.write(tmp_path, {"found": True, "zoom": 1.42, "height": 720, "band_top": 510, "samples": 6})
     got = subzoom.saved(tmp_path)

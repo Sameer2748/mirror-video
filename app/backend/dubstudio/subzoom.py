@@ -95,7 +95,7 @@ def _band_top_fraction(im: np.ndarray):
     return (y0 + a) / h
 
 
-def measure(video, samples: int = 12) -> dict:
+def measure(video, samples: int = 24) -> dict:
     """Sample the video and return the zoom that hides its burned-in subtitles.
 
     `found` is false when no bottom caption block shows up often enough to trust."""
@@ -152,13 +152,14 @@ def saved(work, cfg=None):
                 z = float(data.get("zoom") or 0)
             except (TypeError, ValueError):
                 z = 0.0
-            return {
-                "found": bool(data.get("found")) or z > 1.01,
-                "zoom": z,
-                "height": data.get("height"),
-                "band_top": data.get("band_top"),
-                "samples": data.get("samples") or 0,
-            }
+            if data.get("found") or z > 1.01:
+                return {
+                    "found": True,
+                    "zoom": z,
+                    "height": data.get("height"),
+                    "band_top": data.get("band_top"),
+                    "samples": data.get("samples") or 0,
+                }
     if cfg is None:
         cp = Path(work) / "config.json"
         if cp.is_file():

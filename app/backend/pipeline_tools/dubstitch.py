@@ -1515,7 +1515,7 @@ def _band_top_fraction(im):
     return (y0 + a) / h
 
 
-def measure_source_sub_zoom(video, samples=12):
+def measure_source_sub_zoom(video, samples=24):
     """How far to zoom `video` so its burned-in subtitles fall off the bottom. `found` is false when
     no bottom caption shows up often enough to trust. The higher captions set the one zoom."""
     import numpy as np
@@ -1567,6 +1567,33 @@ def _hide_source_subs_on(work, cfg=None):
     return bool((cfg or {}).get("hide_source_subs"))
 
 
+def _trusted_source_zoom(measured):
+    """A zoom we will actually crop with. `found: false` is not a result — it is a miss."""
+    try:
+        z = float((measured or {}).get("zoom") or 0)
+    except (TypeError, ValueError):
+        z = 0.0
+    if (measured or {}).get("found") and z > 1.001:
+        return z
+    return None
+
+
+def resolve_source_zoom(work, src):
+    """Trusted cache, else measure `src`. A previous `found: false` (preview HTTP, bright frames)
+    must not lock the episode at 1.0× — render has the real file and measures again."""
+    zpath = os.path.join(work, "source_zoom.json")
+    if os.path.exists(zpath):
+        m = load(work, "source_zoom.json") or {}
+        if _trusted_source_zoom(m):
+            return m
+    if not src or not os.path.exists(src):
+        return load(work, "source_zoom.json") if os.path.exists(zpath) else {"found": False, "zoom": 1.0}
+    measured = measure_source_sub_zoom(src)
+    if _trusted_source_zoom(measured) or not os.path.exists(zpath):
+        save(work, "source_zoom.json", measured)
+    return measured
+
+
 def source_hide_zoom(work, cfg):
     """The episode's burned-in-caption zoom, or None. Same number render already stored.
 
@@ -1581,22 +1608,14 @@ def source_hide_zoom(work, cfg):
     zpath = os.path.join(work, "source_zoom.json")
     if os.path.exists(zpath):
         m = load(work, "source_zoom.json") or {}
-        try:
-            z = float(m.get("zoom") or 0)
-        except (TypeError, ValueError):
-            z = 0.0
-        if m.get("found") and z > 1.001:
+        z = _trusted_source_zoom(m)
+        if z:
             return z
     if not _hide_source_subs_on(work, cfg):
         return None
     src = (cfg or {}).get("src_video")
-    if not src or not os.path.exists(src):
-        return None
-    measured = measure_source_sub_zoom(src)
-    if measured.get("found") and float(measured.get("zoom") or 0) > 1.001:
-        save(work, "source_zoom.json", measured)
-        return float(measured["zoom"])
-    return None
+    measured = resolve_source_zoom(work, src)
+    return _trusted_source_zoom(measured)
 
 
 def hide_frame(s, hide_z, W, H):
@@ -1677,14 +1696,12 @@ def cmd_render(a):
         crop_h = load(a.work, "crop.json")["crop_h"] if os.path.exists(cache) else detect_subtitle_band(cfg["src_video"])
         save(a.work, "crop.json", dict(crop_h=crop_h)); print(f"subtitle crop: {crop_h}")
     elif a.subs == "zoom":
-        # One measurement for the episode. A resumed render keeps the same zoom, so a
+        # One trusted zoom for the episode. A resumed render keeps a found zoom so a
         # one-line card and a two-line card do not change the framing halfway through.
-        zcache = os.path.join(a.work, "source_zoom.json")
-        measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else measure_source_sub_zoom(cfg["src_video"])
-        if not os.path.exists(zcache):
-            save(a.work, "source_zoom.json", measured)
-        hide_z = float(measured.get("zoom") or 1) if measured.get("found") else 1.0
-        if hide_z > 1.001:
+        # found:false is not trusted: remesure the source on this box (IMTSDEUSWSUBS 312).
+        measured = resolve_source_zoom(a.work, cfg["src_video"])
+        hide_z = _trusted_source_zoom(measured)
+        if hide_z:
             print(f"source subs: zoom {hide_z:.3f}x from the top "
                   f"(caption starts {measured.get('band_top')} px down a {measured.get('height')} px frame)")
         else:

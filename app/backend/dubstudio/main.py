@@ -2569,10 +2569,12 @@ def source_sub_zoom(eid: int, refresh: bool = False):
         raise HTTPException(404, "the source video is not on this machine, so the subtitle height cannot be measured here")
     measured = subzoom.measure(src)
     subzoom.write(work, measured)
-    try:
-        storage.put_file(work / subzoom.CACHE, storage.work_key(show, e, subzoom.CACHE))
-    except Exception:
-        pass
+    # Do not PUT a miss to R2. Render used to reuse found:false and skip zoom (IMTSDEUSWSUBS 312).
+    if measured.get("found") and float(measured.get("zoom") or 0) > 1.001:
+        try:
+            storage.put_file(work / subzoom.CACHE, storage.work_key(show, e, subzoom.CACHE))
+        except Exception:
+            pass
     return measured
 
 
