@@ -7,6 +7,7 @@ from .db import now
 from .events import bus
 from .pipeline import steps as pipeline_steps, decisions as dec
 from .pipeline import story_beat as story_beat
+from .pipeline import neighbour_map as neighbour_map
 from . import cloud, deliver, envfile, scan, storage, timeline
 
 DONE = {"done", "skipped"}
@@ -2324,23 +2325,57 @@ class Runner:
         try:
             from . import ai
             if ai.available():
-                chat = lambda prompt: ai.chat(prompt, model="claude-sonnet-5-5", max_tokens=1200)
+                chat = lambda prompt: ai.chat(prompt, model="claude-sonnet-5-5", max_tokens=2500,
+                                              reasoning={"effort": "low"})
         except Exception:
             chat = None
         data = story_beat.check(work, chat=chat)
         try:
             show, ep, _ = self.episode_context(j["episode_id"])
+            self._stage_neighbour_src(show, ep, work)
+            nmap, nerr = neighbour_map.build_from_work(work, ep["number"], chat=chat)
+            if nmap and any(f.get("role") in ("prev", "next") for f in nmap.get("files") or []):
+                data["proceed"] = True
+                data["neighbour"] = True
+                data["neighbour_files"] = [f["src_ep"] for f in nmap["files"]]
+                story_beat.save(work, data)
             storage.put_file(story_beat.path(work), storage.work_key(show, ep, story_beat.FILE))
+            if neighbour_map.path(work).is_file():
+                storage.put_file(neighbour_map.path(work), storage.work_key(show, ep, neighbour_map.FILE))
         except Exception:
             pass
         msg = story_beat.warning_message(data)
         with open(j["log_path"], "a", encoding="utf-8") as f:
             f.write(msg + "\n")
-        if data.get("ok"):
+            if data.get("neighbour"):
+                f.write(f"neighbour source pack: {data.get('neighbour_files')}\n")
+        if data.get("ok") or data.get("proceed"):
             self._set(j, status="done", progress=1, finished=now(), message=msg)
             return
         self._set(j, status="needs_input", message=msg,
                   item=f"{data.get('matching_pct')}/{data.get('unmatching_pct')}")
+
+    def _stage_neighbour_src(self, show, ep, work):
+        """Copy N-1 / N+1 source sentences if those episodes exist. Do not invent files."""
+        n = ep.get("number")
+        if n is None:
+            return
+        work = Path(work)
+        for delta, dest_name in ((-1, neighbour_map.PREV_FILE), (1, neighbour_map.NEXT_FILE)):
+            sib = self.db.one(
+                "SELECT * FROM episodes WHERE show_id=? AND number=?",
+                (show["id"], int(n) + delta),
+            )
+            if not sib:
+                continue
+            srcp = Path(sib["work_dir"]) / neighbour_map.THIS_FILE
+            if not srcp.is_file():
+                try:
+                    storage.fetch_work_files(show, sib, force=True)
+                except Exception:
+                    pass
+            if srcp.is_file():
+                shutil.copy2(srcp, work / dest_name)
 
     def _fn_decisions_gate(self, j):
         work = j["params"]["ctx"]["W"]

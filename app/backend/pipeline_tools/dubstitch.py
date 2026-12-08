@@ -56,6 +56,7 @@ class Cue:
     start_ms: int
     end_ms: int
     text: str
+    src_ep: object = None
 
 def _ms(h, m, s, x):
     return int(h) * 3600000 + int(m) * 60000 + int(s) * 1000 + int(x)
@@ -825,8 +826,26 @@ def cmd_analyze(a):
             f"dropped single-word 0ms={len(dropped)} -> re-timed multi-word 0ms={len(retimed)} -> rows={len(final)}")
         for c in dropped: say(f"     DROPPED  {c.text!r}")
         for c in retimed: say(f"     RE-TIMED {c.text[:55]!r} -> {fmt(c.start_ms)}-{fmt(c.end_ms)}")
+    try:
+        from dubstudio.pipeline.neighbour_map import concat_src_rows
+        packed = concat_src_rows(a.work)
+        if packed:
+            sides["src"] = [Cue(i, r["start_ms"], r["end_ms"], r["text"], src_ep=r.get("src_ep"))
+                            for i, r in enumerate(packed)]
+            eps = sorted({r.get("src_ep") for r in packed})
+            say(f"SRC: neighbour pack {len(packed)} tagged sentences from source eps {eps} (local clocks, not one timeline)")
+    except Exception as e:
+        say(f"SRC: neighbour pack skipped ({e})")
     dub, src = sides["dub"], sides["src"]
     sim = similarity([c.text for c in dub], [c.text for c in src], cfg["models"])
+    try:
+        from dubstudio.pipeline.neighbour_map import load as load_nmap, mask_similarity
+        nmap = load_nmap(a.work)
+        if nmap:
+            sim = mask_similarity(sim, src, nmap)
+            say("SRC: auto-match masked to Claude start/end sentence windows per source file")
+    except Exception:
+        pass
     auto = auto_match(sim)
     try:
         from dubstudio.pipeline.story_beat import drop_unmatched_auto
@@ -974,7 +993,73 @@ def build_rows(work, decisions_path):
                          "score": None, "notes": "", "flag": "red"})
     if errs:
         raise SystemExit("decisions incomplete or inconsistent:\n  " + "\n  ".join(errs))
+    try:
+        from dubstudio.pipeline.neighbour_map import apply_src_ep_to_rows
+        apply_src_ep_to_rows(rows, src)
+    except Exception:
+        for r in rows:
+            j = r.get("src")
+            r["src_ep"] = getattr(src[j], "src_ep", None) if j is not None and j < len(src) else None
     return rows, src, repeat, d
+
+def _same_src_ep(a, b):
+    """Local clocks are per source file. Missing tags = one-file episode (old behaviour)."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return True
+    ea, eb = a.get("src_ep"), b.get("src_ep")
+    if ea is None or eb is None:
+        return True
+    return str(ea) == str(eb)
+
+
+def stamp_src_ep_on_segs(segs, rows):
+    by = rows if isinstance(rows, dict) else {r["idx"]: r for r in (rows or [])}
+    for s in segs:
+        if s.get("black"):
+            continue
+        r = by.get(s.get("it_idx"))
+        if r is not None and r.get("src_ep") is not None:
+            s["src_ep"] = r["src_ep"]
+
+
+def neighbour_video_map(work, cfg):
+    out = {}
+    extra = cfg.get("src_videos") or {}
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if v and os.path.isfile(v):
+                out[str(k)] = v
+    try:
+        from dubstudio.pipeline.neighbour_map import load as nload
+        m = nload(work)
+        for f in (m or {}).get("files") or []:
+            ep = str(f.get("src_ep"))
+            p = os.path.join(work, f"src_ep{ep}.mp4")
+            if ep not in out and os.path.isfile(p):
+                out[ep] = p
+    except Exception:
+        pass
+    this = cfg.get("src_video")
+    if this and os.path.isfile(this) and "this" not in extra:
+        # default file is this episode's video when only one path is set
+        pass
+    return out
+
+
+def attach_neighbour_videos(segs, cfg, work):
+    by = neighbour_video_map(work, cfg)
+    if not by:
+        return
+    for s in segs:
+        if s.get("black"):
+            continue
+        ep = s.get("src_ep")
+        if ep is None:
+            continue
+        p = by.get(str(ep))
+        if p:
+            s["video"] = p
+
 
 def mapping_checks(rows, repeat):
     """Integrity check: no 0ms window either side; no two rows share footage except documented dub repeats."""
@@ -986,6 +1071,9 @@ def mapping_checks(rows, repeat):
         for y in range(x + 1, len(m)):
             o = min(m[x]["src_end"], m[y]["src_end"]) - max(m[x]["src_start"], m[y]["src_start"])
             if o > 1 and frozenset((m[x]["idx"], m[y]["idx"])) not in allowed:
+                ex, ey = m[x].get("src_ep"), m[y].get("src_ep")
+                if not _same_src_ep(m[x], m[y]):
+                    continue
                 ov.append((m[x]["idx"], m[y]["idx"], round(o)))
     return zero, ov
 
@@ -1228,7 +1316,7 @@ def fix_stretch_bleed(clips, video, src_total_ms, max_stretch=1.6, review_cap=2.
         factor = dub_dur / max(src_dur, 1)
         if factor <= max_stretch:
             continue
-        others = [(c["us_start_ms"], c["us_end_ms"]) for c in clips if c is not s]
+        others = [(c["us_start_ms"], c["us_end_ms"]) for c in clips if c is not s and _same_src_ep(c, s)]
         prev_end = max([b for a_, b in others if b <= s["us_start_ms"]], default=0)
         next_start = min([a_ for a_, b in others if a_ >= s["us_end_ms"]], default=src_total_ms)
         cuts = detect_cuts(video, prev_end, next_start)
@@ -1309,6 +1397,8 @@ def cmd_manifest(a):
     for x, y in zip(segs, segs[1:]):
         assert x["it_end_ms"] == y["it_start_ms"], "timeline not contiguous"
     assert segs[0]["it_start_ms"] == 0 and segs[-1]["it_end_ms"] == total_ms
+    stamp_src_ep_on_segs(segs, rows)
+    attach_neighbour_videos(segs, cfg, a.work)
     rep = fix_stretch_bleed(segs, cfg["src_video"], src_total)
     # NO first-clip rule: the first clip starts at its own matched source line, like every other clip. It absorbs the
     # dub's leading silence by slowing down (bleed fix keeps it inside its own shot). Reaching back to source 0 pulled in
@@ -1324,6 +1414,8 @@ def cmd_manifest(a):
             g0, g1 = x["us_end_ms"], y["us_start_ms"]
             if is_story_black(x) or is_story_black(y):
                 continue
+            if not _same_src_ep(x, y):
+                continue
             if not (0 < g1 - g0 <= a.fill_gaps) or x["it_idx"] in rep_rows or y["it_idx"] in rep_rows:
                 continue
             if any(c is not x and c is not y and c["us_start_ms"] < g1 and c["us_end_ms"] > g0 for c in segs):
@@ -1338,6 +1430,7 @@ def cmd_manifest(a):
     allowed = {frozenset((i, s)) for i, s in repeat.items()}
     ov = [(x["it_idx"], y["it_idx"]) for k, x in enumerate(segs) for y in segs[k + 1:]
           if not is_story_black(x) and not is_story_black(y)
+          and _same_src_ep(x, y)
           and min(x["us_end_ms"], y["us_end_ms"]) - max(x["us_start_ms"], y["us_start_ms"]) > 1
           and frozenset((x["it_idx"], y["it_idx"])) not in allowed]
     if ov: raise SystemExit(f"clips share footage after the bleed fix: {ov}")
@@ -2182,7 +2275,10 @@ def cmd_bookends(a):
         if os.path.abspath(main) == os.path.abspath(p):
             raise SystemExit(f"{main} is a subtitled output; bookends takes the clean render (video_out)")
     segs = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]["segments"]
-    segs = [s for s in segs if not s.get("video")] or segs     # imported clips say nothing about the source's opening/ending
+    this_v = os.path.abspath(cfg["src_video"])
+    native = [s for s in segs if not s.get("black") and (
+        not s.get("video") or os.path.abspath(s.get("video")) == this_v)]
+    segs = native or [s for s in segs if not s.get("video")] or segs  # neighbour files / imports are not this opening/ending
     src = cfg["src_video"]; W, H, _src_fps = probe_video(src); FPS = out_fps(cfg); src_ms = probe_duration_ms(src)
     cues = shift_cues(parse_srt(cfg["src_srt"]), cfg.get("src_offset_ms", 0))
     pic = [s for s in segs if not s.get("black")] or segs
@@ -2822,6 +2918,8 @@ def group_footage_clash(out, gi, repeat_rows, lip=None):
         for y in out[k + 1:]:
             if x.get("black") or y.get("black") or id(x) not in gi or id(y) not in gi:
                 continue
+            if not _same_src_ep(x, y):
+                continue
             if gi[id(x)] == gi[id(y)]:
                 continue
             if x["it_idx"] in repeat_rows or y["it_idx"] in repeat_rows:
@@ -2977,8 +3075,12 @@ def _span_of(g):
 
 def other_group_spans(groups, g):
     out = []
+    ge = ((g.get("segments") or [{}])[0] or {}).get("src_ep")
     for h in groups:
         if h is g:
+            continue
+        he = ((h.get("segments") or [{}])[0] or {}).get("src_ep")
+        if ge is not None and he is not None and str(ge) != str(he):
             continue
         sp = _span_of(h)
         if sp:
@@ -3192,6 +3294,8 @@ def cmd_groups(a):
         print("groups: story-beat only (whole dub is black in this source file)")
         return
     R = load(a.work, "rows.json"); rows = {r["idx"]: r for r in R["rows"]}
+    stamp_src_ep_on_segs(segs, rows)
+    attach_neighbour_videos(segs, cfg, a.work)
     repeat_rows = {int(k) for k in R["repeat"]}
     lip = {}                                                  # lip-sync rows (`lipsync`): own clip, never inside a group
     lp = os.path.join(a.work, "lipsync.json")
@@ -3220,6 +3324,11 @@ def cmd_groups(a):
             if len(mid) > a.lip_group_narr or any(s_["it_idx"] in repeat_rows for s_ in segs[k:m + 1]): return None
             rk, rm = rows[segs[k]["it_idx"]], rows[segs[m]["it_idx"]]
             u1, u0, d1, d0 = rk["src_end"], rm["src_start"], rk["dub_end"], rm["dub_start"]
+            try:
+                from dubstudio.pipeline.neighbour_map import source_file_breaks_group
+                if source_file_breaks_group(rk, rm): return None
+            except Exception:
+                pass
             if u0 < u1 - 40: return None                      # the source goes back: not continuous
             prev = u1
             for s_ in mid:                                    # narration rows must sit in order between the two sentences
@@ -3230,7 +3339,8 @@ def cmd_groups(a):
             # the source between the two sentences must not be footage another row plays (TGS ep34: rows 14-15 tell the
             # spy beat earlier than the source; a lip group over rows 17-22 ran through that footage -> groups clash)
             if any(j < k or j > m for j, s_ in enumerate(segs)
-                   if s_.get("us_start_ms") is not None and min(u0, s_["us_end_ms"]) - max(u1, s_["us_start_ms"]) > 40): return None
+                   if s_.get("us_start_ms") is not None and _same_src_ep(s_, rk)
+                   and min(u0, s_["us_end_ms"]) - max(u1, s_["us_start_ms"]) > 40): return None
             if D > 40 and S > 40 and 1 / a.lip_group_speed <= S / D <= a.lip_group_speed: return "between"
             if not mid and S <= 700: return "meet"           # back to back: the two sentences meet halfway in the pause
             return None
@@ -3252,6 +3362,11 @@ def cmd_groups(a):
                 if segs[k]["it_idx"] in repeat_rows or segs[prev]["it_idx"] in repeat_rows: return True
                 rp, rk_ = rows[segs[prev]["it_idx"]], rows[segs[k]["it_idx"]]
                 if rp.get("src_end") is None or rk_.get("src_start") is None: return True
+                try:
+                    from dubstudio.pipeline.neighbour_map import source_file_breaks_group
+                    if source_file_breaks_group(rp, rk_): return True
+                except Exception:
+                    pass
                 if rk_["src_start"] < rp["src_end"] - 40: return True
                 if rk_["src_start"] - rp["src_end"] > a.max_gap: return True
                 return False
@@ -3357,7 +3472,8 @@ def cmd_groups(a):
             brk[k] = "the Italian goes back in the US order"
         elif g1 - g0 > a.max_gap:
             brk[k] = f"US footage skips {(g1 - g0) / 1000:.1f}s here"
-        elif any(j not in (k - 1, k) and s["it_idx"] not in repeat_rows and s["us_start_ms"] < g1 - 1 and s["us_end_ms"] > g0 + 1
+        elif any(j not in (k - 1, k) and s["it_idx"] not in repeat_rows and _same_src_ep(s, x)
+                 and s["us_start_ms"] < g1 - 1 and s["us_end_ms"] > g0 + 1
                  for j, s in enumerate(segs)):
             brk[k] = "the US footage between these rows is used elsewhere"
     runs, cur = [], []
@@ -3392,6 +3508,8 @@ def cmd_groups(a):
         k = g["first_seg"]
         if "break_before" not in g: g["break_before"] = brk.get(k, "start" if k == 0 else f"block of {a.size} rows")
     out = [s for g in groups for s in g["segments"]]
+    stamp_src_ep_on_segs(out, rows)
+    attach_neighbour_videos(out, cfg, a.work)
     out = stitch_groups_timeline(a.work, out, blacks, total_ms)
     nf = clamp_to_fade(out, source_fade_ms(a.work, cfg["src_video"]))
     if nf: print(f"{nf} clip(s) ended before the source's closing fade to black")
