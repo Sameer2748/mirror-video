@@ -118,6 +118,26 @@ def test_autosave_draft_is_kept_when_the_disk_file_is_gone(env):
     assert again["clips"][1]["s0"] == 7000 and again["clips"][1]["s1"] == 7500
 
 
+def test_editor_subs_use_it_files_when_show_label_is_de(env):
+    """KOTU EP16: show is DE,US; Whisper files were named IT. The S1/S2 tracks must still load."""
+    c = env["client"]; s = make_show(c, env["show"])
+    s = c.patch(f"/api/shows/{s['id']}", json={"profile": {"dub_lang": "de", "src_lang": "en", "labels": "DE,US"}}).json()
+    assert s["profile"]["dub_label"] == "DE"
+    e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json(); eid = e["id"]
+    w = Path(e["work_dir"]); out = Path(e["output_dir"]); out.mkdir(parents=True, exist_ok=True)
+    write_manifest(w, [(0, 1000, 0, 1000), (1000, 2000, 5000, 6000)], 2000)
+    cue = "1\n00:00:00,000 --> 00:00:01,000\nHallo Welt\n"
+    (w / "SHOW_EP17_IT.srt").write_text(cue, encoding="utf-8")
+    (out / "SHOW_EP17_IT_english_google.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nHello world\n", encoding="utf-8")
+    d = c.get(f"/api/episodes/{eid}/timeline").json()
+    assert [x["text"] for x in d["subs"]["dub"]] == ["Hallo Welt"]
+    assert [x["text"] for x in d["subs"]["en"]] == ["Hello world"]
+    names = {f["kind"]: f["name"] for f in c.get(f"/api/episodes/{eid}/bin").json()["files"]}
+    assert names.get("dub_srt") == "SHOW_EP17_IT.srt"
+    assert names.get("en_srt") == "SHOW_EP17_IT_english_google.srt"
+
+
 def test_review_gate_render_and_render_again(env):
     c = env["client"]; s = make_show(c, env["show"])
     e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json(); eid = e["id"]

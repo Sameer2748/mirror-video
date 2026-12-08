@@ -1785,6 +1785,7 @@ def _ep_ctx(eid):
     if not (W / "manifest_groups.json").exists() and not (W / "manifest.json").exists():
         storage.fetch_work_files(show, ep, force=True, need_edit_list=True)
     ctx, _ = pipeline_steps.plan(show, ep, assets)
+    _ensure_editor_srts(show, ep, ctx)
     return show, ep, assets, ctx
 
 
@@ -2213,11 +2214,89 @@ def export_premiere(eid: int, version: int = 0):
 
 # ---------------- editor: subtitles (S1 dub, S2 English) ----------------
 SUB_LANGS = ("dub", "en")
+# KOTU DE-US was processed as IT file names; the show label later became DE. Try the live label first, then the
+# labels Whisper actually wrote (IT, DE, …). Never pick the source-side EN/US file as the dub track.
+_DUB_LABEL_FALLBACKS = ("IT", "DE", "FR", "ES", "JA", "PT", "HI", "KO", "ZH", "AR", "NL", "PL", "TR", "RU")
+
+
+def _dub_label_tries(prof):
+    d = str(prof.get("dub_label") or (prof.get("labels") or "IT,US").split(",")[0] or "IT").upper()
+    parts = [p.strip().upper() for p in str(prof.get("labels") or "").split(",") if p.strip()]
+    src = parts[1] if len(parts) > 1 else ""
+    out = []
+    for lab in (d,) + _DUB_LABEL_FALLBACKS:
+        if lab and lab != src and lab not in out:
+            out.append(lab)
+    return out
+
+
+def _existing_srt(path):
+    p = Path(path) if path else None
+    return p if p and p.is_file() and p.stat().st_size > 0 else None
+
+
+def _srt_name_ok(show, ep, name):
+    """Only this show + this episode. Never another show's SRT, even if the label matches."""
+    code = (show.get("code") or "").upper()
+    N = epslot.file_n(ep["number"])
+    n = Path(name or "").name
+    return bool(code) and n.startswith(f"{code}_EP{N}_") and n.lower().endswith(".srt")
+
+
+def _bring_work_srt(show, ep, name):
+    if not _srt_name_ok(show, ep, name):
+        return None
+    got = _existing_srt(Path(ep["work_dir"]) / Path(name).name)
+    if got:
+        return got
+    if not storage.configured():
+        return None
+    return _existing_srt(storage.ensure_local(show, ep, Path(name).name))
+
+
+def _bring_out_srt(show, ep, name):
+    if not _srt_name_ok(show, ep, name):
+        return None
+    dest = Path(ep.get("output_dir") or "") / Path(name).name
+    got = _existing_srt(dest)
+    if got:
+        return got
+    if not storage.configured():
+        return None
+    return _existing_srt(storage.ensure_out_local(show, ep, Path(name).name, dest if dest.parent.as_posix() not in (".", "") else None))
+
+
+def _ensure_editor_srts(show, ep, ctx):
+    """Point the editor at SRTs that actually exist after cleanup / a dub_label change (KOTU EP16: DE vs IT).
+
+    Files are only read from this episode's work/out (and that same R2 prefix). Other shows are never opened.
+    """
+    planned = Path(ctx.get("sub_srt_orig") or "")
+    if not _existing_srt(planned):
+        storage.fetch_work_files(show, ep, need_edit_list=False)
+    code = (show.get("code") or "").upper()
+    N = epslot.file_n(ep["number"])
+    for lab in _dub_label_tries(show.get("profile") or {}):
+        dub = _bring_work_srt(show, ep, f"{code}_EP{N}_{lab}.srt")
+        if dub:
+            ctx["sub_srt_orig"] = str(dub)
+            edited = Path(ep["work_dir"]) / "subs_edited_dub.srt"
+            ctx["sub_srt"] = str(edited) if edited.exists() else str(dub)
+            break
+    for lab in _dub_label_tries(show.get("profile") or {}):
+        en = _bring_out_srt(show, ep, f"{code}_EP{N}_{lab}_english_google.srt")
+        if not en:
+            en = _bring_work_srt(show, ep, f"{code}_EP{N}_{lab}_english_google.srt")
+        if en:
+            ctx["name_en_srt"] = str(en)
+            break
+    return ctx
 
 
 def _subs(eid, ctx):
     """Each track as the editor sees it: the edited cues if any, else the SRT the pipeline uses."""
     e = _get("episodes", eid); show = _get("shows", e["show_id"])
+    _ensure_editor_srts(show, e, ctx)
     out, edited = {}, {}
     for lang in SUB_LANGS:
         row = db().one("SELECT cues FROM subtitle_tracks WHERE episode_id=? AND language=?", (eid, lang))
@@ -2228,6 +2307,8 @@ def _subs(eid, ctx):
         path = ctx.get("sub_srt_orig" if lang == "dub" else "name_en_srt") or ""
         if lang == "en" and path and not Path(path).exists():
             storage.ensure_out_local(show, e, Path(path).name, path)
+        if lang == "dub" and path and not Path(path).exists():
+            storage.ensure_local(show, e, Path(path).name)
         out[lang] = tlm.parse_srt(path)
     return {"subs": out, "subs_edited": edited}
 

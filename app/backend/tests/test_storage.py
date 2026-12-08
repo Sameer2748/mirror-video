@@ -3,7 +3,7 @@
 No real bucket is touched: a small S3-shaped HTTP server runs on localhost and keeps the objects in memory.
 The live round trip against the owner's real bucket is `test_live_r2` (only with DUBSTUDIO_LIVE_R2=1).
 """
-import json, os, threading, time
+import json, os, re, threading, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -93,6 +93,17 @@ class FakeS3(BaseHTTPRequestHandler):
             if key not in FakeS3.objects:
                 self.send_response(404); self.end_headers(); self.wfile.write(b"<Error><Message>NoSuchKey</Message></Error>"); return
             data = FakeS3.objects[key]
+            rng = self.headers.get("Range") or self.headers.get("range") or ""
+            m = re.match(r"bytes=(\d+)-(\d+)$", rng.strip())
+            if m:
+                a, b = int(m.group(1)), int(m.group(2))
+                chunk = data[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{a + len(chunk) - 1}/{len(data)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
         self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers()
         self.wfile.write(data)
 
@@ -160,6 +171,29 @@ def test_put_get_head_list_and_delete(r2):
     assert "folder/hello.txt" not in r2["objects"]
     st = storage.status()
     assert st["ok"] is True and st["bucket"] == BUCKET
+
+
+def test_editor_dub_srt_is_pulled_from_r2_when_english_is_already_local(r2):
+    """KOTU: S2 lives in out/ so it loaded; S1 is only work/<SHOW>_EPN_DE.srt in the bucket."""
+    from dubstudio import storage
+    from test_m1 import make_show
+    from test_editor import write_manifest
+    c = r2["client"]
+    s = make_show(c, r2["show"])
+    s = c.patch(f"/api/shows/{s['id']}", json={"profile": {"dub_lang": "de", "src_lang": "en", "labels": "DE,US"}}).json()
+    e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json()
+    import dubstudio.main as main
+    ep = main.db().one("SELECT * FROM episodes WHERE id=?", (e["id"],))
+    w = Path(ep["work_dir"]); out = Path(ep["output_dir"]); out.mkdir(parents=True, exist_ok=True)
+    write_manifest(w, [(0, 1000, 0, 1000), (1000, 2000, 5000, 6000)], 2000)
+    (w / "SHOW_EP17_DE.srt").write_bytes(b"")
+    storage.put_bytes(storage.work_key(s, ep, "SHOW_EP17_DE.srt"),
+                      b"1\n00:00:00,000 --> 00:00:01,000\nDie Gasse\n", "text/plain")
+    (out / "SHOW_EP17_DE_english_google.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nThe alley\n", encoding="utf-8")
+    d = c.get(f"/api/episodes/{e['id']}/timeline").json()
+    assert [x["text"] for x in d["subs"]["dub"]] == ["Die Gasse"]
+    assert [x["text"] for x in d["subs"]["en"]] == ["The alley"]
 
 
 def test_a_wrong_secret_is_refused(r2, monkeypatch):

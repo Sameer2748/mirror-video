@@ -464,11 +464,23 @@ def download(key, path, timeout=3600.0, on_progress=None):
 
 
 def head(key):
+    """Object metadata. R2 often omits Content-Length on HEAD (gzip / identity), so size 0 is not 'empty' —
+    ask for the first byte and read Content-Range (KOTU DE.srt: HEAD 0, GET 14 135)."""
     try:
         r = _call("HEAD", key, timeout=30.0)
     except RuntimeError:
         return None
-    return {"key": key, "size": int(r.headers.get("content-length") or 0), "etag": (r.headers.get("etag") or "").strip('"'),
+    size = int(r.headers.get("content-length") or 0)
+    if size == 0:
+        try:
+            g = _call("GET", key, headers={"range": "bytes=0-0"}, timeout=30.0)
+            cr = g.headers.get("content-range") or ""
+            m = re.search(r"/(\d+)\s*$", cr)
+            if m:
+                size = int(m.group(1))
+        except RuntimeError:
+            pass
+    return {"key": key, "size": size, "etag": (r.headers.get("etag") or "").strip('"'),
             "modified": r.headers.get("last-modified")}
 
 
@@ -588,8 +600,10 @@ def ensure_local(show, ep, rel):
     p = Path(ep["work_dir"]) / rel
     info = head(work_key(show, ep, rel)) if configured() else None
     remote = int((info or {}).get("size") or 0)
+    local_n = p.stat().st_size if p.exists() else 0
     # Do not replace a longer local 540p copy with a short leftover in the bucket (TAB EP22).
-    if p.exists() and (not info or remote in (0, p.stat().st_size) or p.stat().st_size > remote):
+    # A 0-byte leftover is not a copy: R2 HEAD also reports 0 when Content-Length is missing (KOTU DE SRT).
+    if p.exists() and local_n > 0 and (not info or remote in (0, local_n) or local_n > remote):
         return p
     if not configured() or not info:
         return p if p.exists() else None
