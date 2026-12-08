@@ -582,3 +582,22 @@ def test_skipped_story_beat_still_allows_analyze_rematch(tmp_path, monkeypatch):
     r = Runner(db)
     j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
     assert r._story_beat_allows(j) is True
+
+
+def test_analyze_retry_allows_even_if_story_beat_said_no(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.runner.story_beat.allows_analyze", lambda work: False)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="TGSEED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=181, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="story_beat", ord=1, status="done",
+              needs=[], resource="cpu")
+    jid = db.insert("jobs", episode_id=eid, run=1, step="analyze", ord=2, status="waiting",
+                    needs=[], resource="cpu", attempt=2, params={"ctx": {"W": str(tmp_path / "w")}})
+    r = Runner(db)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._story_beat_allows(j) is True
+    db.update("jobs", jid, attempt=0)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._story_beat_allows(j) is False

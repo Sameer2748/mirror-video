@@ -1482,6 +1482,10 @@ class Runner:
         # Rematch-from-analyze skips story_beat ("matching already ran"). That is not a veto.
         if sj.get("status") == "skipped":
             return True
+        # Retry / rerun-from analyze already incremented attempt. The editor asked for matching
+        # again; do not empty the visit because an old story-beat file still says proceed=False.
+        if (j.get("attempt") or 0) >= 1:
+            return True
         work = ((j.get("params") or {}).get("ctx") or {}).get("W")
         return bool(work and story_beat.allows_analyze(work))
 
