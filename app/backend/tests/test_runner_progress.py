@@ -566,3 +566,19 @@ def test_tick_does_not_requeue_a_live_starting_thread(tmp_path, monkeypatch):
     row = db.one("SELECT status, message FROM jobs WHERE id=?", (jid,))
     assert row["status"] == "waiting"
     assert "worker thread died" in (row["message"] or "")
+
+
+def test_skipped_story_beat_still_allows_analyze_rematch(tmp_path, monkeypatch):
+    """Rerun-from analyze marks story_beat skipped. That must not empty the match visit."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="TGSEED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=65, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="story_beat", ord=1, status="skipped",
+              needs=[], resource="cpu", message="matching already ran on this run")
+    jid = db.insert("jobs", episode_id=eid, run=1, step="analyze", ord=2, status="waiting",
+                    needs=[], resource="cpu", params={"ctx": {"W": str(tmp_path / "w")}})
+    r = Runner(db)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._story_beat_allows(j) is True

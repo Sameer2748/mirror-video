@@ -1479,6 +1479,9 @@ class Runner:
             return True
         if sj.get("status") not in DONE | {"needs_input"}:
             return False
+        # Rematch-from-analyze skips story_beat ("matching already ran"). That is not a veto.
+        if sj.get("status") == "skipped":
+            return True
         work = ((j.get("params") or {}).get("ctx") or {}).get("W")
         return bool(work and story_beat.allows_analyze(work))
 
@@ -1523,7 +1526,7 @@ class Runner:
                 named.append((step, expanded))
             to_mark.append(sj)
         if not named:
-            return
+            raise RuntimeError("the match visit has no steps to run (story-beat may be blocking analyze)")
         first = named[0][0]
         need = [] if first in ("mksrt_dub", "mksrt_src") else cloud.required_work_files(first)
         if need and not self._wait_for_work_files(j, need):
