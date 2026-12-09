@@ -26,7 +26,7 @@ from dubstudio.pipeline.keep_grouping import (  # noqa: E402
     absorb_hairline_pieces, cuts_without_hairline, grouping_takes)
 from dubstudio.pipeline.broll_policy import (  # noqa: E402
     LONG_BROLL_S, allow_slow_own_after_broll, editor_broll_catalog, hole_broll_s,
-    is_long_broll_hole, is_usable_broll, max_broll_shots)
+    is_long_broll_hole, is_usable_broll, max_broll_shots, whole_sentence_broll_ok)
 from dubstudio.pipeline.library_cast import expand_cast_names, who_cast_lines  # noqa: E402
 from dubstudio.pipeline.who_rows import complete_who, missing_units  # noqa: E402
 
@@ -987,15 +987,13 @@ def solve(u):
             if placed is not None:
                 break
         # 2) Whole sentence as one B-roll when the own footage is only reaction/neutral narration.
-        if placed is None:
-            own_types = {p["type"] for p in u["parts"]}
-            if not u["dialogue"] and own_types <= {"reaction", "neutral"} and mouth_in(
-                    min(p["us0"] for p in u["parts"]), max(p["us1"] for p in u["parts"])) < 0.05:
-                got = fill_one(D, u["t0"], broll_need, u["loc"], u["scene"], avoid, mid, narration=not u["dialogue"],
-                               prefer_shot=u.get("broll_shot"), allowed_people=right_people)
-                if got and n_jumps(got) <= MAX_TRANSITIONS:
-                    res.update(pieces=got, choice="one B-roll for the whole sentence")
-                    return res
+        # No library parts → skip (empty type-set would otherwise pass and min() crash).
+        if placed is None and whole_sentence_broll_ok(u, mouth_in):
+            got = fill_one(D, u["t0"], broll_need, u["loc"], u["scene"], avoid, mid, narration=not u["dialogue"],
+                           prefer_shot=u.get("broll_shot"), allowed_people=right_people)
+            if got and n_jumps(got) <= MAX_TRANSITIONS:
+                res.update(pieces=got, choice="one B-roll for the whole sentence")
+                return res
         # 3) Short hole (~2 s): do not cut 2–3 B-rolls. Long hole: several ranked shots.
         # Fill as much of the hole as the library can (not all-or-nothing at 0.80x).
         if placed is None and long and n_shots > 1 and hole_broll_s(D, S) >= MIN_BROLL - 1e-6:

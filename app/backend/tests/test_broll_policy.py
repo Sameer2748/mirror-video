@@ -3,7 +3,7 @@ from pathlib import Path
 
 from dubstudio.pipeline.broll_policy import (
     LONG_BROLL_S, broll_people_ok, editor_broll_catalog, hole_broll_s, is_long_broll_hole,
-    is_usable_broll, max_broll_shots, park_scene_edit_cache)
+    is_usable_broll, max_broll_shots, park_scene_edit_cache, whole_sentence_broll_ok)
 
 
 def test_two_second_hole_is_one_shot_or_none():
@@ -86,6 +86,20 @@ def test_editor_catalog_drops_own_take_overlap():
         shots, need=[], loc="tree-lined area", own_ns=(), avoid=[(1.2, 3.8)], mid=2.0,
         people_of=lambda n: [])
     assert cat == []
+
+
+def test_empty_parts_is_not_a_whole_sentence_broll():
+    """Odyssey 78: leftover with no library shots. Empty set is a subset of reaction/neutral."""
+    assert set() <= {"reaction", "neutral"}
+    quiet = lambda a, b: 0.0
+    u = dict(dialogue=False, parts=[])
+    assert whole_sentence_broll_ok(u, quiet) is False
+    u["parts"] = [dict(type="reaction", us0=10.0, us1=12.0)]
+    assert whole_sentence_broll_ok(u, quiet) is True
+    u["dialogue"] = True
+    assert whole_sentence_broll_ok(u, quiet) is False
+    talking = dict(dialogue=False, parts=[dict(type="talking", us0=1.0, us1=2.0)])
+    assert whole_sentence_broll_ok(talking, quiet) is False
 
 
 def test_scene_redo_parks_slowfix_plan_not_only_par_cache(tmp_path):

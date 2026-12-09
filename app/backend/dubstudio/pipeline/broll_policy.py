@@ -114,6 +114,21 @@ def max_broll_shots(dub_s, src_s, lo=LO, long_s=LONG_BROLL_S, max_pieces=MAX_BRO
     return 1
 
 
+def whole_sentence_broll_ok(unit, mouth_in):
+    """One B-roll for the whole leftover only when own library shots exist and are quiet.
+
+    Empty `parts` means no library shot covers the grouping span (Odyssey 78). In Python
+    `set() <= {"reaction", "neutral"}` is True, so a min() over those parts used to crash.
+    No own shots → do not take this shortcut; keep grouping / other fill paths.
+    """
+    parts = unit.get("parts") or []
+    if not parts or unit.get("dialogue"):
+        return False
+    if {p.get("type") for p in parts} - {"reaction", "neutral"}:
+        return False
+    return mouth_in(min(p["us0"] for p in parts), max(p["us1"] for p in parts)) < 0.05
+
+
 def allow_slow_own_after_broll(broll_s, long_s=LONG_BROLL_S):
     """A 2 s B-roll on a frozen line is a jump for almost no gain. An 8 s+ same-place
     cutaway on a 20 s hole is the extra-story cover — own clip may stay under 0.80×."""
