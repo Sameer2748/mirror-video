@@ -345,6 +345,74 @@ def test_outline_only_yellow_words_zoom_off_the_bottom(tmp_path):
     assert not _bottom_has_glyphs(out, yellow=True)
 
 
+def test_pick_caption_top_uses_the_rare_two_liner():
+    """Many one-line detections must not hide a two-line card (IMTSDEUSWSUBS 312)."""
+    one = [0.88] * 20
+    two = [0.72, 0.73]
+    assert subzoom._pick_caption_top(one + two) == 0.72
+    assert subzoom._pick_caption_top(one) == 0.88
+
+
+def test_white_box_yellow_box_and_stacked_words_all_zoom_off(tmp_path):
+    """The four cases Sameer needs: white words, yellow words, pale box, stacked lines."""
+    white = tmp_path / "white.mp4"
+    yellow = tmp_path / "yellow.mp4"
+    box = tmp_path / "box.mp4"
+    stacked = tmp_path / "stacked.mp4"
+    wp = _outline_clip(white, (245, 245, 245), ["White burned in line"], 260)
+    yp = _outline_clip(yellow, (250, 210, 20), ["Yellow burned in line"], 260)
+    bp = _clip(box, 280, "pale box")
+    sp = _outline_clip(stacked, (245, 245, 245),
+                       ["Two stacked source lines", "must set the zoom"], 210)
+    def _box_still_in_frame(path):
+        im = np.asarray(Image.open(path).convert("L"))
+        return float(im[int(im.shape[0] * 0.72):int(im.shape[0] * 0.92)].mean()) > 140
+
+    for src, png, check in (
+        (white, wp, lambda p: _bottom_has_glyphs(p)),
+        (yellow, yp, lambda p: _bottom_has_glyphs(p, yellow=True)),
+        (box, bp, _box_still_in_frame),
+        (stacked, sp, lambda p: _bottom_has_glyphs(p)),
+    ):
+        assert check(png)
+        z = subzoom.measure(src)
+        assert z["found"] and z["zoom"] > 1.12
+        out = tmp_path / (src.stem + "_z.png")
+        _zoomed(src, out, z["zoom"])
+        assert not check(out)
+        w = D.measure_source_sub_zoom(str(src))
+        assert w["found"] and abs(w["zoom"] - z["zoom"]) < 0.05
+    assert subzoom.measure(stacked)["zoom"] > subzoom.measure(white)["zoom"] + 0.05
+
+
+def test_rare_two_liner_sets_zoom_not_the_one_line_majority(tmp_path):
+    """IMTSDEUSWSUBS 312: mostly one-line cards used to under-zoom; leftover two-liners stayed."""
+    one = tmp_path / "one.mp4"
+    two = tmp_path / "two.mp4"
+    mixed = tmp_path / "mixed.mp4"
+    _clip(one, 300, "one line")
+    two_png = _outline_clip(two, (245, 245, 245),
+                            ["US two line card", "sits higher than one line"], 210)
+    subprocess.run(
+        [cfg.ffmpeg, "-v", "error", "-y",
+         "-i", str(one), "-i", str(two),
+         "-filter_complex", "[0:v]tpad=stop_mode=clone:stop_duration=3.6[a];"
+                            "[1:v]tpad=stop_mode=clone:stop_duration=0.4[b];"
+                            "[a][b]concat=n=2:v=1:a=0[v]",
+         "-map", "[v]", "-r", "10", "-pix_fmt", "yuv420p", str(mixed)],
+        check=True)
+    z_one = subzoom.measure(one)
+    z_two = subzoom.measure(two)
+    z_mix = subzoom.measure(mixed)
+    assert z_one["found"] and z_two["found"] and z_mix["found"]
+    assert z_two["zoom"] > z_one["zoom"] + 0.08
+    assert abs(z_mix["zoom"] - z_two["zoom"]) < 0.05
+    out = tmp_path / "mix_z.png"
+    _zoomed(two, out, z_mix["zoom"])
+    assert not _bottom_has_glyphs(out)
+    assert _bottom_has_glyphs(two_png)
+
+
 def test_outline_four_lines_use_the_first_line_not_the_last(tmp_path):
     """A 4-line words-only card used to zoom only the last line, so the top lines stayed on screen."""
     src = tmp_path / "four.mp4"

@@ -82,9 +82,11 @@ def _band_top_fraction(im: np.ndarray):
     max_h = max(min_h, int(h * 0.38))
     good = []
     for a, b in runs:
-        if a <= 0:
+        run_h = b - a + 1
+        # A run that starts at mid-frame and fills most of the lower half is picture, not a caption.
+        if a <= 0 and run_h > int(h * 0.20):
             continue
-        if not (min_h <= (b - a + 1) <= max_h):
+        if not (min_h <= run_h <= max_h):
             continue
         if (y0 + b) < h * 0.70:
             continue
@@ -95,7 +97,20 @@ def _band_top_fraction(im: np.ndarray):
     return (y0 + a) / h
 
 
-def measure(video, samples: int = 24) -> dict:
+def _pick_caption_top(tops):
+    """The highest real caption (smallest top_frac). A rare two-liner must win over many one-liners.
+
+    IMTSDEUSWSUBS 312: 15th-percentile of mixed samples kept a one-line zoom and left two-line boxes.
+    Hits above mid-lower-frame are shirts/floors, not cards."""
+    ok = [t for t in tops if 0.58 <= t <= 0.96]
+    if not ok:
+        ok = list(tops)
+    if not ok:
+        return None
+    return min(ok)
+
+
+def measure(video, samples: int = 48) -> dict:
     """Sample the video and return the zoom that hides its burned-in subtitles.
 
     `found` is false when no bottom caption block shows up often enough to trust."""
@@ -106,6 +121,8 @@ def measure(video, samples: int = 24) -> dict:
     if w < 16 or h < 16 or dur <= 0:
         return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0}
     n = samples if dur >= 2 else max(2, int(dur * 4))
+    if dur >= 8:
+        n = max(n, min(48, int(dur / 5) + 1))
     times = [dur * (i + 0.5) / n for i in range(n)]
     sw = 480
     sh = max(2, int(round(h * (sw / w))))
@@ -124,11 +141,9 @@ def measure(video, samples: int = 24) -> dict:
         top = _band_top_fraction(im)
         if top is not None:
             tops.append(top)
-    if len(tops) < 2:
+    top_frac = _pick_caption_top(tops)
+    if top_frac is None:
         return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": len(tops)}
-    tops.sort()
-    # The higher captions decide the zoom. One stray bright frame does not.
-    top_frac = tops[max(0, int(round(0.15 * (len(tops) - 1))))]
     zoom = zoom_for_band(top_frac)
     return {
         "found": zoom > 1.01,

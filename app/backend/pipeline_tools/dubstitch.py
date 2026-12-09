@@ -1502,9 +1502,10 @@ def _band_top_fraction(im):
     max_h = max(min_h, int(h * 0.38))
     good = []
     for a, b in runs:
-        if a <= 0:
+        run_h = b - a + 1
+        if a <= 0 and run_h > int(h * 0.20):
             continue
-        if not (min_h <= (b - a + 1) <= max_h):
+        if not (min_h <= run_h <= max_h):
             continue
         if (y0 + b) < h * 0.70:
             continue
@@ -1515,7 +1516,17 @@ def _band_top_fraction(im):
     return (y0 + a) / h
 
 
-def measure_source_sub_zoom(video, samples=24):
+def _pick_caption_top(tops):
+    """The highest real caption (smallest top_frac). A rare two-liner must win over many one-liners."""
+    ok = [t for t in tops if 0.58 <= t <= 0.96]
+    if not ok:
+        ok = list(tops)
+    if not ok:
+        return None
+    return min(ok)
+
+
+def measure_source_sub_zoom(video, samples=48):
     """How far to zoom `video` so its burned-in subtitles fall off the bottom. `found` is false when
     no bottom caption shows up often enough to trust. The higher captions set the one zoom."""
     import numpy as np
@@ -1524,6 +1535,8 @@ def measure_source_sub_zoom(video, samples=24):
     if w < 16 or h < 16 or dur <= 0:
         return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0}
     n = samples if dur >= 2 else max(2, int(dur * 4))
+    if dur >= 8:
+        n = max(n, min(48, int(dur / 5) + 1))
     times = [dur * (i + 0.5) / n for i in range(n)]
     sw = 480
     sh = max(2, int(round(h * (sw / w))))
@@ -1542,10 +1555,9 @@ def measure_source_sub_zoom(video, samples=24):
         top = _band_top_fraction(im)
         if top is not None:
             tops.append(top)
-    if len(tops) < 2:
+    top_frac = _pick_caption_top(tops)
+    if top_frac is None:
         return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": len(tops)}
-    tops.sort()
-    top_frac = tops[max(0, int(round(0.15 * (len(tops) - 1))))]
     zoom = zoom_for_band(top_frac)
     return {
         "found": zoom > 1.01,
