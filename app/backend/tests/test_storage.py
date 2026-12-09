@@ -421,6 +421,8 @@ def test_the_preview_copy_is_mirrored_and_then_served_from_the_cloud(r2):
     r = c.get(f"/api/episodes/{ep['id']}/media/src_proxy", follow_redirects=False)
     assert r.status_code == 307 and "X-Amz-Signature=" in r.headers["location"]
     assert httpx.get(r.headers["location"]).content == b"proxy-bytes"
+    st = c.get(f"/api/episodes/{ep['id']}/proxy").json()
+    assert st["ready"] is True and st.get("cloud") is True
 
 
 def test_a_truncated_preview_copy_is_replaced_from_the_cloud_so_late_thumbs_work(r2):

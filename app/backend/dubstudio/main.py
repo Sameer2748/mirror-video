@@ -1035,9 +1035,24 @@ def patch_episode(eid: int, body: dict = Body(...)):
     return _episode_full(eid)
 
 
+def _pull_work_if_needed(eid, need_edit_list=False):
+    """Bring matching / editor files down from R2 after cleanup (or on the website box that never processed).
+
+    Check matching used to look only at this box's `prep.json`, so a finished episode opened as
+    "the automatic matching has not run yet" even though the files were already in the cloud."""
+    show, ep, assets = runner().episode_context(eid)
+    W = Path(ep["work_dir"])
+    miss_prep = not (W / "prep.json").is_file()
+    miss_list = not (W / "manifest_groups.json").is_file() and not (W / "manifest.json").is_file()
+    if miss_prep or (need_edit_list and miss_list):
+        storage.fetch_work_files(show, ep, force=True, need_edit_list=need_edit_list or miss_list)
+    return show, ep, assets
+
+
 @app.get("/api/episodes/{eid}/rows")
 def episode_rows(eid: int):
     """The timed sentences of both sides (prep.json), for the Check matching screen."""
+    _pull_work_if_needed(eid)
     e = _get("episodes", eid); f = Path(e["work_dir"]) / "prep.json"
     if not f.exists():
         raise HTTPException(409, "the automatic matching has not run yet")
@@ -1617,6 +1632,7 @@ def job_log(jid: int, tail: int = 200):
 # ---------------- matching decisions (milestone 1: import or accept automatic) ----------------
 @app.get("/api/episodes/{eid}/decisions")
 def decisions_state(eid: int):
+    _pull_work_if_needed(eid)
     e = _get("episodes", eid); w = Path(e["work_dir"])
     if not (w / "prep.json").exists():
         return {"ready": False, "missing": None}
@@ -1640,6 +1656,7 @@ def decisions_state(eid: int):
 
 @app.post("/api/episodes/{eid}/decisions/auto")
 def decisions_auto(eid: int):
+    _pull_work_if_needed(eid)
     e = _get("episodes", eid)
     try:
         r = dec.accept_auto(e["work_dir"])
@@ -1777,13 +1794,10 @@ async def decisions_import(eid: int, file: UploadFile = File(...)):
 
 # ---------------- editor: the timeline before render ----------------
 def _ep_ctx(eid):
-    show, ep, assets = runner().episode_context(eid)
+    show, ep, assets = _pull_work_if_needed(eid, need_edit_list=True)
     # the editor is built out of the small work files (the edit list, rows, lip-sync, sentences, SRTs). On a machine
     # that never processed this episode -- a deployed box, or this Mac after `cleanup` -- they come down from R2
     # first, once. Without this the editor answers "the edit list is not made yet" for a finished episode.
-    W = Path(ep["work_dir"])
-    if not (W / "manifest_groups.json").exists() and not (W / "manifest.json").exists():
-        storage.fetch_work_files(show, ep, force=True, need_edit_list=True)
     ctx, _ = pipeline_steps.plan(show, ep, assets)
     _ensure_editor_srts(show, ep, ctx)
     return show, ep, assets, ctx
@@ -1892,7 +1906,7 @@ def get_timeline(eid: int, pipeline: bool = False):
         "timeline": tl, "flags": fl, "counts": counts, "problems": probs,
         "versions": [v for v in _versions(eid) if v["base"] == tl["base"]],
         "src_sentences": c["src_sentences"], "dub_starts": c["dub_starts"], "lip_rows": sorted(c["lip_rows"]),
-        **_subs(eid, ctx), "markers": _markers(eid), "proxy": tlm.proxy_state(work, _src_duration_s(eid)),
+        **_subs(eid, ctx), "markers": _markers(eid), "proxy": _proxy_view(show, ep),
         "labels": (show["profile"].get("labels") or "DUB,SRC").split(","),
         "sub_style": show["profile"].get("sub_style", "box"), "sub_styles": show["profile"].get("sub_styles") or {},
         "hide_source_subs": bool(show["profile"].get("hide_source_subs")),
@@ -2435,9 +2449,54 @@ def _src_duration_s(eid):
     return None
 
 
+_proxy_warming = set()
+
+
+def _warm_cloud_proxy(show, ep):
+    """Pull the 540p copy from R2 in the background. Do not remake it from the original (that 502s the site)."""
+    key = str(ep["work_dir"])
+    if key in _proxy_warming:
+        return
+    _proxy_warming.add(key)
+
+    def go():
+        try:
+            storage.ensure_local(show, ep, tlm.PROXY)
+        except Exception:
+            pass
+        finally:
+            _proxy_warming.discard(key)
+
+    threading.Thread(target=go, daemon=True).start()
+
+
+def _proxy_view(show, ep):
+    """What the editor uses: local 540p if it covers the episode, else the copy already in R2.
+
+    After cleanup the website box has no proxy file. The UI used to POST /proxy and remake from
+    the original, so the filmstrip stayed blank (thumbs 404 / busy) even though R2 already had
+    proxy_540.mp4. Treat the cloud copy as ready and download it for thumbnails."""
+    work = ep["work_dir"]
+    st = tlm.proxy_state(work, _src_duration_s(ep["id"]))
+    if st.get("ready"):
+        return st
+    if not storage.configured():
+        return st
+    info = storage.head(storage.work_key(show, ep, tlm.PROXY))
+    if not info:
+        return st
+    remote = int(info.get("size") or 0)
+    local = tlm.proxy_path(work)
+    local_n = local.stat().st_size if local else 0
+    if not local or (remote and local_n != remote):
+        _warm_cloud_proxy(show, ep)
+    return dict(st, ready=True, progress=1.0, cloud=True, rev=remote or st.get("rev") or 1)
+
+
 @app.get("/api/episodes/{eid}/proxy")
 def proxy_status(eid: int):
-    return tlm.proxy_state(_get("episodes", eid)["work_dir"], _src_duration_s(eid))
+    e = _get("episodes", eid)
+    return _proxy_view(_get("shows", e["show_id"]), e)
 
 
 @app.post("/api/episodes/{eid}/proxy")
