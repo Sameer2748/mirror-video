@@ -272,3 +272,106 @@ def test_from_scratch_cancels_a_queued_leftover_run(tmp_path, monkeypatch):
     r.start_next = lambda: None
     r.queue_in_order([wbt], from_scratch=[wbt])
     assert db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] == "cancelled"
+
+
+def test_story_beat_wait_does_not_eat_pack_slots(tmp_path, monkeypatch):
+    """God Seed analyze waiting on story-beat used to start+bounce and fill PACK_AT_ONCE."""
+    import json
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.stretch", lambda name: name == "match")
+    monkeypatch.setattr("dubstudio.cloud.holds_cpu_machine",
+                        lambda step: step in ("analyze", "scene_edit", "mksrt_dub"))
+    monkeypatch.setattr("dubstudio.cloud.factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr("dubstudio.cloud.cpu_send_weight", lambda step, message="": 1)
+    monkeypatch.setattr("dubstudio.runner.envfile.number",
+                        lambda k, d=0: 3 if k == "DUBSTUDIO_PACK_AT_ONCE" else d)
+    monkeypatch.setattr("dubstudio.runner.cfg", type("C", (), {"cpu_slots": 30, "gpu_slots": 1})())
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    blocked = []
+    for n in (1, 2, 3):
+        w = tmp_path / f"w{n}"
+        w.mkdir()
+        (w / "story_beat.json").write_text(json.dumps({
+            "ok": False, "proceed": False, "matching_pct": 40, "unmatching_pct": 60,
+        }))
+        eid = db.insert("episodes", show_id=sid, number=n, status="processing",
+                        work_dir=str(w), output_dir=str(tmp_path / f"o{n}"))
+        db.insert("jobs", episode_id=eid, run=1, step="story_beat", ord=1, status="done",
+                  needs=[], resource="none")
+        db.insert("jobs", episode_id=eid, run=1, step="analyze", ord=2, status="waiting",
+                  needs=["story_beat"], resource="cpu",
+                  params={"cmd": ["analyze"], "ctx": {"W": str(w)}})
+        blocked.append(eid)
+    ready = db.insert("episodes", show_id=sid, number=4, status="processing",
+                      work_dir=str(tmp_path / "w4"), output_dir=str(tmp_path / "o4"))
+    scene = db.insert("jobs", episode_id=ready, run=1, step="scene_edit", ord=1, status="waiting",
+                      needs=[], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._recover_missing_work = lambda: None
+    r._enforce_cap = lambda: None
+    r.start_next = lambda: None
+    r._work_ready_to_start = lambda j: True
+    started = []
+
+    class FakeThread:
+        def __init__(self, target, args, daemon=True, name=None):
+            self.args = args
+        def start(self):
+            started.append(self.args[0])
+
+    monkeypatch.setattr(threading, "Thread", FakeThread)
+    r._tick()
+    assert started == [scene]
+    for eid in blocked:
+        assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='analyze'",
+                      (eid,))["status"] == "waiting"
+        assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='story_beat'",
+                      (eid,))["status"] == "needs_input"
+
+
+def test_story_beat_gate_frees_the_cap(tmp_path, monkeypatch):
+    """An episode parked on story-beat must leave Processing so the next queued episode starts."""
+    import json
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.stretch", lambda name: name == "match")
+    monkeypatch.setattr("dubstudio.cloud.holds_cpu_machine", lambda step: step == "analyze")
+    monkeypatch.setattr("dubstudio.cloud.factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr("dubstudio.runner.envfile.number",
+                        lambda k, d=0: 1 if k == "MAX_ACTIVE_EPISODES" else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    w = tmp_path / "w1"
+    w.mkdir()
+    (w / "story_beat.json").write_text(json.dumps({
+        "ok": False, "proceed": False, "matching_pct": 51, "unmatching_pct": 49,
+    }))
+    gate = db.insert("episodes", show_id=sid, number=1, status="processing",
+                     work_dir=str(w), output_dir=str(tmp_path / "o1"))
+    db.insert("jobs", episode_id=gate, run=1, step="story_beat", ord=1, status="done",
+              needs=[], resource="none")
+    db.insert("jobs", episode_id=gate, run=1, step="analyze", ord=2, status="waiting",
+              needs=["story_beat"], resource="cpu",
+              params={"cmd": ["analyze"], "ctx": {"W": str(w)}})
+    nxt = db.insert("episodes", show_id=sid, number=2, status="queued",
+                    work_dir=str(tmp_path / "w2"), output_dir=str(tmp_path / "o2"))
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    db.insert("jobs", episode_id=nxt, run=1, step="render", ord=1, status="waiting",
+              needs=[], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._recover_missing_work = lambda: None
+    r._enforce_cap = lambda: None
+    r._work_ready_to_start = lambda j: True
+    monkeypatch.setattr(threading, "Thread",
+                        lambda *a, **k: type("T", (), {"start": lambda self: None})())
+    r._tick()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (gate,))["status"] == "needs_input"
+    assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='story_beat'",
+                  (gate,))["status"] == "needs_input"
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"

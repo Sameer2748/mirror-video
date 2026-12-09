@@ -856,6 +856,16 @@ class Runner:
                     # Dynamic SRT is made on the render tail. Do not start a match visit for it.
                     if (rows.get("render") or {}).get("status") not in DONE:
                         continue
+                has_work, beat_ok = self._match_visit_has_work(j)
+                if not has_work:
+                    if self._match_already_finished(j):
+                        self._set(j, status="done", progress=1, finished=now(),
+                                  message="matching already finished; leftover retry had no steps")
+                    elif not beat_ok:
+                        # Person gate. Starting this visit bounces in <1s and ate PACK_AT_ONCE,
+                        # so scene/render/Whisper never left the website while CPUs sat idle.
+                        self._park_story_beat_gate(j)
+                    continue
             if cloud.stretch("scene") and j["step"] in cloud.SCENE_CHAIN:
                 rows = self._jobs_by_step(j)
                 first = visit_head(cloud.SCENE_CHAIN, rows)
@@ -1496,6 +1506,51 @@ class Runner:
         cmd = (j.get("params") or {}).get("cmd") or []
         return bool(cls._dynamic_srt_args(cmd))
 
+    def _match_already_finished(self, j):
+        """True when a leftover match retry would have nothing to send (render/check already passed)."""
+        rows = {x["step"]: x["status"] for x in self.db.q(
+            "SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
+            (j["episode_id"], j["run"]))}
+        return rows.get("check") in DONE or rows.get("publish") in DONE or rows.get("render") in DONE
+
+    def _match_visit_has_work(self, j):
+        """False when a match visit would bounce immediately (Whisper done, story-beat still blocking)."""
+        by = self._jobs_by_step(j)
+        beat_ok = self._story_beat_allows(j)
+        for step in cloud.SCRIPT_CHAIN:
+            sj = by.get(step)
+            if not sj or sj["status"] in DONE:
+                continue
+            if step in ("analyze", "merged", "translate") and not beat_ok:
+                continue
+            if step in ("merged", "proxy", "sharpness"):
+                return True, beat_ok
+            cmd = (sj["params"] or {}).get("cmd")
+            if not cmd:
+                continue
+            if self._dynamic_srt_args(self._expand(cmd)):
+                continue
+            return True, beat_ok
+        return False, beat_ok
+
+    def _park_story_beat_gate(self, j):
+        """Story-beat is a person gate (same as Check matching): needs_input, not a processing slot."""
+        sj = self._jobs_by_step(j).get("story_beat")
+        if not sj or sj.get("status") in ("skipped", "needs_input", "running"):
+            return
+        work = ((j.get("params") or {}).get("ctx") or {}).get("W")
+        if not work:
+            work = ((sj.get("params") or {}).get("ctx") or {}).get("W")
+        data = story_beat.load(work) if work else None
+        msg = story_beat.warning_message(data) if data else "waiting for story-beat before analyze"
+        item = None
+        if data and data.get("matching_pct") is not None:
+            item = f"{data.get('matching_pct')}/{data.get('unmatching_pct')}"
+        vals = {"status": "needs_input", "message": msg}
+        if item:
+            vals["item"] = item
+        self._set(sj, **vals)
+
     def _story_beat_allows(self, j):
         """Analyze only after the story-beat gate is done (ok, or the user said make the matching part).
 
@@ -1567,6 +1622,7 @@ class Runner:
                           message="matching already finished; leftover retry had no steps")
                 return
             if not beat_ok:
+                self._park_story_beat_gate(j)
                 self._set(j, status="waiting", progress=0,
                           message="waiting for story-beat before analyze")
                 return
