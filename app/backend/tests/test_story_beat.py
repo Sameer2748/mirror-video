@@ -138,6 +138,8 @@ def test_start_and_end_found_middle_gap_waits_for_editor(tmp_path):
     }))
     dub = [{"text": "x", "start_ms": i * 1000, "end_ms": i * 1000 + 900} for i in range(10)]
     assert sb.unmatched_indices(work, dub) == set()
+    ov = sb.overlap_row_set(work, dub)
+    assert ov == set(range(9))
     (work / "decisions.json").write_text(json.dumps({
         "gap": {"4": "no automatic match"}, "groups": [], "assign": {}, "confirm": {}, "repeat": {}, "unused_notes": {},
     }))

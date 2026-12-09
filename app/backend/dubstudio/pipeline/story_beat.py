@@ -266,6 +266,32 @@ def _cue_ms(row):
     return int(getattr(row, "start_ms", 0) or 0), int(getattr(row, "end_ms", 0) or 0)
 
 
+def overlap_row_set(work, dub=None):
+    """Dub rows whose time sits in story-beat overlap (this source's story). None = no file / no window."""
+    d = load(work)
+    if not d:
+        return None
+    ov0, ov1 = _ms(d, "overlap_dub_start_ms"), _ms(d, "overlap_dub_end_ms")
+    if ov1 <= ov0:
+        return None
+    if dub is None:
+        dub = _rows(work, "dub")
+    if not dub:
+        p = Path(work) / "prep.json"
+        if p.is_file():
+            try:
+                dub = (json.loads(p.read_text(encoding="utf-8")).get("dub") or [])
+            except (OSError, ValueError):
+                dub = []
+    out = set()
+    for i, row in enumerate(dub):
+        a, b = _cue_ms(row)
+        mid = (a + b) / 2
+        if ov0 <= mid <= ov1:
+            out.add(i)
+    return out
+
+
 def unmatched_indices(work, dub=None):
     d = load(work)
     if not uses_overlap_window(d):

@@ -74,6 +74,28 @@ def _clusters(rows, gap=5):
     return out
 
 
+# A long unmatched stretch is a story hole (or auto-match collapse), not a few missed clauses.
+# TRA-sized holes are 1–8 rows; God Seed sent 100+ in one blob and Claude could not answer.
+MAX_AI_CLUSTER = 8
+
+
+def _scope_flagged(work, p, flagged):
+    """Story-beat overlap only; skip long continuous not-found. -> (ask clusters, skip_story, skip_fat)."""
+    from . import story_beat as sb
+    skip_story, keep = [], list(flagged)
+    ov = sb.overlap_row_set(work, p.get("dub"))
+    if ov is not None:
+        skip_story = [r for r in flagged if r not in ov]
+        keep = [r for r in flagged if r in ov]
+    ask, skip_fat = [], []
+    for cl in _clusters(keep):
+        if len(cl) > MAX_AI_CLUSTER:
+            skip_fat.extend(cl)
+        else:
+            ask.append(cl)
+    return ask, skip_story, skip_fat
+
+
 def load_names(path, texts, limit=150):
     """The show's localisation sheet (source name -> target name), all of it when it is short (else the names that
     occur in this episode). See dubstudio/names.py for the formats."""
@@ -343,11 +365,16 @@ def propose(work, model=None, workers=4, log=print, names_csv=None):
     if not flagged:
         return {"proposals": [], "spec": "", "usage": {}}
     nd, ns = len(p["dub"]), len(p["src"])
-    clusters = _clusters(flagged)
+    clusters, skip_story, skip_fat = _scope_flagged(work, p, flagged)
+    ask_rows = [r for cl in clusters for r in cl]
     usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
     names = load_names(names_csv, [x["text"] for x in p["dub"] + p["src"]]) if names_csv else []
     if names:
         log(f"name list: {len(names)} characters ({', '.join(f'{o}->{l}' for o, l in names[:6])}…)")
+    if skip_story:
+        log(f"story beat: skip {len(skip_story)} flagged rows outside the overlap")
+    if skip_fat:
+        log(f"skip {len(skip_fat)} flagged rows in continuous unmatched stretches (>{MAX_AI_CLUSTER})")
 
     def run(cl):
         ctx, _ = _context(p, cl, set(case_a))
@@ -372,29 +399,23 @@ def propose(work, model=None, workers=4, log=print, names_csv=None):
                         props[r] = d
             log(f"rows {cl}: {len([r for r in cl if r in props])}/{len(cl)} answered")
 
-    with ThreadPoolExecutor(workers) as ex:
-        collect(list(ex.map(run, clusters)))
-        again = [r for r in flagged if r not in props]          # a row the reply skipped: ask once more, alone
-        if again:
-            log(f"asking again for {again}")
-            collect(list(ex.map(run, [[r] for r in again])))
-
-    # second look: every row answered "gap" (or not answered) is read again alone, with the manual's checks
-    gaps = [r for r in flagged if (props.get(r) or {}).get("action") in (None, "gap") or (props.get(r) or {}).get("src") is None
-            and (props.get(r) or {}).get("action") != "confirm"]
-    if gaps:
-        log(f"second look at {len(gaps)} rows answered 'no footage': {gaps}")
-        found = second_look(p, gaps, props, set(case_a), names, model, usage, log, workers=workers)
-        for r, d in found.items():
-            props[r] = dict(d, second_look=True)
-        log(f"second look found footage for {len(found)} of {len(gaps)}: {sorted(found)}")
-        # props still holding "gap" for thoughts/orders: flip them before _build (see attach_thought_gaps)
+    if clusters:
+        with ThreadPoolExecutor(workers) as ex:
+            collect(list(ex.map(run, clusters)))
+            leftover = [r for cl in clusters for r in cl if r not in props]
+            retry = [c for c in _clusters(leftover) if len(c) <= MAX_AI_CLUSTER]
+            if retry:
+                log(f"one retry for {sum(len(c) for c in retry)} unanswered rows in {len(retry)} cluster(s)")
+                collect(list(ex.map(run, retry)))
 
     spec_text, out = _build(p, flagged, props, model)
     (w / "spec_ai.py").write_text(spec_text)
     (w / "ai_proposals.json").write_text(json.dumps({"model": model or ai.settings()["AI_MODEL"], "usage": usage,
-                                                     "proposals": out, "names": len(names)}, indent=1, ensure_ascii=False))
-    return {"proposals": out, "spec": spec_text, "usage": usage, "_props": props, "_names": names, "_case_a": case_a}
+                                                     "proposals": out, "names": len(names),
+                                                     "ask_rows": ask_rows, "skip_story": skip_story,
+                                                     "skip_fat": skip_fat}, indent=1, ensure_ascii=False))
+    return {"proposals": out, "spec": spec_text, "usage": usage, "_props": props, "_names": names, "_case_a": case_a,
+            "_ask_rows": ask_rows, "_skip_story": skip_story, "_skip_fat": skip_fat}
 
 
 def apply_group_rule(work, result, check, log=print):
@@ -476,9 +497,9 @@ def _decided(p, D, case_a):
     return out, groups
 
 
-def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, workers=4):
-    """Claude reads EVERY dub row (windows of ~12 rows with their neighbours) and corrects the automatic matches a
-    person would correct: half beats, clauses spread over neighbours, wrong moments. -> (new spec, report)."""
+def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, workers=4, only_rows=None):
+    """Claude reads dub rows (windows of ~12) and corrects the automatic matches a person would correct.
+    `only_rows`: if set, only windows that touch those indices (story-beat / small-hole AI range)."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "prep.json").write_text(json.dumps(p)); dec.from_spec(tmp, spec)
@@ -510,6 +531,10 @@ def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, w
         return "\n".join(lines)
 
     wins = [(lo, min(nd - 1, lo + window - 1)) for lo in range(0, nd, window)]
+    if only_rows is not None:
+        wins = [w_ for w_ in wins if any(r in only_rows for r in range(w_[0], w_[1] + 1))]
+    if not wins:
+        return spec, {"windows": 0, "changes": 0, "skipped": True}
     def run(w_):
         return w_, _ask(RULES + "\n\n" + REVIEW + "\n\n" + _names_txt(names) + block(*w_), model, usage, log,
                         f"review D{w_[0]}-D{w_[1]}")
@@ -790,14 +815,18 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
     usage = r.setdefault("usage", {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
     spec = _fill_gaps(w, p, r["spec"])
     review = None
-    if review_all_rows:
+    ask_rows = set(r.get("_ask_rows") or [])
+    if review_all_rows and ask_rows:
         try:
-            spec, review_full = review_rows(w, p, spec, names, model, usage, log, case_a=case_a)
+            spec, review_full = review_rows(w, p, spec, names, model, usage, log, case_a=case_a, only_rows=ask_rows)
         except Exception as ex:                          # an extra: never lose the decisions over it
             review_full = {"error": str(ex)}; log(f"full read skipped: {ex}")
+    elif review_all_rows:
+        review_full = {"skipped": True, "reason": "no AI-match range"}
+        log("full read skipped: story beat / continuous unmatched left nothing to AI-match")
     else:
         review_full = None
-    if review_unused_lines:
+    if review_unused_lines and ask_rows:
         try:
             spec, review = review_unused(w, p, spec, names, model, usage, log, case_a=case_a)
         except Exception as ex:                          # the review is an extra: never lose the decisions over it
@@ -805,7 +834,7 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
     chk = check(spec)
     conf = {x["row"]: _conf(x.get("confidence")) for x in r["proposals"]}
     clashes, reasked = [], set()
-    for _ in range(5):
+    for _ in range(1):
         if not chk.get("overlaps"):
             break
         spec2, j2, _left = dec.join_shared(w, spec, chk["overlaps"])
