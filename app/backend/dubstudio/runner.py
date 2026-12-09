@@ -179,8 +179,11 @@ class Runner:
 
     # ---------- lifecycle ----------
     def start(self):
-        for j in self.db.q("SELECT id, log_path FROM jobs WHERE status IN ('running','needs_input')"):
+        for j in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')"):
             self._stop_orphan(j["log_path"])
+            if self._tail_already_finished(j):
+                self._close_leftover_render(j)
+                continue
             self.db.update("jobs", j["id"], status="waiting", message="resumed after a restart")
         self._resume_link_imports()
         self._enforce_cap()
@@ -486,6 +489,25 @@ class Runner:
     def latest_run(self, ep_id):
         r = self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))
         return r["r"] if r else None
+
+    def _tail_already_finished(self, j):
+        """True when check/publish already succeeded, so a leftover render row must not rent again."""
+        if (j.get("step") or "") != "render":
+            return False
+        rows = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
+                         (j["episode_id"], j["run"]))
+        by = {x["step"]: x["status"] for x in rows}
+        return by.get("check") in DONE or by.get("publish") in DONE
+
+    def _close_leftover_render(self, j, release=True):
+        """Mark the leftover render done and drop the ghost RunPod ticket from a restart."""
+        if release:
+            try:
+                cloud.release_previous(j.get("log_path"))
+            except Exception:
+                pass
+        self._set(j, status="done", progress=1, finished=now(),
+                  message="render was already finished; leftover row after a restart")
 
     # ---------- control ----------
     def cancel(self, job_id):
@@ -794,6 +816,9 @@ class Runner:
             if j["status"] == "running" and self._worker_thread_dead(j):
                 # Only retry when the thread is actually gone. Packing a match visit can sit on
                 # "starting" for minutes; treating that as death started 12 new tars on top of the old ones.
+                if self._tail_already_finished(j):
+                    self._close_leftover_render(j)
+                    continue
                 self._set(j, status="waiting", progress=0, message="the worker thread died; trying again")
                 continue
             if j["status"] in ("running", "needs_input"):
@@ -1067,7 +1092,11 @@ class Runner:
                 self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
                           message="work file missing on this box; fetched, trying again")
             else:
-                self._set(j, status="failed", finished=now(), message=f"{type(e).__name__}: {e}")
+                curj = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+                if curj and self._tail_already_finished(curj):
+                    self._close_leftover_render(curj, release=False)
+                else:
+                    self._set(j, status="failed", finished=now(), message=f"{type(e).__name__}: {e}")
         finally:
             with self.lock:
                 self.procs.pop(job_id, None)
@@ -1828,6 +1857,9 @@ class Runner:
         Each of those reads the previous step's multi-GB video, so one step per machine cannot work
         (docs/09 §8). Dynamic cards, the transition plan, the scene-edit sheet, QC and the final check
         stay on that machine too so Render never looks for the three videos on its own disk."""
+        if self._tail_already_finished(j):
+            self._close_leftover_render(j)
+            return
         t0 = time.time()
         show, ep, _ = self.episode_context(j["episode_id"])
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord",

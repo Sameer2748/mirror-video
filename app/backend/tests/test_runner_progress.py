@@ -601,3 +601,60 @@ def test_analyze_retry_allows_even_if_story_beat_said_no(tmp_path, monkeypatch):
     db.update("jobs", jid, attempt=0)
     j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
     assert r._story_beat_allows(j) is False
+
+
+def test_leftover_render_is_closed_when_check_already_passed(tmp_path, monkeypatch):
+    """A website restart used to set a finished render back to waiting and rent a second tail."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="TRA", code="TRACCIDENTESP", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=89, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    log = tmp_path / "render.log"
+    log.write_text("")
+    rid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", log_path=str(log))
+    db.insert("jobs", episode_id=eid, run=1, step="check", ord=2, status="done",
+              needs=["render"], resource="cpu")
+    db.insert("jobs", episode_id=eid, run=1, step="publish", ord=3, status="done",
+              needs=["check"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    j = db.one("SELECT * FROM jobs WHERE id=?", (rid,))
+    assert r._tail_already_finished(j) is True
+    released = []
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: released.append(path) or [])
+    r._close_leftover_render(j)
+    assert db.one("SELECT status FROM jobs WHERE id=?", (rid,))["status"] == "done"
+    assert released == [str(log)]
+
+    sent = []
+    monkeypatch.setattr("dubstudio.cloud.run_chain", lambda *a, **k: sent.append(True) or {"rc": 0})
+    r._run_cloud_tail(j)
+    assert sent == []
+    assert db.one("SELECT status FROM jobs WHERE id=?", (rid,))["status"] == "done"
+
+
+def test_resume_marks_leftover_render_done_instead_of_waiting(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="TRA", code="TRACCIDENTESP", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=92, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    log = tmp_path / "render.log"
+    log.write_text("")
+    rid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", log_path=str(log))
+    db.insert("jobs", episode_id=eid, run=1, step="check", ord=2, status="done",
+              needs=["render"], resource="cpu")
+    oid = db.insert("jobs", episode_id=eid, run=1, step="match", ord=0, status="running",
+                    needs=[], resource="cpu", log_path=str(tmp_path / "match.log"))
+    r = Runner(db)
+    monkeypatch.setattr(r, "_stop_orphan", lambda p: None)
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    r._resume_link_imports = lambda: None
+    r._enforce_cap = lambda: None
+    monkeypatch.setattr("dubstudio.runner.threading.Thread", lambda *a, **k: type("T", (), {"start": lambda self: None})())
+    r.start()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (rid,))["status"] == "done"
+    assert db.one("SELECT status, message FROM jobs WHERE id=?", (oid,))["status"] == "waiting"
