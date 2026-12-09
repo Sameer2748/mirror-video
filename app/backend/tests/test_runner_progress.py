@@ -658,3 +658,26 @@ def test_resume_marks_leftover_render_done_instead_of_waiting(tmp_path, monkeypa
     r.start()
     assert db.one("SELECT status FROM jobs WHERE id=?", (rid,))["status"] == "done"
     assert db.one("SELECT status, message FROM jobs WHERE id=?", (oid,))["status"] == "waiting"
+
+
+def test_empty_match_visit_closes_when_check_already_passed(tmp_path, monkeypatch):
+    """God Seed 34a: a leftover analyze retry failed the episode after render/publish were done."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="GODSEEDUSDEMERGED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=34001, status="failed",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=eid, run=1, step="story_beat", ord=0, status="done",
+              needs=[], resource="cpu")
+    aid = db.insert("jobs", episode_id=eid, run=1, step="analyze", ord=1, status="running",
+                    needs=[], resource="cpu",
+                    params={"fn": "x", "cmd": ["true"], "ctx": {"W": str(tmp_path)}},
+                    log_path=str(tmp_path / "analyze.log"))
+    db.insert("jobs", episode_id=eid, run=1, step="merged", ord=2, status="done", needs=[], resource="cpu")
+    db.insert("jobs", episode_id=eid, run=1, step="check", ord=3, status="done", needs=[], resource="cpu")
+    monkeypatch.setattr("dubstudio.runner.story_beat.allows_analyze", lambda work: False)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    j = db.one("SELECT * FROM jobs WHERE id=?", (aid,))
+    r._run_match(j)
+    assert db.one("SELECT status FROM jobs WHERE id=?", (aid,))["status"] == "done"

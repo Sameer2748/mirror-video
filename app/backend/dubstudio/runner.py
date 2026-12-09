@@ -1559,6 +1559,17 @@ class Runner:
                 named.append((step, expanded))
             to_mark.append(sj)
         if not named:
+            rows = {x["step"]: x["status"] for x in self.db.q(
+                "SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
+                (j["episode_id"], j["run"]))}
+            if rows.get("check") in DONE or rows.get("publish") in DONE or rows.get("render") in DONE:
+                self._set(j, status="done", progress=1, finished=now(),
+                          message="matching already finished; leftover retry had no steps")
+                return
+            if not beat_ok:
+                self._set(j, status="waiting", progress=0,
+                          message="waiting for story-beat before analyze")
+                return
             raise RuntimeError("the match visit has no steps to run (story-beat may be blocking analyze)")
         first = named[0][0]
         need = [] if first in ("mksrt_dub", "mksrt_src") else cloud.required_work_files(first)
