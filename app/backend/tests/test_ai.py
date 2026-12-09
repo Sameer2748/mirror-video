@@ -134,6 +134,7 @@ def test_openrouter_budget_is_read_from_the_key(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test"); monkeypatch.delenv("AI_PROVIDER", raising=False)
     monkeypatch.setattr(ai, "_req", lambda url, body=None, timeout=120: {"data": {"usage": 3.5, "limit": 250,
                                                                                   "limit_reset": "monthly"}})
+    ai._key_info_memo = (0.0, None)
     info = ai.key_info()
     assert info["spend"] == 3.5 and info["max_budget"] == 250
 
@@ -153,6 +154,7 @@ def test_openrouter_budget_is_this_key_all_time_not_the_daily_cap(monkeypatch, t
         }}
 
     monkeypatch.setattr(ai, "_req", fake)
+    ai._key_info_memo = (0.0, None)
     info = ai.key_info()
     assert info["spend"] == 1403.7
     assert info["max_budget"] == 3610

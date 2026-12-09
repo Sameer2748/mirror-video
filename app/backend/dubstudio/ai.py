@@ -106,6 +106,14 @@ def _req(url, body=None, timeout=120):
 def chat(prompt, model=None, max_tokens=4000, system=None, retries=4, temperature=None, reasoning=None):
     """One call. `prompt` is a string or an OpenAI-style content list. Returns (text, usage).
     `reasoning` is forwarded as-is (e.g. {"effort": "low"} on OpenRouter Claude 5.5)."""
+    try:
+        from .spend_gate import held, status as hour_status
+        if held():
+            raise RuntimeError((hour_status() or {}).get("message") or "OpenRouter hour cap: factory is on hold")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
     s = settings(); model = model_id(model or s["AI_MODEL"])
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
     body = dict(model=model, messages=msgs, max_tokens=max_tokens)

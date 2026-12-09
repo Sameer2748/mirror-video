@@ -17,6 +17,8 @@ import Accounts from "./pages/Accounts";
 type AiStatus = {
   configured: boolean; model?: string; spend?: number; max_budget?: number; error?: string;
   credits_left?: number; credits_used?: number; credits_total?: number;
+  hour_cap?: { hold?: boolean; hour_usd?: number; hour_eps?: number; usd_cap?: number;
+               eps_cap?: number; reason?: string | null; message?: string | null };
   runpod?: { balance?: number; spend_per_hr?: number; lifetime?: number;
              cpu?: { running: number; idle: number }; gpu?: { running: number; idle: number } };
 };
@@ -65,6 +67,19 @@ function AiBadge() {
     );
   }
   return <span className="spend-badges">{chips}</span>;
+}
+
+function HourCapBanner() {
+  const [s, setS] = useState<AiStatus | null>(null);
+  useEffect(() => {
+    const load = () => api.get<AiStatus>("/api/ai/status").then(setS).catch(() => setS(null));
+    load();
+    const t = setInterval(load, 20000);
+    return () => clearInterval(t);
+  }, []);
+  const cap = s?.hour_cap;
+  if (!cap?.hold || !cap.message) return null;
+  return <div className="error hour-cap-banner">{cap.message}</div>;
 }
 
 export function BrandMark() {
@@ -154,6 +169,7 @@ export default function App() {
       <Sidebar me={me} onOut={signOut} />
       <main className="main">
         <div className="main-body">
+          <HourCapBanner />
           <Routes>
             <Route path="/" element={<Shows />} />
             <Route path="/shows/new" element={<NewShow />} />

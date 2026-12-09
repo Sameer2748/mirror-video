@@ -1,0 +1,141 @@
+"""OpenRouter hourly cap: $150 and 40 finished episodes. Over either, the factory holds.
+
+Sameer: matching/scene-edit storms must not keep spending. Samples of key lifetime spend
+give the last-hour dollar delta; done episodes in the last hour give the episode count.
+"""
+import json, time
+from pathlib import Path
+
+from . import envfile
+from .config import ROOT
+
+HOUR = 3600
+DEFAULT_USD = 150.0
+DEFAULT_EPS = 40
+HOLD_JOB_MSG = "paused: OpenRouter hour cap — Sameer, check spend before Retry"
+
+
+def usd_cap():
+    return float(envfile.number("DUBSTUDIO_OPENROUTER_USD_PER_HOUR", DEFAULT_USD))
+
+
+def eps_cap():
+    return int(envfile.number("DUBSTUDIO_EPS_PER_HOUR", DEFAULT_EPS))
+
+
+def state_path():
+    p = envfile.get("DUBSTUDIO_HOUR_GATE_PATH")
+    return Path(p) if p else ROOT / "openrouter_hour.json"
+
+
+def _load():
+    p = state_path()
+    try:
+        d = json.loads(p.read_text())
+        if isinstance(d, dict):
+            d.setdefault("samples", [])
+            d.setdefault("hold", False)
+            d.setdefault("reason", None)
+            d.setdefault("message", None)
+            d.setdefault("hour_usd", 0.0)
+            d.setdefault("hour_eps", 0)
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"samples": [], "hold": False, "reason": None, "message": None, "hour_usd": 0.0, "hour_eps": 0}
+
+
+def _save(d):
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    tmp.replace(p)
+
+
+def held():
+    return bool(_load().get("hold"))
+
+
+def status():
+    d = _load()
+    return {
+        "hold": bool(d.get("hold")),
+        "hour_usd": float(d.get("hour_usd") or 0),
+        "hour_eps": int(d.get("hour_eps") or 0),
+        "usd_cap": usd_cap(),
+        "eps_cap": eps_cap(),
+        "reason": d.get("reason"),
+        "message": d.get("message") or None,
+    }
+
+
+def _hour_usd(samples, now, spend):
+    old = [s for s in samples if now - float(s.get("t") or 0) <= HOUR * 2]
+    old.sort(key=lambda s: float(s.get("t") or 0))
+    floor = now - HOUR
+    base = None
+    for s in old:
+        if float(s.get("t") or 0) <= floor:
+            base = s
+        elif base is None:
+            base = s
+            break
+        else:
+            break
+    if base is None:
+        return 0.0
+    try:
+        return max(0.0, float(spend) - float(base.get("spend") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _hour_eps(db, now):
+    if db is None:
+        return 0
+    since = now - HOUR
+    row = db.one("SELECT COUNT(*) AS n FROM episodes WHERE status='done' AND updated >= ?", (since,))
+    return int((row or {}).get("n") or 0)
+
+
+def _message(hour_usd, hour_eps, why):
+    return (
+        f"Sameer — something is using OpenRouter too much. Check matching / scene-edit cost. "
+        f"Last hour: ${hour_usd:.0f} (cap ${usd_cap():.0f}) · {hour_eps} episodes finished "
+        f"(cap {eps_cap()}). Factory is on hold."
+        + (f" Trigger: {why}." if why else "")
+    )
+
+
+def refresh(db=None, now=None, spend=None):
+    """Sample lifetime spend, count finished episodes, trip or clear the hold."""
+    now = time.time() if now is None else now
+    if spend is None:
+        try:
+            from . import ai
+            if ai.available():
+                spend = ai.key_info(ttl=20).get("spend")
+        except Exception:
+            spend = None
+    d = _load()
+    samples = [s for s in (d.get("samples") or []) if now - float(s.get("t") or 0) <= HOUR * 2]
+    if spend is not None:
+        try:
+            samples.append({"t": now, "spend": float(spend)})
+        except (TypeError, ValueError):
+            pass
+    hour_usd = _hour_usd(samples, now, spend) if spend is not None else float(d.get("hour_usd") or 0)
+    hour_eps = _hour_eps(db, now)
+    why = None
+    if hour_usd > usd_cap():
+        why = f"${hour_usd:.0f} in an hour"
+    elif hour_eps > eps_cap():
+        why = f"{hour_eps} episodes in an hour"
+    hold = bool(why)
+    d.update(samples=samples[-200:], hold=hold, reason=why,
+             hour_usd=round(hour_usd, 2), hour_eps=hour_eps,
+             message=_message(hour_usd, hour_eps, why) if hold else None,
+             at=now)
+    _save(d)
+    return status()

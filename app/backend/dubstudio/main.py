@@ -1677,6 +1677,11 @@ def ai_status():
         except Exception as ex:
             out["error"] = str(ex)[:200]
     try:
+        from . import spend_gate
+        out["hour_cap"] = spend_gate.status()
+    except Exception:
+        pass
+    try:
         from . import cloud as _cloud
         rp = _cloud.account_usage()
         if rp:

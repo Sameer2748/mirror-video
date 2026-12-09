@@ -261,18 +261,24 @@ def test_ai_gate_stops_on_no_gateway_and_on_a_used_up_budget(monkeypatch):
     monkeypatch.setattr(ai, "available", lambda: True)
     def down(*a, **k):
         raise urllib.error.URLError("timed out")
+    def bust():
+        ai._key_info_memo = (0.0, None)
     monkeypatch.setattr(ai, "_req", down)
     with pytest.raises(RuntimeError, match="VPN"):
         Runner.ai_gate()
+    bust()
     monkeypatch.setattr(ai, "_req", lambda *a, **k: {"info": {"spend": 100.4, "max_budget": 100.0}})
     with pytest.raises(RuntimeError, match=r"AI budget used up on the AI gateway: \$100.40 of \$100.00"):
         Runner.ai_gate()
+    bust()
     monkeypatch.setattr(ai, "_req", lambda *a, **k: {"info": {"spend": 14.0, "max_budget": 100.0}})
     Runner.ai_gate()                                                     # budget left: goes on
     monkeypatch.setenv("AI_PROVIDER", "openrouter"); monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    bust()
     monkeypatch.setattr(ai, "_req", down)
     with pytest.raises(RuntimeError, match="OpenRouter is not reachable"):
         Runner.ai_gate()
+    bust()
     monkeypatch.setattr(ai, "_req", lambda *a, **k: {"data": {"usage": 250.0, "limit": 250.0}})
     with pytest.raises(RuntimeError, match=r"AI budget used up on OpenRouter"):
         Runner.ai_gate()
@@ -281,6 +287,7 @@ def test_ai_gate_stops_on_no_gateway_and_on_a_used_up_budget(monkeypatch):
         if str(url).endswith("/credits"):
             return {"data": {"total_usage": 100.0, "total_credits": 500.0}}
         return {"data": {"usage": 1400.0, "limit": 1500.0, "usage_daily": 1500.0, "limit_reset": "daily"}}
+    bust()
     monkeypatch.setattr(ai, "_req", still_funded)
     Runner.ai_gate()
 

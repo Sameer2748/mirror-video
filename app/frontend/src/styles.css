@@ -141,6 +141,7 @@ label.check { display: inline-flex; gap: 8px; align-items: center; margin: 8px 0
 .footer-actions { margin-top: 44px; }
 
 .error { background: var(--red-bg); color: #ffd0d4; border: 1px solid rgba(255, 93, 108, .3); padding: 11px 14px; border-radius: 11px; margin: 12px 0; white-space: pre-wrap; }
+.hour-cap-banner { font-weight: 600; margin: 0 0 16px; }
 .warn { background: var(--yellow-bg); color: #fde68a; border: 1px solid rgba(242, 210, 75, .28); padding: 11px 14px; border-radius: 11px; margin: 12px 0; }
 .ok-box { background: var(--green-bg); color: #a7f3d0; border: 1px solid rgba(74, 222, 128, .3); padding: 11px 14px; border-radius: 11px; margin: 12px 0; font-weight: 600; }
 .callout { display: flex; align-items: center; gap: 16px; padding: 16px 18px; border-radius: 14px; margin: 0 0 16px;

@@ -382,6 +382,22 @@ class Runner:
         self.db.update("episodes", ep_id, status="queued", queued=at, resume=1, updated=now())
         bus.publish("episode_status", ep_id, status="queued")
 
+    def _hold_openrouter_hour(self):
+        """Over $150 or 40 finished episodes in an hour: park Processing, do not start the next one."""
+        from . import spend_gate
+        st = spend_gate.refresh(self.db)
+        if not st.get("hold"):
+            return False
+        msg = spend_gate.HOLD_JOB_MSG
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            for j in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],)):
+                self.cancel(j["id"])
+                cur = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+                if cur and cur["status"] in ("cancelled", "running"):
+                    self._set(cur, status="waiting", message=msg, progress=0, finished=None)
+            self._park(row["id"])
+        return True
+
     def _enforce_cap(self):
         """Only max_active episodes stay on Processing. The rest wait in the line, same run.
 
@@ -423,6 +439,9 @@ class Runner:
         An episode queued from Render or Retry already has its jobs (resume=1): set it to processing.
         Same if Process hit a full cap while that run was still open: continue, do not wipe.
         An episode with no open run (first Process, or from_scratch after cancel) starts a new run."""
+        from . import spend_gate
+        if spend_gate.held():
+            return
         while len(self.active_episodes()) < self.max_active():
             nxt = self.db.one("SELECT * FROM episodes WHERE status='queued' ORDER BY queued, id LIMIT 1")
             if not nxt:
@@ -575,6 +594,9 @@ class Runner:
 
     def _recover_missing_work(self):
         """Failed translate/merged/sharpness from a missing work file: fetch from R2 and run again."""
+        from . import spend_gate
+        if spend_gate.held():
+            return
         rows = self.db.q(
             "SELECT * FROM jobs WHERE (status='failed' AND step IN "
             "('translate','merged','sharpness','mksrt_dub','sentences_src','analyze')) "
@@ -776,6 +798,7 @@ class Runner:
     def _tick(self):
         self._maybe_daily_cleanup()
         self._tick_link_imports()
+        self._hold_openrouter_hour()
         self._recover_missing_work()
         self._enforce_cap()
         # Queued episodes with no waiting jobs (from_scratch, or a cancelled leftover) never
@@ -842,6 +865,9 @@ class Runner:
                 continue
             # Queued episodes already have their jobs armed. Starting one here would ignore the cap.
             if j["episode_id"] in queued:
+                continue
+            from . import spend_gate as _sg
+            if _sg.held():
                 continue
             # Captions only need the source video, so they would start during matching. On the cut visit
             # they ride with the sheet instead, one machine, after the decisions.
@@ -1008,6 +1034,11 @@ class Runner:
                 used, tot = i.get("credits_used"), i.get("credits_total")
                 raise RuntimeError(f"AI credits used up on {where}: ${float(used or 0):.2f} of ${float(tot or 0):.2f} — "
                                    f"top up, then Retry")
+        from . import spend_gate
+        hour = spend_gate.status()
+        if hour.get("hold"):
+            raise RuntimeError(hour.get("message") or spend_gate.HOLD_JOB_MSG)
+        if left is not None:
             return
         spend, cap = i.get("spend"), i.get("max_budget")
         if spend is not None and cap is not None and float(cap) > 0 and float(spend) >= float(cap):
