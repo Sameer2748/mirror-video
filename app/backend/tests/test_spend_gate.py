@@ -89,6 +89,74 @@ def test_runner_parks_processing_and_will_not_start_next(tmp_path, monkeypatch):
     assert db.one("SELECT status FROM episodes WHERE id=?", (b,))["status"] == "queued"
 
 
+def test_exactly_150_dollars_does_not_hold_but_a_cent_over_does(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    t0 = 1_700_000_000
+    sg.refresh(db=None, now=t0, spend=1000)
+    st = sg.refresh(db=None, now=t0 + 100, spend=1150)
+    assert st["hold"] is False and st["hour_usd"] == 150
+    st = sg.refresh(db=None, now=t0 + 200, spend=1150.01)
+    assert st["hold"] is True
+
+
+def test_forty_done_episodes_is_under_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    now = 1_700_000_000
+    for n in range(40):
+        _ep(db, sid, tmp_path, n + 1, "done", updated=now - 100)
+    _ep(db, sid, tmp_path, 99, "done", updated=now - 4000)  # older than an hour
+    st = sg.refresh(db, now=now, spend=10)
+    assert st["hold"] is False
+    assert st["hour_eps"] == 40
+
+
+def test_first_spend_sample_does_not_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    st = sg.refresh(db=None, now=1_700_000_000, spend=8000)
+    assert st["hold"] is False
+    assert st["hour_usd"] == 0
+
+
+def test_env_usd_cap_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("DUBSTUDIO_OPENROUTER_USD_PER_HOUR", "10")
+    t0 = 1_700_000_000
+    sg.refresh(db=None, now=t0, spend=0)
+    st = sg.refresh(db=None, now=t0 + 10, spend=11)
+    assert st["hold"] is True
+    assert st["usd_cap"] == 10
+
+
+def test_chat_is_blocked_when_the_hour_cap_holds(tmp_path, monkeypatch):
+    import pytest
+    from dubstudio import ai
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    t0 = 1_700_000_000
+    sg.refresh(db=None, now=t0, spend=0)
+    sg.refresh(db=None, now=t0 + 10, spend=200)
+    monkeypatch.setattr(ai, "_req", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no OpenRouter call")))
+    with pytest.raises(RuntimeError, match="Sameer"):
+        ai.chat("hello")
+
+
+def test_chat_runs_when_under_cap(tmp_path, monkeypatch):
+    from dubstudio import ai
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    sg.refresh(db=None, now=1_700_000_000, spend=10)
+    monkeypatch.setattr(ai, "_req", lambda *a, **k: {
+        "choices": [{"message": {"content": "ok"}}], "usage": {"cost": 0.001},
+    })
+    text, _ = ai.chat("hello")
+    assert text == "ok"
+
+
 def test_ai_gate_stops_when_hour_cap_is_held(tmp_path, monkeypatch):
     monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
     import pytest
