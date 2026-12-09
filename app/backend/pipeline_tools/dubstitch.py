@@ -1526,45 +1526,179 @@ def _pick_caption_top(tops):
     return min(ok)
 
 
+ZOOM_PROFILE = 2
+ZOOM_JOIN = 0.05
+
+
+def collapse_zoom_runs(points, join=ZOOM_JOIN):
+    """Merge per-second zoom samples into continuous 1-line / 2-line / none runs."""
+    if not points:
+        return []
+    zs = []
+    for p in points:
+        try:
+            z = float(p.get("zoom") or 1.0)
+        except (TypeError, ValueError):
+            z = 1.0
+        zs.append(z if z > 1.001 else 1.0)
+    n = len(zs)
+    for i in range(n):
+        if zs[i] > 1.001:
+            continue
+        prev = next((zs[j] for j in range(i - 1, -1, -1) if zs[j] > 1.001), None)
+        nxt = next((zs[j] for j in range(i + 1, n) if zs[j] > 1.001), None)
+        if prev and nxt:
+            zs[i] = max(prev, nxt)
+    runs = []
+    t_last = float(points[-1]["t"])
+    step = float(points[1]["t"] - points[0]["t"]) if n > 1 else 1.0
+    i = 0
+    while i < n:
+        z = zs[i]
+        t0 = float(points[i]["t"]) - step / 2.0
+        j = i + 1
+        while j < n and abs(zs[j] - z) <= join:
+            z = max(z, zs[j])
+            j += 1
+        t1 = (float(points[j - 1]["t"]) + step / 2.0) if j < n else max(t_last + step / 2.0, t0 + step)
+        runs.append({"t0": round(max(0.0, t0), 3), "t1": round(t1, 3), "zoom": round(z, 3)})
+        i = j
+    return runs
+
+
+def zoom_for_range(measured, t0, t1):
+    """Zoom that hides the tallest caption in this source window. 1.0 when none."""
+    try:
+        t0, t1 = float(t0), float(t1)
+    except (TypeError, ValueError):
+        return 1.0
+    if t1 < t0:
+        t0, t1 = t1, t0
+    runs = (measured or {}).get("runs") or []
+    z = 1.0
+    if runs:
+        for r in runs:
+            try:
+                a, b, rz = float(r["t0"]), float(r["t1"]), float(r.get("zoom") or 1)
+            except (TypeError, ValueError, KeyError):
+                continue
+            if b <= t0 or a >= t1:
+                continue
+            z = max(z, rz)
+    else:
+        try:
+            z = float((measured or {}).get("zoom") or 1)
+        except (TypeError, ValueError):
+            z = 1.0
+    return z if z > 1.001 else 1.0
+
+
+def zoom_pieces(measured, t0, t1):
+    """Split [t0, t1) into continuous zoom pieces so a two-line card does not zoom a one-line stretch."""
+    try:
+        t0, t1 = float(t0), float(t1)
+    except (TypeError, ValueError):
+        return [(0.0, 0.0, 1.0)]
+    if t1 <= t0:
+        t1 = t0 + 0.04
+    runs = (measured or {}).get("runs") or []
+    if not runs:
+        return [(t0, t1, zoom_for_range(measured, t0, t1))]
+    out = []
+    for r in runs:
+        try:
+            a, b, rz = float(r["t0"]), float(r["t1"]), float(r.get("zoom") or 1)
+        except (TypeError, ValueError, KeyError):
+            continue
+        aa, bb = max(t0, a), min(t1, b)
+        if bb - aa < 1e-3:
+            continue
+        z = rz if rz > 1.001 else 1.0
+        if out and abs(out[-1][2] - z) <= ZOOM_JOIN:
+            out[-1] = (out[-1][0], bb, max(out[-1][2], z))
+        else:
+            out.append((aa, bb, z))
+    if not out:
+        return [(t0, t1, 1.0)]
+    if out[0][0] > t0 + 1e-3:
+        out.insert(0, (t0, out[0][0], 1.0))
+    if out[-1][1] < t1 - 1e-3:
+        out.append((out[-1][1], t1, 1.0))
+    return out
+
+
+def _timeline_ok(measured):
+    runs = (measured or {}).get("runs")
+    try:
+        prof = int((measured or {}).get("profile") or 0)
+    except (TypeError, ValueError):
+        prof = 0
+    return prof >= ZOOM_PROFILE and isinstance(runs, list) and len(runs) > 0
+
+
 def measure_source_sub_zoom(video, samples=48):
-    """How far to zoom `video` so its burned-in subtitles fall off the bottom. `found` is false when
-    no bottom caption shows up often enough to trust. The higher captions set the one zoom."""
+    """Per-second caption height → continuous zoom runs. `zoom` is the episode max (UI / imported clips)."""
     import numpy as np
     w, h, _ = probe_video(video)
     dur = probe_duration_ms(video) / 1000.0
+    empty = {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0,
+             "profile": ZOOM_PROFILE, "runs": []}
     if w < 16 or h < 16 or dur <= 0:
-        return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0}
-    n = samples if dur >= 2 else max(2, int(dur * 4))
-    if dur >= 8:
-        n = max(n, min(48, int(dur / 5) + 1))
-    times = [dur * (i + 0.5) / n for i in range(n)]
+        return empty
     sw = 480
     sh = max(2, int(round(h * (sw / w))))
     if sh % 2:
         sh += 1
-    tops = []
-    for t in times:
+    need = sw * sh * 3
+    hits = []
+    if dur >= 8:
         raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
-             "-vf", f"scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
+            ["ffmpeg", "-v", "error", "-i", str(video),
+             "-vf", f"fps=1,scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
             capture_output=True).stdout
-        need = sw * sh * 3
-        if len(raw) < need:
-            continue
-        im = np.frombuffer(raw[:need], np.uint8).reshape(sh, sw, 3)
-        top = _band_top_fraction(im)
+        n = len(raw) // need if need else 0
+        if n:
+            ims = np.frombuffer(raw[: n * need], np.uint8).reshape(n, sh, sw, 3)
+            hits = [(i + 0.5, _band_top_fraction(ims[i])) for i in range(n)]
+        step_s = 1.0
+    else:
+        n = samples if dur >= 2 else max(2, int(dur * 4))
+        n = max(n, min(24, int(dur / 0.25) + 1))
+        times = [dur * (i + 0.5) / n for i in range(n)]
+        for t in times:
+            raw = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
+                 "-vf", f"scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
+                capture_output=True).stdout
+            if len(raw) < need:
+                continue
+            im = np.frombuffer(raw[:need], np.uint8).reshape(sh, sw, 3)
+            hits.append((t, _band_top_fraction(im)))
+        step_s = (times[1] - times[0]) if len(times) > 1 else dur
+    points, tops = [], []
+    for t, top in hits:
+        z = zoom_for_band(top) if top is not None else 1.0
+        if z <= 1.01:
+            z = 1.0
+        points.append({"t": float(t), "top": top, "zoom": z})
         if top is not None:
             tops.append(top)
+    runs = collapse_zoom_runs(points)
     top_frac = _pick_caption_top(tops)
     if top_frac is None:
-        return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": len(tops)}
+        empty["samples"] = len(points)
+        empty["runs"] = runs or [{"t0": 0.0, "t1": round(dur, 3), "zoom": 1.0}]
+        return empty
     zoom = zoom_for_band(top_frac)
     return {
         "found": zoom > 1.01,
         "zoom": zoom,
         "height": h,
         "band_top": int(round(top_frac * h)),
-        "samples": len(tops),
+        "samples": len(points),
+        "profile": ZOOM_PROFILE,
+        "step_s": round(step_s, 3),
+        "runs": runs,
     }
 
 
@@ -1591,17 +1725,19 @@ def _trusted_source_zoom(measured):
 
 
 def resolve_source_zoom(work, src):
-    """Trusted cache, else measure `src`. A previous `found: false` (preview HTTP, bright frames)
-    must not lock the episode at 1.0× — render has the real file and measures again."""
+    """Trusted cache with per-second runs, else measure `src`.
+
+    `found: false` is a miss. A v1 cache (one episode zoom, no runs) is also a miss — that
+    number was the tallest card in the file and over-zoomed every one-line clip."""
     zpath = os.path.join(work, "source_zoom.json")
     if os.path.exists(zpath):
         m = load(work, "source_zoom.json") or {}
-        if _trusted_source_zoom(m):
+        if _trusted_source_zoom(m) and _timeline_ok(m):
             return m
     if not src or not os.path.exists(src):
-        return load(work, "source_zoom.json") if os.path.exists(zpath) else {"found": False, "zoom": 1.0}
+        return load(work, "source_zoom.json") if os.path.exists(zpath) else {"found": False, "zoom": 1.0, "runs": []}
     measured = measure_source_sub_zoom(src)
-    if _trusted_source_zoom(measured) or not os.path.exists(zpath):
+    if _trusted_source_zoom(measured) or _timeline_ok(measured) or not os.path.exists(zpath):
         save(work, "source_zoom.json", measured)
     return measured
 
@@ -1644,13 +1780,13 @@ def hide_frame(s, hide_z, W, H):
         z = 1.0
     # `s` is {} / None for opening/ending; they are still picture in the cut.
     s = s or {}
-    if z <= 1.001:
-        return None
     try:
         clip_z = float(s.get("zoom") or 1)
     except (TypeError, ValueError):
         clip_z = 1.0
     z = max(z, min(max(clip_z, 1.0), 8.0))
+    if z <= 1.001:
+        return None
     return (f"crop=iw/{z:.4f}:ih/{z:.4f}:(iw-iw/{z:.4f})/2:0,scale={W}:{H}")
 
 
@@ -1708,23 +1844,68 @@ def cmd_render(a):
         crop_h = load(a.work, "crop.json")["crop_h"] if os.path.exists(cache) else detect_subtitle_band(cfg["src_video"])
         save(a.work, "crop.json", dict(crop_h=crop_h)); print(f"subtitle crop: {crop_h}")
     elif a.subs == "zoom":
-        # One trusted zoom for the episode. A resumed render keeps a found zoom so a
-        # one-line card and a two-line card do not change the framing halfway through.
-        # found:false is not trusted: remesure the source on this box (IMTSDEUSWSUBS 312).
+        # Per-second caption height on the source, then continuous runs. A clip only uses
+        # the zoom its own source window needs (one-line vs two-line vs none).
+        # found:false / a v1 one-number cache is not trusted: remesure (IMTSDEUSWSUBS 312, KOTU 104).
         measured = resolve_source_zoom(a.work, cfg["src_video"])
         hide_z = _trusted_source_zoom(measured)
+        nrun = len((measured or {}).get("runs") or [])
         if hide_z:
-            print(f"source subs: zoom {hide_z:.3f}x from the top "
-                  f"(caption starts {measured.get('band_top')} px down a {measured.get('height')} px frame)")
+            print(f"source subs: {nrun} zoom run(s), {hide_z:.3f}x max "
+                  f"(caption starts {measured.get('band_top')} px down a {measured.get('height')} px frame); "
+                  f"each clip uses the run on its source time")
         else:
             print("source subs: no burned-in caption block found, picture stays as it is")
             hide_z = None
     d = os.path.join(a.work, "segs" + tag); os.makedirs(d, exist_ok=True)
     t_end = time.time() + a.max_seconds
+    this_src = os.path.abspath(cfg["src_video"])
+
+    def _seg_pieces(s):
+        if a.subs != "zoom" or not hide_z:
+            return [(s["us_start_ms"] / 1000, s["us_end_ms"] / 1000, hide_z or 1.0)]
+        vid = s.get("video")
+        if vid and os.path.abspath(vid) != this_src:
+            return [(s["us_start_ms"] / 1000, s["us_end_ms"] / 1000, hide_z)]
+        return zoom_pieces(measured, s["us_start_ms"] / 1000, s["us_end_ms"] / 1000)
+
+    def _piece_nfs(pieces, nf):
+        durs = [max(p[1] - p[0], 0.001) for p in pieces]
+        tot = sum(durs)
+        raw = [max(1, int(round(nf * d / tot))) for d in durs]
+        while sum(raw) > nf and max(raw) > 1:
+            raw[raw.index(max(raw))] -= 1
+        while sum(raw) < nf:
+            raw[raw.index(max(raw))] += 1
+        return raw
+
+    def _cut_piece(seg, src, t0, t1, nfi, k, hz, dest):
+        hf = hide_frame(seg, hz, W, H)
+        if hf:
+            frame = hf
+        else:
+            frame = (f"crop={W}:{crop_h}:0:0,pad={W}:{H}:0:0:black" if crop_h and not seg.get("video") else
+                     f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2")
+            cf = crop_filter(seg)
+            if cf:
+                frame = f"{cf},{frame}"
+        vf = f"setpts={k:.6f}*PTS,{frame},fps={FPS},tpad=stop_mode=clone:stop_duration=2"
+        return subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}",
+             "-i", src, "-vf", vf, "-frames:v", str(nfi), "-r", str(FPS), "-pix_fmt", "yuv420p",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", "-movflags", "+faststart", dest],
+            capture_output=True, text=True)
+
     def job(i):
         s = segs[i]; out = os.path.join(d, f"{i:04d}.mp4")
         f0 = round(s["it_start_ms"] * FPS / 1000); f1 = round(s["it_end_ms"] * FPS / 1000); nf = max(f1 - f0, 1)
-        sig = seg_sig(s, nf, crop_h, W, H, FPS, hide_z)
+        pieces = _seg_pieces(s)
+        hz_sig = hide_z
+        if a.subs == "zoom" and pieces:
+            hz_sig = max((p[2] for p in pieces), default=hide_z or 1.0)
+        sig = seg_sig(s, nf, crop_h, W, H, FPS, hz_sig)
+        if a.subs == "zoom" and len(pieces) > 1:
+            sig += "|" + ",".join(f"{z:.3f}@{a0:.2f}" for a0, _b, z in pieces)
         if time.time() > t_end:
             return
         if segment_mp4_ready(out, sig):
@@ -1739,23 +1920,32 @@ def cmd_render(a):
                 open(out + ".ok", "w").write(sig)
             return
         k = (nf / FPS) / max((s["us_end_ms"] - s["us_start_ms"]) / 1000, 0.04)
-        hf = hide_frame(s, hide_z, W, H)
-        if hf:
-            frame = hf
-        else:
-            frame = (f"crop={W}:{crop_h}:0:0,pad={W}:{H}:0:0:black" if crop_h and not s.get("video") else
-                     f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2")
-            cf = crop_filter(s)
-            if cf:
-                frame = f"{cf},{frame}"
-        vf = f"setpts={k:.6f}*PTS,{frame},fps={FPS},tpad=stop_mode=clone:stop_duration=2"
-        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{s['us_start_ms'] / 1000:.3f}",
-                            "-to", f"{s['us_end_ms'] / 1000:.3f}", "-i", s.get("video") or cfg["src_video"], "-vf", vf, "-frames:v", str(nf),
-                            "-r", str(FPS), "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                            "-an", "-movflags", "+faststart", out], capture_output=True, text=True)
-        if r.returncode:
-            print(f"FAILED segment {i}: {r.stderr[-300:]}")
-        if not segment_mp4_ready(out):
+        src = s.get("video") or cfg["src_video"]
+        nfs = _piece_nfs(pieces, nf)
+        parts = []
+        ok = True
+        for pi, ((t0, t1, hz), nfi) in enumerate(zip(pieces, nfs)):
+            dest = out if len(pieces) == 1 else os.path.join(d, f"{i:04d}_p{pi}.mp4")
+            r = _cut_piece(s, src, t0, t1, nfi, k, hz, dest)
+            if r.returncode:
+                print(f"FAILED segment {i} piece {pi}: {r.stderr[-300:]}")
+                ok = False
+                break
+            parts.append(dest)
+        if ok and len(parts) > 1:
+            lst = os.path.join(d, f"{i:04d}_concat.txt")
+            open(lst, "w").write("".join(f"file '{os.path.abspath(p)}'\n" for p in parts))
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                                "-i", lst, "-c", "copy", out], capture_output=True, text=True)
+            if r.returncode:
+                print(f"FAILED segment {i} concat: {r.stderr[-300:]}")
+                ok = False
+            for p in parts:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        if not ok or not segment_mp4_ready(out):
             print(f"segment {i}: empty seek ({s['us_start_ms']:.0f}-{s['us_end_ms']:.0f} ms); "
                   f"writing {nf} black frames", flush=True)
             try:
@@ -1768,7 +1958,14 @@ def cmd_render(a):
     def is_done(i):
         s = segs[i]; out = os.path.join(d, f"{i:04d}.mp4")
         nf = max(round(s["it_end_ms"] * FPS / 1000) - round(s["it_start_ms"] * FPS / 1000), 1)
-        return segment_mp4_ready(out, seg_sig(s, nf, crop_h, W, H, FPS, hide_z))
+        pieces = _seg_pieces(s)
+        hz_sig = hide_z
+        if a.subs == "zoom" and pieces:
+            hz_sig = max((p[2] for p in pieces), default=hide_z or 1.0)
+        sig = seg_sig(s, nf, crop_h, W, H, FPS, hz_sig)
+        if a.subs == "zoom" and len(pieces) > 1:
+            sig += "|" + ",".join(f"{z:.3f}@{a0:.2f}" for a0, _b, z in pieces)
+        return segment_mp4_ready(out, sig)
     done = sum(is_done(i) for i in range(len(segs)))
     print(f"rendered {done}/{len(segs)} segments")
     if done < len(segs):
@@ -2222,6 +2419,8 @@ def cmd_bookends(a):
         cfg = dict(cfg or {})
         cfg["hide_source_subs"] = True
     hide_z = source_hide_zoom(a.work, cfg)
+    zcache = os.path.join(a.work, "source_zoom.json")
+    measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else None
     # Auto-zoom hides burned-in captions on opening/ending the same way as the cut.
     # Do not shorten those pads to dodge the caption box: the theme still has subs.
     if hide_z is None:
@@ -2267,12 +2466,14 @@ def cmd_bookends(a):
     has_a = bool(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", src],
                                 capture_output=True, text=True).stdout.strip())
     d = os.path.join(a.work, "bookends"); os.makedirs(d, exist_ok=True); fd = a.fade
-    hf = hide_frame({}, hide_z, W, H)
-    if hf:
-        print(f"opening/ending: source subs zoom {hide_z:.3f}x (same as the episode)")
     def cut(f0, nf, path, fade):
         """Cut opening/ending from the source. False if that range is truncated (invalid NAL / partial file)."""
         dur = nf / FPS
+        t0, t1 = f0 / FPS, (f0 + nf) / FPS
+        z = zoom_for_range(measured, t0, t1) if measured else (hide_z or 1.0)
+        hf = hide_frame({}, z, W, H)
+        if hf:
+            print(f"opening/ending {t0:.2f}-{t1:.2f}s: source subs zoom {z:.3f}x (this pad's captions)")
         if not video_decodes(src, f0 / FPS):
             return False
         af = (f"afade=t=out:st={max(dur - fd, 0):.3f}:d={fd}" if fade == "out" else f"afade=t=in:st=0:d={fd}")
@@ -2499,9 +2700,10 @@ def cmd_transitions(a):
         cfg = dict(cfg or {})
         cfg["hide_source_subs"] = True
     hide_z = source_hide_zoom(a.work, cfg)
-    hf = hide_frame({}, hide_z, W, H)
-    if hf:
-        print(f"transitions: source subs zoom {hide_z:.3f}x (same as the episode); mix only the two timeline clips")
+    zcache = os.path.join(a.work, "source_zoom.json")
+    measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else None
+    if hide_z:
+        print("transitions: source subs zoom follows each mix window; mix only the two timeline clips")
     segs = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]["segments"]
     sw = clip_switches(cfg, segs, a.min_jump)
     styles = [s.strip() for s in a.styles.split(",") if s.strip()]
@@ -2541,7 +2743,9 @@ def cmd_transitions(a):
         """Frames of this take only, already the same size (and zoom) as the cut."""
         t0 = max(float(t0), 0.0)
         t1 = max(float(t1), t0 + 1 / max(FPS, 1))
-        vf = hf if (zoom and hf) else pad_vf
+        z = zoom_for_range(measured, t0, t1) if (zoom and measured) else (hide_z if zoom else 1.0)
+        hf = hide_frame({}, z, W, H) if zoom else None
+        vf = hf if hf else pad_vf
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", "-i", path, "-vf", vf,
                               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
         arr = np.frombuffer(raw, np.uint8)

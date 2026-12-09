@@ -562,3 +562,103 @@ def test_transitions_zoom_imported_broll_so_source_subs_do_not_flash(tmp_path):
     ]
     cut = D.clip_switches({}, segs, 50)[0]
     assert cut["inn"]["video"] == str(broll)
+
+
+def test_collapse_runs_fills_a_one_second_hole_and_keeps_a_taller_card():
+    pts = [
+        {"t": 0.5, "zoom": 1.18},
+        {"t": 1.5, "zoom": 1.0},
+        {"t": 2.5, "zoom": 1.18},
+        {"t": 3.5, "zoom": 1.65},
+        {"t": 4.5, "zoom": 1.65},
+        {"t": 5.5, "zoom": 1.18},
+    ]
+    runs = subzoom.collapse_zoom_runs(pts)
+    assert runs[0]["zoom"] == 1.18
+    assert any(abs(r["zoom"] - 1.65) < 0.02 for r in runs)
+    assert any(abs(r["zoom"] - 1.18) < 0.02 and r["t1"] <= 3.6 for r in runs)
+    pieces = subzoom.zoom_pieces({"runs": runs, "profile": 2}, 0.0, 6.0)
+    zs = [round(z, 2) for _a, _b, z in pieces]
+    assert 1.18 in zs or any(abs(z - 1.18) < 0.03 for z in zs)
+    assert any(z > 1.5 for z in zs)
+
+
+def test_one_line_clip_does_not_use_the_two_line_episode_zoom(tmp_path):
+    """KOTU EP104: a two-line card must not 1.65× every one-line take."""
+    one = tmp_path / "one.mp4"
+    two = tmp_path / "two.mp4"
+    mixed = tmp_path / "mixed.mp4"
+    _clip(one, 300, "one line")
+    _outline_clip(two, (245, 245, 245), ["US two line card", "sits higher than one line"], 210)
+    subprocess.run(
+        [cfg.ffmpeg, "-v", "error", "-y", "-i", str(one), "-i", str(two),
+         "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+         "-r", "10", "-pix_fmt", "yuv420p", str(mixed)], check=True)
+    z = subzoom.measure(mixed)
+    assert z["found"] and z.get("runs")
+    d1 = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(one)],
+        capture_output=True, text=True).stdout.strip()
+    one_dur = float(d1 or 2)
+    z_one = subzoom.zoom_for_range(z, 0.1, one_dur - 0.1)
+    z_two = subzoom.zoom_for_range(z, one_dur + 0.2, one_dur + 1.5)
+    assert z_two > z_one + 0.08
+    dub = tmp_path / "dub.wav"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=4", str(dub)], check=True)
+    work = tmp_path / "W"
+    work.mkdir()
+    (work / "config.json").write_text(json.dumps({
+        "src_video": str(mixed), "dub_audio": str(dub), "manifest": "manifest_groups.json", "out_fps": 10,
+    }))
+    (work / "manifest_groups.json").write_text(json.dumps({"segments": [
+        {"it_idx": 0, "it_start_ms": 0, "it_end_ms": 800, "us_start_ms": 100, "us_end_ms": 900,
+         "stretch_factor": 1, "it_text": "one"},
+        {"it_idx": 1, "it_start_ms": 800, "it_end_ms": 1600, "us_start_ms": 2100, "us_end_ms": 2900,
+         "stretch_factor": 1, "it_text": "two"},
+    ]}))
+    D.cmd_render(Namespace(work=str(work), manifest=None, out=None, subs="zoom", workers=1, max_seconds=100000))
+    one_png = tmp_path / "seg0.png"
+    two_png = tmp_path / "seg1.png"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-i", str(work / "segs_groups" / "0000.mp4"),
+                    "-frames:v", "1", str(one_png)], check=True)
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-i", str(work / "segs_groups" / "0001.mp4"),
+                    "-frames:v", "1", str(two_png)], check=True)
+    # one-line take still shows chest/shoulders; two-line take is tighter
+    a = np.asarray(Image.open(one_png).convert("RGB"))
+    b = np.asarray(Image.open(two_png).convert("RGB"))
+    assert a.shape[0] == b.shape[0]
+    # the red block in _clip sits near the top; a one-line zoom keeps more of the mid frame
+    mid_a = float(a[a.shape[0] // 2, :, 0].mean())
+    mid_b = float(b[b.shape[0] // 2, :, 0].mean())
+    # two-line crop is pulled from higher in the source, so mid-frame redness can differ;
+    # the one-line output must not be the 1.65× face-only crop (almost no green floor at bottom).
+    bot_a = float(a[-20:, :, 1].mean())
+    bot_b = float(b[-20:, :, 1].mean())
+    assert bot_a > 40
+    assert not _bottom_is_caption(two_png)
+
+
+def test_v1_episode_zoom_cache_is_remeasured_into_runs(tmp_path):
+    src = tmp_path / "src.mp4"
+    _clip(src, 300, "burned in")
+    dub = tmp_path / "dub.wav"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                    str(dub)], check=True)
+    work = tmp_path / "W"
+    work.mkdir()
+    (work / "config.json").write_text(json.dumps({
+        "src_video": str(src), "dub_audio": str(dub), "manifest": "manifest_groups.json", "out_fps": 10,
+    }))
+    (work / "manifest_groups.json").write_text(json.dumps({"segments": [
+        {"it_idx": 0, "it_start_ms": 0, "it_end_ms": 400, "us_start_ms": 0, "us_end_ms": 400,
+         "stretch_factor": 1, "it_text": "source"},
+    ]}))
+    (work / "source_zoom.json").write_text(json.dumps({
+        "found": True, "zoom": 1.653, "height": 360, "band_top": 210, "samples": 8,
+    }), encoding="utf-8")
+    D.cmd_render(Namespace(work=str(work), manifest=None, out=None, subs="zoom", workers=1, max_seconds=100000))
+    cached = json.loads((work / "source_zoom.json").read_text())
+    assert cached.get("profile") == 2
+    assert cached.get("runs")
+    assert cached["zoom"] < 1.5

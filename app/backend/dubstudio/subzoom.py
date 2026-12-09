@@ -14,6 +14,9 @@ from .config import cfg
 from . import scan
 
 CACHE = "source_zoom.json"
+# v2 stores 1s caption-height runs so a two-line card does not zoom the whole episode.
+PROFILE = 2
+ZOOM_JOIN = 0.05
 
 
 def zoom_for_band(top_frac: float) -> float:
@@ -110,48 +113,208 @@ def _pick_caption_top(tops):
     return min(ok)
 
 
-def measure(video, samples: int = 48) -> dict:
-    """Sample the video and return the zoom that hides its burned-in subtitles.
+def collapse_zoom_runs(points, join=ZOOM_JOIN):
+    """Merge per-second zoom samples into continuous runs (1-line vs 2-line vs none).
 
-    `found` is false when no bottom caption block shows up often enough to trust."""
-    pr = scan.probe(video)
-    vid = pr.get("video") or {}
-    w, h = int(vid.get("width") or 0), int(vid.get("height") or 0)
-    dur = float(pr.get("duration") or 0)
-    if w < 16 or h < 16 or dur <= 0:
-        return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0}
-    n = samples if dur >= 2 else max(2, int(dur * 4))
-    if dur >= 8:
-        n = max(n, min(48, int(dur / 5) + 1))
-    times = [dur * (i + 0.5) / n for i in range(n)]
-    sw = 480
-    sh = max(2, int(round(h * (sw / w))))
+    A one-second hole of 1.0× between two caption zooms is filled so a missed frame
+    does not flash the burned-in line. Isolated taller cards stay (they must hide)."""
+    if not points:
+        return []
+    zs = []
+    for p in points:
+        try:
+            z = float(p.get("zoom") or 1.0)
+        except (TypeError, ValueError):
+            z = 1.0
+        zs.append(z if z > 1.001 else 1.0)
+    n = len(zs)
+    for i in range(n):
+        if zs[i] > 1.001:
+            continue
+        prev = next((zs[j] for j in range(i - 1, -1, -1) if zs[j] > 1.001), None)
+        nxt = next((zs[j] for j in range(i + 1, n) if zs[j] > 1.001), None)
+        if prev and nxt:
+            zs[i] = max(prev, nxt)
+    runs = []
+    t_last = float(points[-1]["t"])
+    step = float(points[1]["t"] - points[0]["t"]) if n > 1 else 1.0
+    i = 0
+    while i < n:
+        z = zs[i]
+        t0 = float(points[i]["t"]) - step / 2.0
+        j = i + 1
+        while j < n and abs(zs[j] - z) <= join:
+            z = max(z, zs[j])
+            j += 1
+        t1 = (float(points[j - 1]["t"]) + step / 2.0) if j < n else max(t_last + step / 2.0, t0 + step)
+        t0 = max(0.0, t0)
+        runs.append({"t0": round(t0, 3), "t1": round(t1, 3), "zoom": round(z, 3)})
+        i = j
+    return runs
+
+
+def zoom_for_range(measured, t0, t1):
+    """The zoom that hides the tallest caption in this source window. 1.0 when none."""
+    try:
+        t0, t1 = float(t0), float(t1)
+    except (TypeError, ValueError):
+        return 1.0
+    if t1 < t0:
+        t0, t1 = t1, t0
+    runs = (measured or {}).get("runs") or []
+    z = 1.0
+    if runs:
+        for r in runs:
+            try:
+                a, b, rz = float(r["t0"]), float(r["t1"]), float(r.get("zoom") or 1)
+            except (TypeError, ValueError, KeyError):
+                continue
+            if b <= t0 or a >= t1:
+                continue
+            z = max(z, rz)
+    else:
+        try:
+            z = float((measured or {}).get("zoom") or 1)
+        except (TypeError, ValueError):
+            z = 1.0
+    return z if z > 1.001 else 1.0
+
+
+def zoom_pieces(measured, t0, t1):
+    """Split [t0, t1) into continuous zoom pieces (one-line stretch vs two-line stretch)."""
+    try:
+        t0, t1 = float(t0), float(t1)
+    except (TypeError, ValueError):
+        return [(0.0, 0.0, 1.0)]
+    if t1 <= t0:
+        t1 = t0 + 0.04
+    runs = (measured or {}).get("runs") or []
+    if not runs:
+        z = zoom_for_range(measured, t0, t1)
+        return [(t0, t1, z)]
+    out = []
+    for r in runs:
+        try:
+            a, b, rz = float(r["t0"]), float(r["t1"]), float(r.get("zoom") or 1)
+        except (TypeError, ValueError, KeyError):
+            continue
+        aa, bb = max(t0, a), min(t1, b)
+        if bb - aa < 1e-3:
+            continue
+        z = rz if rz > 1.001 else 1.0
+        if out and abs(out[-1][2] - z) <= ZOOM_JOIN:
+            out[-1] = (out[-1][0], bb, max(out[-1][2], z))
+        else:
+            out.append((aa, bb, z))
+    if not out:
+        return [(t0, t1, 1.0)]
+    if out[0][0] > t0 + 1e-3:
+        out.insert(0, (t0, out[0][0], 1.0))
+    if out[-1][1] < t1 - 1e-3:
+        out.append((out[-1][1], t1, 1.0))
+    return out
+
+
+def timeline_ok(measured):
+    """True when this cache has per-second runs, not only one episode zoom."""
+    runs = (measured or {}).get("runs")
+    try:
+        prof = int((measured or {}).get("profile") or 0)
+    except (TypeError, ValueError):
+        prof = 0
+    return prof >= PROFILE and isinstance(runs, list) and len(runs) > 0
+
+
+def _scale_wh(w, h, sw=480):
+    sh = max(2, int(round(h * (sw / w)))) if w else 2
     if sh % 2:
         sh += 1
-    tops = []
+    return sw, sh
+
+
+def _tops_from_fps1(video, sw, sh):
+    """One decode pass at 1 fps. Faster than a seek per second on a 10-minute source."""
+    raw = subprocess.run(
+        [cfg.ffmpeg, "-v", "error", "-i", str(video),
+         "-vf", f"fps=1,scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
+        capture_output=True).stdout
+    need = sw * sh * 3
+    if need <= 0 or len(raw) < need:
+        return []
+    n = len(raw) // need
+    ims = np.frombuffer(raw[: n * need], np.uint8).reshape(n, sh, sw, 3)
+    return [(i + 0.5, _band_top_fraction(ims[i])) for i in range(n)]
+
+
+def _tops_by_seek(video, times, sw, sh):
+    out = []
+    need = sw * sh * 3
     for t in times:
         raw = subprocess.run(
             [cfg.ffmpeg, "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
              "-vf", f"scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
             capture_output=True).stdout
-        need = sw * sh * 3
         if len(raw) < need:
             continue
         im = np.frombuffer(raw[:need], np.uint8).reshape(sh, sw, 3)
-        top = _band_top_fraction(im)
+        out.append((t, _band_top_fraction(im)))
+    return out
+
+
+def measure_timeline(video, samples: int = 48) -> dict:
+    """Per-second caption height → continuous zoom runs. `zoom` is still the episode max (UI)."""
+    pr = scan.probe(video)
+    vid = pr.get("video") or {}
+    w, h = int(vid.get("width") or 0), int(vid.get("height") or 0)
+    dur = float(pr.get("duration") or 0)
+    empty = {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0,
+             "profile": PROFILE, "runs": []}
+    if w < 16 or h < 16 or dur <= 0:
+        return empty
+    sw, sh = _scale_wh(w, h)
+    if dur >= 8:
+        hits = _tops_from_fps1(video, sw, sh)
+        step_s = 1.0
+    else:
+        n = samples if dur >= 2 else max(2, int(dur * 4))
+        n = max(n, min(24, int(dur / 0.25) + 1))
+        times = [dur * (i + 0.5) / n for i in range(n)]
+        hits = _tops_by_seek(video, times, sw, sh)
+        step_s = (times[1] - times[0]) if len(times) > 1 else dur
+    points = []
+    tops = []
+    for t, top in hits:
+        z = zoom_for_band(top) if top is not None else 1.0
+        if z <= 1.01:
+            z = 1.0
+        points.append({"t": float(t), "top": top, "zoom": z})
         if top is not None:
             tops.append(top)
+    runs = collapse_zoom_runs(points)
     top_frac = _pick_caption_top(tops)
     if top_frac is None:
-        return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": len(tops)}
+        empty["samples"] = len(points)
+        empty["runs"] = runs or [{"t0": 0.0, "t1": round(dur, 3), "zoom": 1.0}]
+        return empty
     zoom = zoom_for_band(top_frac)
     return {
         "found": zoom > 1.01,
         "zoom": zoom,
         "height": h,
         "band_top": int(round(top_frac * h)),
-        "samples": len(tops),
+        "samples": len(points),
+        "profile": PROFILE,
+        "step_s": round(step_s, 3),
+        "runs": runs,
     }
+
+
+def measure(video, samples: int = 48) -> dict:
+    """Sample the video and return the zoom that hides its burned-in subtitles.
+
+    `found` is false when no bottom caption block shows up often enough to trust.
+    `runs` is the per-second timeline so a clip only uses the zoom its own cards need."""
+    return measure_timeline(video, samples=samples)
 
 
 def saved(work, cfg=None):
