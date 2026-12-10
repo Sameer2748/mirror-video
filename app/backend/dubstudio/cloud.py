@@ -217,11 +217,10 @@ def cpu_send_weight(step, message=""):
 
 
 def cpu_farm():
-    """One CPU endpoint: other steps vs render, with a render reserve.
+    """One CPU endpoint: other steps vs render.
 
-    Default 55 workers: 30 for Whisper/lip/sheet, 25 for render. If no render is
-    running or ready, 15 of those 25 may help other steps. 10 stay free for render.
-    A second RunPod endpoint is later; this is only send rules on the current pool.
+    Default ~52–55 workers. Render may use up to render_max. Empty render slots
+    are given to sheet/match/lip so boxes are not left idle while those wait.
     """
     workers = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 55)))
     render_max = max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 25)))
@@ -284,24 +283,27 @@ def render_waiting_ready(jobs, done=("done", "skipped")):
     return False
 
 
-def other_cpu_cap(render_hungry):
-    """How many non-render CPU boxes may run. Hungry render keeps the 25-box slice."""
+def other_cpu_cap(render_hungry, render_n=0):
+    """How many non-render CPU boxes may run right now.
+
+    `render_hungry` is kept so callers do not change. Unused render-max boxes
+    are not held empty: other work may use every worker that is not already
+    in a render, up to the farm size.
+    """
     f = cpu_farm()
-    cap = f["workers"] - f["render_max"]
-    if not render_hungry:
-        cap += f["borrow"]
-    return cap
+    used_render = max(0, int(render_n or 0))
+    return max(0, f["workers"] - used_render)
 
 
 def allow_cpu_send(step, render_n, other_n, render_hungry, weight=None):
-    """True if starting this step still fits the 30/25 split and leaves the 10-reserve."""
+    """True if starting this step still fits on the farm. Render stays within render_max."""
     w = int(weight if weight is not None else cpu_job_weight(step))
     f = cpu_farm()
     if render_n + other_n + w > f["workers"]:
         return False
     if step == "render":
         return render_n + w <= f["render_max"]
-    return other_n + w <= other_cpu_cap(render_hungry)
+    return other_n + w <= other_cpu_cap(render_hungry, render_n)
 
 
 # ---------------- the queue ----------------

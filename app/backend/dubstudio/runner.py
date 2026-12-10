@@ -838,7 +838,7 @@ class Runner:
         # How many new CPU visits we pack on this website tick. 12 parallel tars on Render
         # killed the worker thread before it logged (God Seed analyze, TGS ep31). 3 packs
         # still fills the farm; later ticks send the rest once a tar is on the wire.
-        PACK_AT_ONCE = max(1, envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3))
+        PACK_AT_ONCE = max(1, envfile.number("DUBSTUDIO_PACK_AT_ONCE", 6))
         # Face map is per episode: work tar + video + broll_library live under that episode's folder.
         # The GPU worker wipes /work /out /files before each job, so a reused machine cannot see the last ep.
         # gpu_slots (not show) is the cap — several IMTS face maps may run at once.

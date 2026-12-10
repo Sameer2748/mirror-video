@@ -52,9 +52,11 @@ SETTINGS = {
     "CLOUD_AI": "true",                       # face map asks Claude to name unclear faces; without this it stays on the API box
     "CLOUD_PIECES": "8",
     "UPLOAD_MODE": "direct",                      # the browser PUTs straight to R2
-    "MAX_ACTIVE_EPISODES": "30",
-    "DUBSTUDIO_PACK_AT_ONCE": "3",
-    "DUBSTUDIO_CPU_SLOTS": "30",
+    "MAX_ACTIVE_EPISODES": "50",
+    "DUBSTUDIO_PACK_AT_ONCE": "6",
+    "DUBSTUDIO_CPU_SLOTS": "52",
+    "DUBSTUDIO_CPU_WORKERS": "52",
+    "DUBSTUDIO_RENDER_RESERVE": "0",
     "DUBSTUDIO_GPU_SLOTS": "10",
     "DUBSTUDIO_FILL_CPUS": "true",
     "PYTHONUNBUFFERED": "1",

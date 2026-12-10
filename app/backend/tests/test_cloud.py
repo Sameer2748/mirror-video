@@ -268,15 +268,15 @@ def test_cpu_farm_keeps_ten_for_render(monkeypatch):
     }.get(k, d))
     f = cloud.cpu_farm()
     assert f == {"workers": 55, "render_max": 25, "reserve": 10, "borrow": 15}
-    assert cloud.other_cpu_cap(True) == 30
-    assert cloud.other_cpu_cap(False) == 45
-    # Lip of 8 would leave only 9 idle — refuse so 10 stay free.
-    assert not cloud.allow_cpu_send("lip_gpu", 0, 38, False, 8)
-    assert cloud.allow_cpu_send("mksrt_src", 0, 38, False, 1)
-    assert not cloud.allow_cpu_send("mksrt_src", 0, 45, False, 1)
-    # Render waiting: other work stops at 30; render still uses the reserved boxes.
-    assert not cloud.allow_cpu_send("mksrt_src", 0, 30, True, 1)
-    assert cloud.allow_cpu_send("render", 0, 45, True, 1)
+    # Unused render boxes go to sheet/match/lip. Farm size is the only other-work ceiling.
+    assert cloud.other_cpu_cap(True, 13) == 42
+    assert cloud.other_cpu_cap(False, 0) == 55
+    assert cloud.allow_cpu_send("lip_gpu", 13, 34, True, 8)
+    assert not cloud.allow_cpu_send("lip_gpu", 13, 35, True, 8)
+    assert cloud.allow_cpu_send("mksrt_src", 13, 41, True, 1)
+    assert not cloud.allow_cpu_send("mksrt_src", 13, 42, True, 1)
+    assert cloud.allow_cpu_send("render", 13, 41, True, 1)
+    assert not cloud.allow_cpu_send("render", 25, 0, True, 1)
     assert not cloud.allow_cpu_send("render", 10, 45, True, 1)
     monkeypatch.setattr(cloud, "holds_cpu_machine",
                         lambda step: step in ("lip_gpu", "mksrt_src", "render"))
