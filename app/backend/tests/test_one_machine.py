@@ -143,6 +143,21 @@ def test_a_job_on_a_machine_is_not_killed_at_the_wait_cap(monkeypatch):
     assert calls["n"] >= 4
 
 
+def test_in_progress_fails_when_the_farm_is_empty(monkeypatch):
+    """Ghost 'on a machine': RunPod reports IN_PROGRESS but the farm has 0 workers."""
+    cancelled = []
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_PROGRESS"})
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 6, "running": 0, "throttled": 12}, "jobs": {"inProgress": 0, "inQueue": 0}})
+    cloud._health_memo.clear()
+    monkeypatch.setenv("DUBSTUDIO_EMPTY_FARM_SECONDS", "0")
+    done, failed = cloud.wait(["ghost"], poll=0, timeout=5, stuck_s=45)
+    assert done == {}
+    assert failed == {"ghost": "the rented worker is gone (farm empty)"}
+    assert cancelled == ["ghost"]
+
+
 def test_queued_lip_tickets_are_not_cancelled_while_cpus_are_working(monkeypatch):
     cancelled = []
     monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_QUEUE"})

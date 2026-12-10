@@ -166,6 +166,29 @@ def test_start_next_does_not_wipe_a_queued_open_run_without_resume(tmp_path, mon
     assert db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (parked,))["r"] == 1
 
 
+def test_start_next_creates_a_run_when_resume_is_set_but_there_are_no_jobs(tmp_path, monkeypatch):
+    """KOTU FR 1–8: processing/queued with resume=1 and zero jobs must not occupy a slot forever."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    ghost = _ep(db, sid, tmp_path, 1, "queued")
+    db.update("episodes", ghost, queued=1, resume=1)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    _assets(r, db)
+    started = []
+
+    def fake_create(eid):
+        started.append(eid)
+        db.update("episodes", eid, status="processing", queued=None, resume=None)
+        return 1
+
+    monkeypatch.setattr(r, "create_run", fake_create)
+    r.start_next()
+    assert started == [ghost]
+    assert db.one("SELECT status, resume FROM episodes WHERE id=?", (ghost,))["status"] == "processing"
+
+
 def test_first_process_while_cap_full_starts_a_run_when_a_slot_opens(tmp_path, monkeypatch):
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
     db = DB(tmp_path / "t.db")

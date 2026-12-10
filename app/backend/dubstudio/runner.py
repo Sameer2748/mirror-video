@@ -446,7 +446,8 @@ class Runner:
             nxt = self.db.one("SELECT * FROM episodes WHERE status='queued' ORDER BY queued, id LIMIT 1")
             if not nxt:
                 return
-            if nxt.get("resume") or self._run_still_open(nxt["id"]):
+            # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
+            if self.latest_run(nxt["id"]) and (nxt.get("resume") or self._run_still_open(nxt["id"])):
                 self.db.update("episodes", nxt["id"], status="processing", queued=None, resume=None, updated=now())
                 bus.publish("episode_status", nxt["id"], status="processing")
                 self.wake.set()

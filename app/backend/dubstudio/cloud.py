@@ -471,13 +471,19 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
     `timeout` only applies while the job is still in the RunPod queue. Once a worker has
     picked it up (IN_PROGRESS), wait until it finishes — a render tail can be longer than 2 h.
 
+    If the whole farm reports zero running / in-progress workers while we still think a job
+    is IN_PROGRESS, the worker is gone (throttled to empty). Fail those tickets so the step
+    is sent again instead of sitting on "on a machine" forever.
+
     If RunPod leaves jobs IN_QUEUE while workers are idle, cancel those jobs so the caller
     sends a new id (idle boxes often pick a fresh /run, not the stuck ticket)."""
     done, failed, start = {}, {}, time.time()
     queued_since = {}
     assigned = set()
+    empty_since = None
     if stuck_s is None:
         stuck_s = max(0, envfile.number("DUBSTUDIO_QUEUE_STUCK_SECONDS", 45))
+    empty_farm_s = max(0, envfile.number("DUBSTUDIO_EMPTY_FARM_SECONDS", 90))
     while len(done) + len(failed) < len(job_ids):
         on_machine = waiting = 0
         snap = health_cached(kind)
@@ -519,6 +525,22 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                     queued_since.pop(jid, None)
                     continue
                 waiting += 1
+        w, js = (snap or {}).get("workers") or {}, (snap or {}).get("jobs") or {}
+        farm_empty = int(js.get("inProgress") or 0) == 0 and int(w.get("running") or 0) == 0
+        if assigned and farm_empty:
+            empty_since = now_t if empty_since is None else empty_since
+            if now_t - empty_since >= empty_farm_s:
+                for jid in list(assigned):
+                    if jid in done or jid in failed:
+                        continue
+                    try:
+                        cancel(jid, kind=kind)
+                    except Exception:
+                        pass
+                    failed[jid] = "the rented worker is gone (farm empty)"
+                    assigned.discard(jid)
+        else:
+            empty_since = None
         if on_progress:
             # This step's own jobs. The pool size (how many machines are busy for other episodes) is not this step.
             on_progress(len(done), len(job_ids), {"on_machine": on_machine, "waiting": waiting})
