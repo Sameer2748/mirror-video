@@ -216,22 +216,6 @@ def cpu_send_weight(step, message=""):
     return cpu_job_weight(step)
 
 
-def cpu_farm():
-    """One CPU endpoint: other steps vs render.
-
-    Default ~52–55 workers. Render may use up to render_max. Empty render slots
-    are given to sheet/match/lip so boxes are not left idle while those wait.
-    """
-    workers = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 55)))
-    render_max = max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 25)))
-    reserve = max(0, int(envfile.number("DUBSTUDIO_RENDER_RESERVE", 10)))
-    borrow = max(0, int(envfile.number("DUBSTUDIO_RENDER_BORROW", 15)))
-    render_max = min(render_max, workers)
-    reserve = min(reserve, render_max)
-    borrow = min(borrow, max(0, render_max - reserve))
-    return {"workers": workers, "render_max": render_max, "reserve": reserve, "borrow": borrow}
-
-
 def farm_has_no_workers(snap):
     """True when RunPod health is present and no box is executing a job.
 
@@ -241,69 +225,6 @@ def farm_has_no_workers(snap):
         return False
     w, js = snap.get("workers") or {}, snap.get("jobs") or {}
     return int(js.get("inProgress") or 0) == 0 and int(w.get("running") or 0) == 0
-
-
-def cpu_boxes_in_use(jobs):
-    """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight.
-
-    Website rows that say 'on a machine' are ignored when the farm itself has no
-    running workers — those tickets are 404 / gone and must not block new sends."""
-    snap = None
-    try:
-        snap = health_cached("cpu")
-    except Exception:
-        snap = None
-    ghosts = farm_has_no_workers(snap)
-    render = other = 0
-    for o in jobs or []:
-        if o.get("status") != "running" or not holds_cpu_machine(o.get("step")):
-            continue
-        if ghosts and waiting_on_rented_cpu(o.get("message")):
-            continue
-        w = cpu_job_weight(o.get("step"))
-        if o.get("step") == "render":
-            render += w
-        else:
-            other += w
-    return render, other
-
-
-def render_waiting_ready(jobs, done=("done", "skipped")):
-    """A render is waiting and its needs are not still in this active job list (so they are done)."""
-    by = {}
-    for o in jobs or []:
-        by.setdefault(o.get("episode_id"), {})[o.get("step")] = o.get("status")
-    for o in jobs or []:
-        if o.get("step") != "render" or o.get("status") != "waiting":
-            continue
-        needs = o.get("needs") or []
-        steps = by.get(o.get("episode_id")) or {}
-        if all(n not in steps or steps[n] in done for n in needs):
-            return True
-    return False
-
-
-def other_cpu_cap(render_hungry, render_n=0):
-    """How many non-render CPU boxes may run right now.
-
-    `render_hungry` is kept so callers do not change. Unused render-max boxes
-    are not held empty: other work may use every worker that is not already
-    in a render, up to the farm size.
-    """
-    f = cpu_farm()
-    used_render = max(0, int(render_n or 0))
-    return max(0, f["workers"] - used_render)
-
-
-def allow_cpu_send(step, render_n, other_n, render_hungry, weight=None):
-    """True if starting this step still fits on the farm. Render stays within render_max."""
-    w = int(weight if weight is not None else cpu_job_weight(step))
-    f = cpu_farm()
-    if render_n + other_n + w > f["workers"]:
-        return False
-    if step == "render":
-        return render_n + w <= f["render_max"]
-    return other_n + w <= other_cpu_cap(render_hungry, render_n)
 
 
 # ---------------- the queue ----------------

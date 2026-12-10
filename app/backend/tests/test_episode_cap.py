@@ -401,47 +401,6 @@ def test_unused_render_slots_also_start_sheet_work(tmp_path, monkeypatch):
     assert extra_job in started
 
 
-def test_farm_refuses_a_send_past_worker_count(tmp_path, monkeypatch):
-    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
-    db = DB(tmp_path / "t.db")
-    sid = _show(db, tmp_path)
-    for n in range(54):
-        eid = _ep(db, sid, tmp_path, n, "processing")
-        db.insert("jobs", episode_id=eid, run=1, step="mksrt_src", ord=1, status="running",
-                  needs=[], resource="cpu", message="on a machine")
-    render_ep = _ep(db, sid, tmp_path, 90, "processing")
-    render_job = db.insert("jobs", episode_id=render_ep, run=1, step="render", ord=1, status="waiting",
-                           needs=[], resource="cpu")
-    extra = _ep(db, sid, tmp_path, 91, "processing")
-    db.insert("jobs", episode_id=extra, run=1, step="mksrt_src", ord=1, status="waiting",
-              needs=[], resource="cpu")
-    started = _farm_tick(db, monkeypatch)
-    assert render_job in started
-    assert extra not in {db.one("SELECT episode_id FROM jobs WHERE id=?", (jid,))["episode_id"] for jid in started}
-    assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='mksrt_src'",
-                  (extra,))["status"] == "waiting"
-
-
-def test_lip_is_refused_when_it_would_pass_the_farm(tmp_path, monkeypatch):
-    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
-    db = DB(tmp_path / "t.db")
-    sid = _show(db, tmp_path)
-    for n in range(48):
-        eid = _ep(db, sid, tmp_path, n, "processing")
-        db.insert("jobs", episode_id=eid, run=1, step="mksrt_src", ord=1, status="running",
-                  needs=[], resource="cpu", message="on a machine")
-    lip_ep = _ep(db, sid, tmp_path, 80, "processing")
-    db.insert("jobs", episode_id=lip_ep, run=1, step="lip_gpu", ord=1, status="waiting",
-              needs=[], resource="cpu")
-    whisper_ep = _ep(db, sid, tmp_path, 81, "processing")
-    whisper_job = db.insert("jobs", episode_id=whisper_ep, run=1, step="mksrt_src", ord=1, status="waiting",
-                            needs=[], resource="cpu")
-    started = _farm_tick(db, monkeypatch)
-    assert whisper_job in started
-    assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='lip_gpu'",
-                  (lip_ep,))["status"] == "waiting"
-
-
 def test_story_beat_wait_does_not_eat_pack_slots(tmp_path, monkeypatch):
     """God Seed analyze waiting on story-beat used to start+bounce and fill PACK_AT_ONCE."""
     import json
