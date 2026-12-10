@@ -261,6 +261,35 @@ def test_one_episode_does_not_hold_many_cpu_boxes_at_once(monkeypatch):
     assert cloud.cpu_send_weight("render", "sending the files to a rented machine") == 1
 
 
+def test_cpu_farm_keeps_ten_for_render(monkeypatch):
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 55, "DUBSTUDIO_RENDER_MAX": 25,
+        "DUBSTUDIO_RENDER_RESERVE": 10, "DUBSTUDIO_RENDER_BORROW": 15,
+    }.get(k, d))
+    f = cloud.cpu_farm()
+    assert f == {"workers": 55, "render_max": 25, "reserve": 10, "borrow": 15}
+    assert cloud.other_cpu_cap(True) == 30
+    assert cloud.other_cpu_cap(False) == 45
+    # Lip of 8 would leave only 9 idle — refuse so 10 stay free.
+    assert not cloud.allow_cpu_send("lip_gpu", 0, 38, False, 8)
+    assert cloud.allow_cpu_send("mksrt_src", 0, 38, False, 1)
+    assert not cloud.allow_cpu_send("mksrt_src", 0, 45, False, 1)
+    # Render waiting: other work stops at 30; render still uses the reserved boxes.
+    assert not cloud.allow_cpu_send("mksrt_src", 0, 30, True, 1)
+    assert cloud.allow_cpu_send("render", 0, 45, True, 1)
+    assert not cloud.allow_cpu_send("render", 10, 45, True, 1)
+    monkeypatch.setattr(cloud, "holds_cpu_machine",
+                        lambda step: step in ("lip_gpu", "mksrt_src", "render"))
+    jobs = [
+        {"status": "running", "step": "lip_gpu", "episode_id": 1, "message": "on a machine"},
+        {"status": "running", "step": "mksrt_src", "episode_id": 2, "message": "on a machine"},
+        {"status": "waiting", "step": "render", "episode_id": 3, "needs": ["review"]},
+        {"status": "done", "step": "review", "episode_id": 3},
+    ]
+    assert cloud.cpu_boxes_in_use(jobs) == (0, 9)
+    assert cloud.render_waiting_ready(jobs) is True
+
+
 # ---------------- any step on a rented machine ----------------
 class FakeCfg:
     """The paths of a Mac, so tokenise has something real to swap out."""

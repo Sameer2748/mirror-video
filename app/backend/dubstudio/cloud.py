@@ -216,6 +216,72 @@ def cpu_send_weight(step, message=""):
     return cpu_job_weight(step)
 
 
+def cpu_farm():
+    """One CPU endpoint: other steps vs render, with a render reserve.
+
+    Default 55 workers: 30 for Whisper/lip/sheet, 25 for render. If no render is
+    running or ready, 15 of those 25 may help other steps. 10 stay free for render.
+    A second RunPod endpoint is later; this is only send rules on the current pool.
+    """
+    workers = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 55)))
+    render_max = max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 25)))
+    reserve = max(0, int(envfile.number("DUBSTUDIO_RENDER_RESERVE", 10)))
+    borrow = max(0, int(envfile.number("DUBSTUDIO_RENDER_BORROW", 15)))
+    render_max = min(render_max, workers)
+    reserve = min(reserve, render_max)
+    borrow = min(borrow, max(0, render_max - reserve))
+    return {"workers": workers, "render_max": render_max, "reserve": reserve, "borrow": borrow}
+
+
+def cpu_boxes_in_use(jobs):
+    """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight."""
+    render = other = 0
+    for o in jobs or []:
+        if o.get("status") != "running" or not holds_cpu_machine(o.get("step")):
+            continue
+        w = cpu_job_weight(o.get("step"))
+        if o.get("step") == "render":
+            render += w
+        else:
+            other += w
+    return render, other
+
+
+def render_waiting_ready(jobs, done=("done", "skipped")):
+    """A render is waiting and its needs are not still in this active job list (so they are done)."""
+    by = {}
+    for o in jobs or []:
+        by.setdefault(o.get("episode_id"), {})[o.get("step")] = o.get("status")
+    for o in jobs or []:
+        if o.get("step") != "render" or o.get("status") != "waiting":
+            continue
+        needs = o.get("needs") or []
+        steps = by.get(o.get("episode_id")) or {}
+        if all(n not in steps or steps[n] in done for n in needs):
+            return True
+    return False
+
+
+def other_cpu_cap(render_hungry):
+    """How many non-render CPU boxes may run. Hungry render keeps the 25-box slice."""
+    f = cpu_farm()
+    cap = f["workers"] - f["render_max"]
+    if not render_hungry:
+        cap += f["borrow"]
+    return cap
+
+
+def allow_cpu_send(step, render_n, other_n, render_hungry, weight=None):
+    """True if starting this step still fits the 30/25 split and leaves the 10-reserve."""
+    w = int(weight if weight is not None else cpu_job_weight(step))
+    f = cpu_farm()
+    if render_n + other_n + w > f["workers"]:
+        return False
+    if step == "render":
+        return render_n + w <= f["render_max"]
+    return other_n + w <= other_cpu_cap(render_hungry)
+
+
 # ---------------- the queue ----------------
 def _call(path, body=None, timeout=60, kind="cpu"):
     key = envfile.get("RUNPOD_API_KEY")

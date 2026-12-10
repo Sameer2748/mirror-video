@@ -829,6 +829,8 @@ class Runner:
         cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
                          if o["status"] == "running" and cloud.holds_cpu_machine(o["step"]))
         lip_running = sum(1 for o in jobs if o["status"] == "running" and o["step"] == "lip_gpu")
+        render_n, other_n = cloud.cpu_boxes_in_use(jobs)
+        render_hungry = render_n > 0 or cloud.render_waiting_ready(jobs)
         # How many new CPU visits we pack on this website tick. 12 parallel tars on Render
         # killed the worker thread before it logged (God Seed analyze, TGS ep31). 3 packs
         # still fills the farm; later ticks send the rest once a tar is on the wire.
@@ -917,6 +919,9 @@ class Runner:
                 # 8-piece lip is fast per ep, but N lips × 8 jobs starve render on the same CPU pool.
                 if j["step"] == "lip_gpu" and lip_running >= cloud.lip_episode_budget(slots.get("cpu")):
                     continue
+                box_w = cloud.cpu_job_weight(j["step"])
+                if not cloud.allow_cpu_send(j["step"], render_n, other_n, render_hungry, box_w):
+                    continue
                 weight = cloud.cpu_send_weight(j["step"], j.get("message"))
                 if cloud_load + weight > (slots.get("cpu") or 0):
                     continue
@@ -934,6 +939,11 @@ class Runner:
                 cloud_busy.add(j["episode_id"])
                 cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
                 packing += 1
+                if j["step"] == "render":
+                    render_n += box_w
+                    render_hungry = True
+                else:
+                    other_n += box_w
                 if j["step"] == "lip_gpu":
                     lip_running += 1
             self.cancelled.discard(j["id"])
