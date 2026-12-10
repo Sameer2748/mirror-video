@@ -286,8 +286,15 @@ def test_cpu_farm_keeps_ten_for_render(monkeypatch):
         {"status": "waiting", "step": "render", "episode_id": 3, "needs": ["review"]},
         {"status": "done", "step": "review", "episode_id": 3},
     ]
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 0, "running": 9}, "jobs": {"inProgress": 9, "inQueue": 0}})
+    cloud._health_memo.clear()
     assert cloud.cpu_boxes_in_use(jobs) == (0, 9)
     assert cloud.render_waiting_ready(jobs) is True
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 10, "running": 0}, "jobs": {"inProgress": 0, "inQueue": 0}})
+    cloud._health_memo.clear()
+    assert cloud.cpu_boxes_in_use(jobs) == (0, 0)
 
 
 # ---------------- any step on a rented machine ----------------

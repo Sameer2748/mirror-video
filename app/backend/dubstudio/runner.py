@@ -176,6 +176,7 @@ class Runner:
         self._file_wait_at = {}
         self._retried_producer = set()
         self._job_threads = {}  # job id -> Thread; watchdog only retries when this is dead
+        self._cpu_farm_empty_since = None
 
     # ---------- lifecycle ----------
     def start(self):
@@ -807,6 +808,8 @@ class Runner:
         self.start_next()
         queued = {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='queued'")}
         jobs = self.db.q("SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') ORDER BY episode_id, run, ord")
+        reaped = self._reap_empty_farm_ghosts(jobs)
+        jobs = self.db.q("SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') ORDER BY episode_id, run, ord")
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
             self._episode_status()
@@ -872,6 +875,8 @@ class Runner:
                 continue
             from . import spend_gate as _sg
             if _sg.held():
+                continue
+            if j["id"] in reaped:
                 continue
             # Captions only need the source video, so they would start during matching. On the cut visit
             # they ride with the sheet instead, one machine, after the decisions.
@@ -1071,6 +1076,37 @@ class Runner:
         except Exception:
             pass
 
+    def _reap_empty_farm_ghosts(self, jobs):
+        """Website 'on a machine' rows when RunPod inProgress is 0. wait() only failed those
+        after it had seen IN_PROGRESS; 404 tickets sat until the 2 h cap and still occupied
+        cpu_boxes_in_use. The tick drops them so idle CPUs can take waiting visits."""
+        try:
+            snap = cloud.health_cached("cpu")
+        except Exception:
+            snap = None
+        if not cloud.farm_has_no_workers(snap):
+            self._cpu_farm_empty_since = None
+            return set()
+        now_t = now()
+        if self._cpu_farm_empty_since is None:
+            self._cpu_farm_empty_since = now_t
+        wait_s = max(0, envfile.number("DUBSTUDIO_EMPTY_FARM_SECONDS", 90))
+        if now_t - self._cpu_farm_empty_since < wait_s:
+            return set()
+        reaped = set()
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            msg = j.get("message") or ""
+            if msg in ("starting", "packing files") or "sending the files" in msg or "sending the render" in msg:
+                continue
+            if not cloud.waiting_on_rented_cpu(msg):
+                continue
+            self._set(j, status="waiting", progress=0,
+                      message="the rented worker is gone (farm empty); trying again")
+            reaped.add(j["id"])
+        return reaped
+
     def _worker_thread_dead(self, j):
         """True when a running job has no live thread and has had time to start one."""
         started = j.get("started")
@@ -1134,11 +1170,14 @@ class Runner:
                     f.write("\n(OpenRouter key limit: trying again once)\n")
                 self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
                           message="OpenRouter key limit; trying again once")
-            elif "idle workers ignored the queue" in str(e).lower() and (cur["attempt"] or 0) < 12:
+            elif (("idle workers ignored the queue" in str(e).lower()
+                   or "the rented worker is gone" in str(e).lower()
+                   or "the machine job is gone" in str(e).lower())
+                  and (cur["attempt"] or 0) < 12):
                 with open(j["log_path"], "a") as f:
-                    f.write("\n(idle workers ignored the queue: sending a new machine ticket, not failing the episode)\n")
+                    f.write(f"\n({e}: sending a new machine ticket, not failing the episode)\n")
                 self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
-                          message="idle workers ignored the queue; sending a new ticket")
+                          message="rented machine ticket is gone; sending a new one")
             elif once and self.missing_work_retry(j["step"], e, cur["attempt"]):
                 try:
                     show, ep, _ = self.episode_context(j["episode_id"])

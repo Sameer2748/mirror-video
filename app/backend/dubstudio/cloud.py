@@ -233,11 +233,33 @@ def cpu_farm():
     return {"workers": workers, "render_max": render_max, "reserve": reserve, "borrow": borrow}
 
 
+def farm_has_no_workers(snap):
+    """True when RunPod health is present and no box is executing a job.
+
+    Missing health must not look empty: a failed /health poll would otherwise kill
+    every in-flight visit. Odyssey DE 13–38 sat 'on a machine' with inProgress 0."""
+    if not snap:
+        return False
+    w, js = snap.get("workers") or {}, snap.get("jobs") or {}
+    return int(js.get("inProgress") or 0) == 0 and int(w.get("running") or 0) == 0
+
+
 def cpu_boxes_in_use(jobs):
-    """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight."""
+    """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight.
+
+    Website rows that say 'on a machine' are ignored when the farm itself has no
+    running workers — those tickets are 404 / gone and must not block new sends."""
+    snap = None
+    try:
+        snap = health_cached("cpu")
+    except Exception:
+        snap = None
+    ghosts = farm_has_no_workers(snap)
     render = other = 0
     for o in jobs or []:
         if o.get("status") != "running" or not holds_cpu_machine(o.get("step")):
+            continue
+        if ghosts and waiting_on_rented_cpu(o.get("message")):
             continue
         w = cpu_job_weight(o.get("step"))
         if o.get("step") == "render":
@@ -496,10 +518,14 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                 st = status(jid, kind=kind)
             except urllib.error.HTTPError as ex:
                 # A missing job will never start. Polling it for two hours looks like "on a machine".
-                if getattr(ex, "code", None) == 404:
+                if getattr(ex, "code", None) in (400, 404, 410, 422):
                     failed[jid] = "the machine job is gone"
                 continue
+            except json.JSONDecodeError:
+                continue
             except (urllib.error.URLError, TimeoutError):
+                continue
+            if not st:
                 continue
             state = st.get("status")
             if state == "COMPLETED":
@@ -525,21 +551,21 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                     queued_since.pop(jid, None)
                     continue
                 waiting += 1
-        w, js = (snap or {}).get("workers") or {}, (snap or {}).get("jobs") or {}
-        farm_empty = int(js.get("inProgress") or 0) == 0 and int(w.get("running") or 0) == 0
-        if assigned and farm_empty:
+        farm_empty = farm_has_no_workers(snap)
+        pending = [jid for jid in job_ids if jid not in done and jid not in failed]
+        # Require IN_PROGRESS (`assigned`) used to miss 404/unknown tickets: Odyssey
+        # render tails then sat until the 7200 s wait cap while inProgress stayed 0.
+        if pending and farm_empty:
             empty_since = now_t if empty_since is None else empty_since
             if now_t - empty_since >= empty_farm_s:
-                for jid in list(assigned):
-                    if jid in done or jid in failed:
-                        continue
+                for jid in pending:
                     try:
                         cancel(jid, kind=kind)
                     except Exception:
                         pass
                     failed[jid] = "the rented worker is gone (farm empty)"
                     assigned.discard(jid)
-        else:
+        elif not farm_empty:
             empty_since = None
         if on_progress:
             # This step's own jobs. The pool size (how many machines are busy for other episodes) is not this step.

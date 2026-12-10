@@ -8,7 +8,7 @@ os.environ["MAX_ACTIVE_EPISODES"] = "2"
 
 import threading
 
-from dubstudio.db import DB
+from dubstudio.db import DB, now
 from dubstudio.runner import Runner
 
 
@@ -346,6 +346,10 @@ def test_lip_budget_leaves_cpus_for_render(tmp_path, monkeypatch):
 
 
 def _farm_tick(db, monkeypatch, cpu_slots=55):
+    monkeypatch.setattr("dubstudio.cloud.health", lambda kind="cpu": {
+        "workers": {"idle": 0, "running": 30}, "jobs": {"inProgress": 30, "inQueue": 0}})
+    from dubstudio import cloud
+    cloud._health_memo.clear()
     monkeypatch.setattr("dubstudio.cloud.holds_cpu_machine",
                         lambda step: step in ("lip_gpu", "mksrt_src", "render"))
     monkeypatch.setattr("dubstudio.cloud.stretch", lambda name: False)
@@ -539,3 +543,31 @@ def test_story_beat_gate_frees_the_cap(tmp_path, monkeypatch):
     assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='story_beat'",
                   (gate,))["status"] == "needs_input"
     assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
+def test_tick_reaps_on_a_machine_rows_when_the_farm_is_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.health", lambda kind="cpu": {
+        "workers": {"idle": 10, "running": 0}, "jobs": {"inProgress": 0, "inQueue": 0}})
+    monkeypatch.setattr("dubstudio.runner.envfile.number",
+                        lambda k, d=0: 0 if k == "DUBSTUDIO_EMPTY_FARM_SECONDS" else d)
+    from dubstudio import cloud
+    cloud._health_memo.clear()
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    eid = _ep(db, sid, tmp_path, 13, "processing")
+    jid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", message="render tail: on a machine", started=now())
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._recover_missing_work = lambda: None
+    r._enforce_cap = lambda: None
+    r.start_next = lambda: None
+    r._job_threads[jid] = type("T", (), {"is_alive": lambda self: True})()
+    r._cpu_farm_empty_since = 0
+    r._tick()
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "waiting"
+    assert "farm empty" in row["message"]

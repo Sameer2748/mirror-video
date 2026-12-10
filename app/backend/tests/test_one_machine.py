@@ -143,6 +143,19 @@ def test_a_job_on_a_machine_is_not_killed_at_the_wait_cap(monkeypatch):
     assert calls["n"] >= 4
 
 
+def test_a_404_ticket_is_gone(monkeypatch):
+    def boom(jid, kind="cpu"):
+        raise urllib.error.HTTPError("https://api.runpod.ai/v2/x/status/ghost", 404, "Not Found", None, None)
+
+    monkeypatch.setattr(cloud, "status", boom)
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 8, "running": 1}, "jobs": {"inProgress": 1, "inQueue": 0}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["ghost"], poll=0, timeout=1, stuck_s=45)
+    assert done == {}
+    assert failed == {"ghost": "the machine job is gone"}
+
+
 def test_in_progress_fails_when_the_farm_is_empty(monkeypatch):
     """Ghost 'on a machine': RunPod reports IN_PROGRESS but the farm has 0 workers."""
     cancelled = []
@@ -150,6 +163,21 @@ def test_in_progress_fails_when_the_farm_is_empty(monkeypatch):
     monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
     monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
         "workers": {"idle": 6, "running": 0, "throttled": 12}, "jobs": {"inProgress": 0, "inQueue": 0}})
+    cloud._health_memo.clear()
+    monkeypatch.setenv("DUBSTUDIO_EMPTY_FARM_SECONDS", "0")
+    done, failed = cloud.wait(["ghost"], poll=0, timeout=5, stuck_s=45)
+    assert done == {}
+    assert failed == {"ghost": "the rented worker is gone (farm empty)"}
+    assert cancelled == ["ghost"]
+
+
+def test_unknown_tickets_fail_when_the_farm_is_empty(monkeypatch):
+    """Odyssey DE 13 log: ticket 404, wait never saw IN_PROGRESS, sat until 7200 s."""
+    cancelled = []
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_QUEUE"})
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 10, "running": 0, "throttled": 8}, "jobs": {"inProgress": 0, "inQueue": 0}})
     cloud._health_memo.clear()
     monkeypatch.setenv("DUBSTUDIO_EMPTY_FARM_SECONDS", "0")
     done, failed = cloud.wait(["ghost"], poll=0, timeout=5, stuck_s=45)
