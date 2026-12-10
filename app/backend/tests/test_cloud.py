@@ -242,8 +242,9 @@ def test_one_episode_does_not_hold_many_cpu_boxes_at_once(monkeypatch):
     assert cloud.holds_cpu_machine("proxy")
     assert not cloud.holds_cpu_machine("merged")
     assert not cloud.holds_cpu_machine("decisions")
-    assert cloud.lip_episode_budget(30, 8) == 3
+    assert cloud.lip_episode_budget(30, 8) == 2
     assert cloud.lip_episode_budget(8, 8) == 1
+    assert cloud.lip_episode_budget(55, 8) == 2
     assert cloud.cpu_job_weight("lip_gpu") == 8
     assert cloud.cpu_job_weight("mksrt_src") == 1
     assert cloud.claimed_by_stretch("proxy") is False

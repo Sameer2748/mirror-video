@@ -124,6 +124,25 @@ def test_stuck_queue_is_cancelled_when_workers_are_idle(monkeypatch):
     assert cancelled == ["stuck-job"]
 
 
+def test_a_job_on_a_machine_is_not_killed_at_the_wait_cap(monkeypatch):
+    """EP104 died at 7200 s while the CPU was still encoding. Once assigned, wait until it finishes."""
+    calls = {"n": 0}
+
+    def status(jid, kind="cpu"):
+        calls["n"] += 1
+        if calls["n"] < 4:
+            return {"status": "IN_PROGRESS"}
+        return {"status": "COMPLETED", "output": {}}
+
+    monkeypatch.setattr(cloud, "status", status)
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {"workers": {"idle": 0}, "jobs": {"inQueue": 0}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["tail"], poll=0, timeout=0.01)
+    assert failed == {}
+    assert set(done) == {"tail"}
+    assert calls["n"] >= 4
+
+
 def test_queued_lip_tickets_are_not_cancelled_while_cpus_are_working(monkeypatch):
     cancelled = []
     monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_QUEUE"})

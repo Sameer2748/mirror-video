@@ -274,6 +274,54 @@ def test_from_scratch_cancels_a_queued_leftover_run(tmp_path, monkeypatch):
     assert db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] == "cancelled"
 
 
+def test_lip_budget_leaves_cpus_for_render(tmp_path, monkeypatch):
+    """Two 8-piece lips (16 workers) max; extra lips wait so a render can start."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.holds_cpu_machine",
+                        lambda step: step in ("lip_gpu", "render"))
+    monkeypatch.setattr("dubstudio.cloud.factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr("dubstudio.cloud.chain_wanted", lambda: False)
+    monkeypatch.setattr("dubstudio.cloud.cpu_send_weight",
+                        lambda step, message="": 0 if "on a machine" in (message or "") else (8 if step == "lip_gpu" else 1))
+    monkeypatch.setattr("dubstudio.runner.envfile.number",
+                        lambda k, d=0: 8 if k == "DUBSTUDIO_PACK_AT_ONCE" else d)
+    monkeypatch.setattr("dubstudio.runner.cfg", type("C", (), {"cpu_slots": 24, "gpu_slots": 1})())
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, 10 + n, "processing")
+        db.insert("jobs", episode_id=eid, run=1, step="lip_gpu", ord=1, status="running",
+                  needs=[], resource="cpu", message="7 of 8 pieces: on a machine")
+    waiting_lip = _ep(db, sid, tmp_path, 20, "processing")
+    db.insert("jobs", episode_id=waiting_lip, run=1, step="lip_gpu", ord=1, status="waiting",
+              needs=[], resource="cpu")
+    render_ep = _ep(db, sid, tmp_path, 30, "processing")
+    render_job = db.insert("jobs", episode_id=render_ep, run=1, step="render", ord=1, status="waiting",
+                           needs=[], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._hold_openrouter_hour = lambda: None
+    r._recover_missing_work = lambda: None
+    r._enforce_cap = lambda: None
+    r.start_next = lambda: None
+    r._work_ready_to_start = lambda j: True
+    started = []
+
+    class FakeThread:
+        def __init__(self, target, args, daemon=True, name=None):
+            self.args = args
+        def start(self):
+            started.append(self.args[0])
+
+    monkeypatch.setattr(threading, "Thread", FakeThread)
+    r._tick()
+    assert render_job in started
+    assert db.one("SELECT status FROM jobs WHERE episode_id=? AND step='lip_gpu'",
+                  (waiting_lip,))["status"] == "waiting"
+
+
 def test_story_beat_wait_does_not_eat_pack_slots(tmp_path, monkeypatch):
     """God Seed analyze waiting on story-beat used to start+bounce and fill PACK_AT_ONCE."""
     import json

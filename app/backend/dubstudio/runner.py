@@ -828,6 +828,7 @@ class Runner:
         cloud_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])}
         cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
                          if o["status"] == "running" and cloud.holds_cpu_machine(o["step"]))
+        lip_running = sum(1 for o in jobs if o["status"] == "running" and o["step"] == "lip_gpu")
         # How many new CPU visits we pack on this website tick. 12 parallel tars on Render
         # killed the worker thread before it logged (God Seed analyze, TGS ep31). 3 packs
         # still fills the farm; later ticks send the rest once a tar is on the wire.
@@ -913,6 +914,9 @@ class Runner:
             if cloud.holds_cpu_machine(j["step"]):
                 if j["episode_id"] in cloud_busy:
                     continue
+                # 8-piece lip is fast per ep, but N lips × 8 jobs starve render on the same CPU pool.
+                if j["step"] == "lip_gpu" and lip_running >= cloud.lip_episode_budget(slots.get("cpu")):
+                    continue
                 weight = cloud.cpu_send_weight(j["step"], j.get("message"))
                 if cloud_load + weight > (slots.get("cpu") or 0):
                     continue
@@ -930,6 +934,8 @@ class Runner:
                 cloud_busy.add(j["episode_id"])
                 cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
                 packing += 1
+                if j["step"] == "lip_gpu":
+                    lip_running += 1
             self.cancelled.discard(j["id"])
             self._set(j, status="running", started=now(), progress=0, message="starting")
             th = threading.Thread(target=self._run_job, args=(j["id"],), daemon=True, name=f"job-{j['id']}")

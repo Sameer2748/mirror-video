@@ -180,10 +180,18 @@ def holds_cpu_machine(step):
 
 
 def lip_episode_budget(cpu_slots=None, n_pieces=None):
-    """How many episodes may run the 8-piece lip scan at once. 30 CPUs / 8 pieces = 3, not 10."""
+    """How many episodes may run the 8-piece lip scan at once.
+
+    Keep 8 pieces (one ep ~7 min). Cap concurrent lips at 2 (16 workers) so the other
+    CPUs keep doing Whisper and render. DUBSTUDIO_LIP_MAX_EPISODES=0 uses slots/8 only.
+    """
     slots = int(cpu_slots if cpu_slots is not None else envfile.number("DUBSTUDIO_CPU_SLOTS", 8))
     n = int(n_pieces if n_pieces is not None else pieces())
-    return max(1, slots // max(1, n))
+    by_slots = max(1, slots // max(1, n))
+    cap = int(envfile.number("DUBSTUDIO_LIP_MAX_EPISODES", 2))
+    if cap <= 0:
+        return by_slots
+    return max(1, min(by_slots, cap))
 
 
 def cpu_job_weight(step):
@@ -221,8 +229,16 @@ def _call(path, body=None, timeout=60, kind="cpu"):
     return json.load(urllib.request.urlopen(r, timeout=timeout))
 
 
+# Once a worker has the job, RunPod must not kill it at the old 2 h endpoint cap.
+_RUN_EXEC_MS = 6 * 3600 * 1000
+_RUN_TTL_MS = 8 * 3600 * 1000
+
+
 def submit(job_input, kind="cpu"):
-    return _call("/run", {"input": job_input}, kind=kind)["id"]
+    return _call("/run", {
+        "input": job_input,
+        "policy": {"executionTimeout": _RUN_EXEC_MS, "ttl": _RUN_TTL_MS},
+    }, kind=kind)["id"]
 
 
 def status(job_id, kind="cpu"):
@@ -386,18 +402,17 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
     A rented machine can be slow or taken away mid-job, so a failure is reported, not raised: the caller decides
     what to send again. The pieces that finished are kept.
 
+    `timeout` only applies while the job is still in the RunPod queue. Once a worker has
+    picked it up (IN_PROGRESS), wait until it finishes — a render tail can be longer than 2 h.
+
     If RunPod leaves jobs IN_QUEUE while workers are idle, cancel those jobs so the caller
     sends a new id (idle boxes often pick a fresh /run, not the stuck ticket)."""
     done, failed, start = {}, {}, time.time()
     queued_since = {}
+    assigned = set()
     if stuck_s is None:
         stuck_s = max(0, envfile.number("DUBSTUDIO_QUEUE_STUCK_SECONDS", 45))
     while len(done) + len(failed) < len(job_ids):
-        if time.time() - start > timeout:
-            for jid in job_ids:
-                if jid not in done and jid not in failed:
-                    failed[jid] = f"still running after {timeout} s"
-            break
         on_machine = waiting = 0
         snap = health_cached(kind)
         ignore = idle_ignoring_queue(kind, snap=snap)
@@ -417,12 +432,15 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
             state = st.get("status")
             if state == "COMPLETED":
                 queued_since.pop(jid, None)
+                assigned.discard(jid)
                 done[jid] = st
             elif state in ("FAILED", "CANCELLED", "TIMED_OUT"):
                 queued_since.pop(jid, None)
+                assigned.discard(jid)
                 failed[jid] = str(st.get("error") or st.get("output") or state)[:300]
             elif state == "IN_PROGRESS":
                 queued_since.pop(jid, None)
+                assigned.add(jid)
                 on_machine += 1
             elif state == "IN_QUEUE":
                 queued_since.setdefault(jid, now_t)
@@ -438,8 +456,15 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
         if on_progress:
             # This step's own jobs. The pool size (how many machines are busy for other episodes) is not this step.
             on_progress(len(done), len(job_ids), {"on_machine": on_machine, "waiting": waiting})
-        if len(done) + len(failed) < len(job_ids):
-            time.sleep(poll)
+        if len(done) + len(failed) >= len(job_ids):
+            break
+        if time.time() - start > timeout:
+            for jid in job_ids:
+                if jid not in done and jid not in failed and jid not in assigned:
+                    failed[jid] = f"still running after {timeout} s"
+            if len(done) + len(failed) >= len(job_ids):
+                break
+        time.sleep(poll)
     return done, failed
 
 
