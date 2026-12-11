@@ -69,8 +69,11 @@ function AiBadge() {
   return <span className="spend-badges">{chips}</span>;
 }
 
+const HOUR_CAP_BANNER_MS = 3 * 60 * 1000;
+
 function HourCapBanner() {
   const [s, setS] = useState<AiStatus | null>(null);
+  const [hide, setHide] = useState(false);
   useEffect(() => {
     const load = () => api.get<AiStatus>("/api/ai/status").then(setS).catch(() => setS(null));
     load();
@@ -78,7 +81,22 @@ function HourCapBanner() {
     return () => clearInterval(t);
   }, []);
   const cap = s?.hour_cap;
-  if (!cap?.hold || !cap.message) return null;
+  const key = cap?.hold ? (cap.reason || cap.message || "hold") : "";
+  useEffect(() => {
+    if (!key) { setHide(false); return; }
+    const sk = `hour-cap-shown:${key}`;
+    let started = Number(sessionStorage.getItem(sk) || 0);
+    if (!started) {
+      started = Date.now();
+      sessionStorage.setItem(sk, String(started));
+    }
+    const left = HOUR_CAP_BANNER_MS - (Date.now() - started);
+    if (left <= 0) { setHide(true); return; }
+    setHide(false);
+    const t = setTimeout(() => setHide(true), left);
+    return () => clearTimeout(t);
+  }, [key]);
+  if (!cap?.hold || !cap.message || hide) return null;
   return <div className="error hour-cap-banner">{cap.message}</div>;
 }
 

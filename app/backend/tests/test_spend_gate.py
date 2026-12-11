@@ -140,7 +140,7 @@ def test_chat_is_blocked_when_the_hour_cap_holds(tmp_path, monkeypatch):
     sg.refresh(db=None, now=t0, spend=0)
     sg.refresh(db=None, now=t0 + 10, spend=200)
     monkeypatch.setattr(ai, "_req", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no OpenRouter call")))
-    with pytest.raises(RuntimeError, match="Sameer"):
+    with pytest.raises(RuntimeError, match="hour cap"):
         ai.chat("hello")
 
 
@@ -155,6 +155,31 @@ def test_chat_runs_when_under_cap(tmp_path, monkeypatch):
     })
     text, _ = ai.chat("hello")
     assert text == "ok"
+
+
+def test_banner_message_clears_after_three_minutes_but_hold_stays(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    t0 = 1_700_000_000
+    sg.refresh(db=None, now=t0, spend=0)
+    st = sg.refresh(db=None, now=t0 + 10, spend=200)
+    assert st["hold"] is True
+    assert "Sameer" in (st["message"] or "")
+    later = sg.status(now=t0 + 10 + 181)
+    assert later["hold"] is True
+    assert later["message"] is None
+
+
+def test_existing_hold_without_hold_since_does_not_keep_the_banner(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    t0 = 1_700_000_000
+    sg.refresh(db=None, now=t0, spend=0)
+    sg.refresh(db=None, now=t0 + 10, spend=200)
+    d = sg._load()
+    d["hold_since"] = None
+    sg._save(d)
+    st = sg.refresh(db=None, now=t0 + 20, spend=200)
+    assert st["hold"] is True
+    assert st["message"] is None
 
 
 def test_ai_gate_stops_when_hour_cap_is_held(tmp_path, monkeypatch):

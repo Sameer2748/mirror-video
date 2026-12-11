@@ -10,6 +10,7 @@ from . import envfile
 from .config import ROOT
 
 HOUR = 3600
+BANNER_SECS = 180  # red bar hides after 3 minutes; factory stay held
 DEFAULT_USD = 150.0
 DEFAULT_EPS = 40
 HOLD_JOB_MSG = "paused: OpenRouter hour cap — Sameer, check spend before Retry"
@@ -35,6 +36,7 @@ def _load():
         if isinstance(d, dict):
             d.setdefault("samples", [])
             d.setdefault("hold", False)
+            d.setdefault("hold_since", None)
             d.setdefault("reason", None)
             d.setdefault("message", None)
             d.setdefault("hour_usd", 0.0)
@@ -42,7 +44,7 @@ def _load():
             return d
     except (OSError, ValueError):
         pass
-    return {"samples": [], "hold": False, "reason": None, "message": None, "hour_usd": 0.0, "hour_eps": 0}
+    return {"samples": [], "hold": False, "hold_since": None, "reason": None, "message": None, "hour_usd": 0.0, "hour_eps": 0}
 
 
 def _save(d):
@@ -57,7 +59,17 @@ def held():
     return bool(_load().get("hold"))
 
 
-def status():
+def _banner_message(d, now=None):
+    now = time.time() if now is None else now
+    if not d.get("hold"):
+        return None
+    hs = d.get("hold_since")
+    if hs is None or now - float(hs) >= BANNER_SECS:
+        return None
+    return d.get("message") or None
+
+
+def status(now=None):
     d = _load()
     return {
         "hold": bool(d.get("hold")),
@@ -66,7 +78,7 @@ def status():
         "usd_cap": usd_cap(),
         "eps_cap": eps_cap(),
         "reason": d.get("reason"),
-        "message": d.get("message") or None,
+        "message": _banner_message(d, now),
     }
 
 
@@ -133,9 +145,17 @@ def refresh(db=None, now=None, spend=None):
     elif hour_eps > eps_cap():
         why = f"{hour_eps} episodes in an hour"
     hold = bool(why)
-    d.update(samples=samples[-200:], hold=hold, reason=why,
+    was = bool(d.get("hold"))
+    if hold and not was:
+        hold_since = now
+    elif hold:
+        # already on hold with no start time (live state before this field): don't keep the bar up
+        hold_since = d.get("hold_since") if d.get("hold_since") is not None else now - BANNER_SECS
+    else:
+        hold_since = None
+    d.update(samples=samples[-200:], hold=hold, hold_since=hold_since, reason=why,
              hour_usd=round(hour_usd, 2), hour_eps=hour_eps,
              message=_message(hour_usd, hour_eps, why) if hold else None,
              at=now)
     _save(d)
-    return status()
+    return status(now=now)
