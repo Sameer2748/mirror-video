@@ -52,6 +52,7 @@ def test_hold_clears_when_the_hour_rolls_off(tmp_path, monkeypatch):
 
 def test_forty_one_done_episodes_in_an_hour_trips(tmp_path, monkeypatch):
     monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("DUBSTUDIO_EPS_PER_HOUR", "40")
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
     db = DB(tmp_path / "t.db")
     sid = _show(db, tmp_path)
@@ -99,8 +100,23 @@ def test_exactly_150_dollars_does_not_hold_but_a_cent_over_does(tmp_path, monkey
     assert st["hold"] is True
 
 
+def test_seventy_done_episodes_is_under_the_live_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    now = 1_700_000_000
+    for n in range(70):
+        _ep(db, sid, tmp_path, n + 1, "done", updated=now - 100)
+    st = sg.refresh(db, now=now, spend=10)
+    assert st["hold"] is False
+    assert st["hour_eps"] == 70
+    assert st["eps_cap"] == 70
+
+
 def test_forty_done_episodes_is_under_cap(tmp_path, monkeypatch):
     monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("DUBSTUDIO_EPS_PER_HOUR", "40")
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
     db = DB(tmp_path / "t.db")
     sid = _show(db, tmp_path)

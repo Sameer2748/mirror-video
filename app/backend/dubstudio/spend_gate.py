@@ -12,7 +12,7 @@ from .config import ROOT
 HOUR = 3600
 BANNER_SECS = 180  # red bar hides after 3 minutes; factory stay held
 DEFAULT_USD = 150.0
-DEFAULT_EPS = 40
+DEFAULT_EPS = 70
 HOLD_JOB_MSG = "paused: OpenRouter hour cap — Sameer, check spend before Retry"
 
 
