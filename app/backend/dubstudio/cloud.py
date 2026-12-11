@@ -182,8 +182,8 @@ def holds_cpu_machine(step):
 def lip_episode_budget(cpu_slots=None, n_pieces=None):
     """How many episodes may run the 8-piece lip scan at once.
 
-    Keep 8 pieces (one ep ~7 min). Cap concurrent lips at 2 (16 workers) so the other
-    CPUs keep doing Whisper and render. DUBSTUDIO_LIP_MAX_EPISODES=0 uses slots/8 only.
+    DUBSTUDIO_LIP_MAX_EPISODES is the cap (live is 5). 0 uses cpu_slots/8 only.
+    Do not clamp the env cap by slots/8 — that kept LIP_MAX=5 at 3 when slots were 30.
     """
     slots = int(cpu_slots if cpu_slots is not None else envfile.number("DUBSTUDIO_CPU_SLOTS", 8))
     n = int(n_pieces if n_pieces is not None else pieces())
@@ -191,7 +191,7 @@ def lip_episode_budget(cpu_slots=None, n_pieces=None):
     cap = int(envfile.number("DUBSTUDIO_LIP_MAX_EPISODES", 2))
     if cap <= 0:
         return by_slots
-    return max(1, min(by_slots, cap))
+    return max(1, cap)
 
 
 def cpu_job_weight(step):
@@ -214,6 +214,96 @@ def cpu_send_weight(step, message=""):
     if waiting_on_rented_cpu(message):
         return 0
     return cpu_job_weight(step)
+
+
+def cpu_farm():
+    """One CPU endpoint: other steps vs render, with a render reserve.
+
+    Borrow of the render slice is allowed only when no render is packing or on a box.
+    A waiting/ready render must not hold those boxes empty.
+    """
+    workers = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 55)))
+    render_max = max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 25)))
+    reserve = max(0, int(envfile.number("DUBSTUDIO_RENDER_RESERVE", 10)))
+    borrow = max(0, int(envfile.number("DUBSTUDIO_RENDER_BORROW", 15)))
+    render_max = min(render_max, workers)
+    reserve = min(reserve, render_max)
+    borrow = min(borrow, max(0, render_max - reserve))
+    return {"workers": workers, "render_max": render_max, "reserve": reserve, "borrow": borrow}
+
+
+def cpu_boxes_in_use(jobs):
+    """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight."""
+    snap = None
+    try:
+        snap = health_cached("cpu")
+    except Exception:
+        snap = None
+    ghosts = farm_has_no_workers(snap)
+    render = other = 0
+    for o in jobs or []:
+        if o.get("status") != "running" or not holds_cpu_machine(o.get("step")):
+            continue
+        if ghosts and waiting_on_rented_cpu(o.get("message")):
+            continue
+        w = cpu_job_weight(o.get("step"))
+        if o.get("step") == "render":
+            render += w
+        else:
+            other += w
+    return render, other
+
+
+def render_waiting_ready(jobs, done=("done", "skipped")):
+    """A render is waiting and its needs are done. Does not make the farm hungry by itself."""
+    by = {}
+    for o in jobs or []:
+        by.setdefault(o.get("episode_id"), {})[o.get("step")] = o.get("status")
+    for o in jobs or []:
+        if o.get("step") != "render" or o.get("status") != "waiting":
+            continue
+        needs = o.get("needs") or []
+        steps = by.get(o.get("episode_id")) or {}
+        if all(n not in steps or steps[n] in done for n in needs):
+            return True
+    return False
+
+
+def render_occupying(jobs):
+    """True when a render is packing or already on a rented box.
+
+    'waiting for a free machine' and a ready-but-unsent render are not hungry.
+    """
+    for o in jobs or []:
+        if o.get("status") != "running" or o.get("step") != "render":
+            continue
+        msg = o.get("message") or ""
+        low = msg.lower()
+        if msg in ("starting", "packing files") or "sending the files" in low:
+            return True
+        if "on a machine" in low or "on one rented" in low:
+            return True
+    return False
+
+
+def other_cpu_cap(render_hungry):
+    """How many non-render CPU boxes may run. Hungry render keeps the render_max slice."""
+    f = cpu_farm()
+    cap = f["workers"] - f["render_max"]
+    if not render_hungry:
+        cap += f["borrow"]
+    return cap
+
+
+def allow_cpu_send(step, render_n, other_n, render_hungry, weight=None):
+    """True if starting this step still fits the farm split."""
+    w = int(weight if weight is not None else cpu_job_weight(step))
+    f = cpu_farm()
+    if render_n + other_n + w > f["workers"]:
+        return False
+    if step == "render":
+        return render_n + w <= f["render_max"]
+    return other_n + w <= other_cpu_cap(render_hungry)
 
 
 def farm_has_no_workers(snap):

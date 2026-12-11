@@ -423,6 +423,65 @@ class Runner:
         for i, r in enumerate(overflow):
             self._park(r["id"], queued_at=front + i * 0.001)
 
+    def _next_queued(self, skipped=None):
+        skipped = skipped or set()
+        for row in self.db.q("SELECT * FROM episodes WHERE status='queued' ORDER BY queued, id"):
+            if row["id"] not in skipped:
+                return row
+        return None
+
+    def _lip_budget_full(self):
+        budget = cloud.lip_episode_budget(getattr(cfg, "cpu_slots", 8))
+        running = int((self.db.one(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status='running' AND step='lip_gpu'") or {}).get("n") or 0)
+        waiting = 0
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            if self._lip_only_episode(row["id"]):
+                waiting += 1
+        return running + waiting >= budget
+
+    def _deps_ready(self, job, by_status):
+        for step in job.get("needs") or []:
+            st = by_status.get(step)
+            if st not in DONE:
+                return False
+        return True
+
+    def _lip_only_episode(self, ep_id):
+        """True when this episode has no running job and the next CPU visit is lip scan."""
+        run = self.latest_run(ep_id)
+        if not run:
+            return False
+        jobs = self.db.q("SELECT step, status, needs FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
+        if any(j["status"] == "running" for j in jobs):
+            return False
+        by = {j["step"]: j["status"] for j in jobs}
+        for j in jobs:
+            if j["status"] != "waiting" or not cloud.holds_cpu_machine(j["step"]):
+                continue
+            if not self._deps_ready(j, by):
+                continue
+            return j["step"] == "lip_gpu"
+        return False
+
+    def _yield_lip_waiters(self):
+        """Park extra lip-only Working episodes so idle CPUs can take sheet/match from the line."""
+        budget = cloud.lip_episode_budget(getattr(cfg, "cpu_slots", 8))
+        lip_running = int((self.db.one(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status='running' AND step='lip_gpu'") or {}).get("n") or 0)
+        keep = max(0, budget - lip_running)
+        waiters = []
+        for row in self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id"):
+            if self._lip_only_episode(row["id"]):
+                waiters.append(row)
+        extra = waiters[keep:]
+        if not extra:
+            return
+        ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
+        front = (ahead["q"] - len(extra) * 0.001) if ahead and ahead.get("q") is not None else now()
+        for i, r in enumerate(extra):
+            self._park(r["id"], queued_at=front + i * 0.001)
+
     def _run_still_open(self, ep_id):
         """True when the latest run still has a step to do (waiting / running / needs a person).
 
@@ -443,10 +502,14 @@ class Runner:
         from . import spend_gate
         if spend_gate.held():
             return
+        skipped = set()
         while len(self.active_episodes()) < self.max_active():
-            nxt = self.db.one("SELECT * FROM episodes WHERE status='queued' ORDER BY queued, id LIMIT 1")
+            nxt = self._next_queued(skipped)
             if not nxt:
                 return
+            if self._lip_budget_full() and self._lip_only_episode(nxt["id"]):
+                skipped.add(nxt["id"])
+                continue
             # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
             if self.latest_run(nxt["id"]) and (nxt.get("resume") or self._run_still_open(nxt["id"])):
                 self.db.update("episodes", nxt["id"], status="processing", queued=None, resume=None, updated=now())
@@ -803,6 +866,9 @@ class Runner:
         self._hold_openrouter_hour()
         self._recover_missing_work()
         self._enforce_cap()
+        # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
+        # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
+        self._yield_lip_waiters()
         # Queued episodes with no waiting jobs (from_scratch, or a cancelled leftover) never
         # entered this tick. Fill free slots so idle factory boxes are used.
         self.start_next()
@@ -833,6 +899,8 @@ class Runner:
         cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
                          if o["status"] == "running" and cloud.holds_cpu_machine(o["step"]))
         lip_running = sum(1 for o in jobs if o["status"] == "running" and o["step"] == "lip_gpu")
+        render_n, other_n = cloud.cpu_boxes_in_use(jobs)
+        render_hungry = cloud.render_occupying(jobs)
         # How many new CPU visits we pack on this website tick. 12 parallel tars on Render
         # killed the worker thread before it logged (God Seed analyze, TGS ep31). 3 packs
         # still fills the farm; later ticks send the rest once a tar is on the wire.
@@ -923,6 +991,9 @@ class Runner:
                 # 8-piece lip is fast per ep, but N lips × 8 jobs starve render on the same CPU pool.
                 if j["step"] == "lip_gpu" and lip_running >= cloud.lip_episode_budget(slots.get("cpu")):
                     continue
+                box_w = cloud.cpu_job_weight(j["step"])
+                if not cloud.allow_cpu_send(j["step"], render_n, other_n, render_hungry, box_w):
+                    continue
                 weight = cloud.cpu_send_weight(j["step"], j.get("message"))
                 if cloud_load + weight > (slots.get("cpu") or 0):
                     continue
@@ -940,6 +1011,11 @@ class Runner:
                 cloud_busy.add(j["episode_id"])
                 cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
                 packing += 1
+                if j["step"] == "render":
+                    render_n += box_w
+                    render_hungry = True
+                else:
+                    other_n += box_w
                 if j["step"] == "lip_gpu":
                     lip_running += 1
             self.cancelled.discard(j["id"])

@@ -243,7 +243,7 @@ def test_one_episode_does_not_hold_many_cpu_boxes_at_once(monkeypatch):
     assert not cloud.holds_cpu_machine("merged")
     assert not cloud.holds_cpu_machine("decisions")
     assert cloud.lip_episode_budget(30, 8) == 2
-    assert cloud.lip_episode_budget(8, 8) == 1
+    assert cloud.lip_episode_budget(8, 8) == 2
     assert cloud.lip_episode_budget(55, 8) == 2
     assert cloud.cpu_job_weight("lip_gpu") == 8
     assert cloud.cpu_job_weight("mksrt_src") == 1
@@ -257,6 +257,37 @@ def test_one_episode_does_not_hold_many_cpu_boxes_at_once(monkeypatch):
     assert cloud.cpu_send_weight("lip_gpu", "starting") == 8
     assert cloud.cpu_send_weight("lip_gpu", "0 of 8 pieces: waiting for a free machine") == 0
     assert cloud.cpu_send_weight("lip_gpu", "7 of 8 pieces: on a machine") == 0
+
+
+def test_lip_max_is_not_clamped_by_slots(monkeypatch):
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_SLOTS": 30, "DUBSTUDIO_LIP_MAX_EPISODES": 5,
+    }.get(k, d))
+    assert cloud.lip_episode_budget(30, 8) == 5
+
+
+def test_render_hungry_only_when_packing_or_on_a_machine(monkeypatch):
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 52, "DUBSTUDIO_RENDER_MAX": 25,
+        "DUBSTUDIO_RENDER_RESERVE": 0, "DUBSTUDIO_RENDER_BORROW": 25,
+    }.get(k, d))
+    assert cloud.other_cpu_cap(False) == 52
+    assert cloud.other_cpu_cap(True) == 27
+    waiting = [
+        {"status": "waiting", "step": "render", "episode_id": 3, "needs": ["review"]},
+        {"status": "done", "step": "review", "episode_id": 3},
+    ]
+    assert cloud.render_waiting_ready(waiting) is True
+    assert cloud.render_occupying(waiting) is False
+    packing = [{"status": "running", "step": "render", "episode_id": 1, "message": "sending the files to a rented machine"}]
+    assert cloud.render_occupying(packing) is True
+    on_box = [{"status": "running", "step": "render", "episode_id": 1, "message": "render tail: on a machine"}]
+    assert cloud.render_occupying(on_box) is True
+    queued = [{"status": "running", "step": "render", "episode_id": 1, "message": "waiting for a free machine"}]
+    assert cloud.render_occupying(queued) is False
+    assert cloud.allow_cpu_send("lip_gpu", 0, 16, False, 8)
+    assert cloud.allow_cpu_send("lip_gpu", 0, 16, True, 8)
+    assert not cloud.allow_cpu_send("lip_gpu", 0, 24, True, 8)
     assert cloud.cpu_send_weight("render", "render tail: on a machine") == 0
     assert cloud.cpu_send_weight("render", "sending the files to a rented machine") == 1
 

@@ -530,3 +530,43 @@ def test_tick_reaps_on_a_machine_rows_when_the_farm_is_empty(tmp_path, monkeypat
     row = db.one("SELECT status, message FROM jobs WHERE id=?", (jid,))
     assert row["status"] == "waiting"
     assert "farm empty" in row["message"]
+
+
+def test_yield_parks_extra_lip_waiters(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 8, "DUBSTUDIO_LIP_MAX_EPISODES": 2, "CLOUD_PIECES": 8,
+        "DUBSTUDIO_CPU_SLOTS": 30,
+    }.get(k, d))
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "DUBSTUDIO_LIP_MAX_EPISODES": 2, "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_SLOTS": 30,
+    }.get(k, d))
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    running = _ep(db, sid, tmp_path, 1, "processing")
+    db.insert("jobs", episode_id=running, run=1, step="ingest", ord=1, status="done", needs=[], resource="none")
+    db.insert("jobs", episode_id=running, run=1, step="lip_gpu", ord=2, status="running",
+              needs=["ingest"], resource="none", message="on a machine")
+    waiters = []
+    for n in range(2, 6):
+        eid = _ep(db, sid, tmp_path, n, "processing")
+        db.insert("jobs", episode_id=eid, run=1, step="ingest", ord=1, status="done", needs=[], resource="none")
+        db.insert("jobs", episode_id=eid, run=1, step="lip_gpu", ord=2, status="waiting",
+                  needs=["ingest"], resource="none")
+        waiters.append(eid)
+    match = _ep(db, sid, tmp_path, 90, "queued")
+    db.insert("jobs", episode_id=match, run=1, step="mksrt_src", ord=1, status="waiting",
+              needs=[], resource="cpu")
+    db.update("episodes", match, queued=100, resume=1)
+    monkeypatch.setattr(Runner, "max_active", staticmethod(lambda: 8))
+    r = Runner(db)
+    r._yield_lip_waiters()
+    still = [row["id"] for row in db.q(
+        "SELECT id FROM episodes WHERE status='processing' ORDER BY number")]
+    assert running in still
+    assert still.count(waiters[0]) == 1
+    parked = [w for w in waiters if db.one("SELECT status FROM episodes WHERE id=?", (w,))["status"] == "queued"]
+    assert len(parked) == 3
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (match,))["status"] == "processing"
