@@ -72,6 +72,7 @@ def test_render_past_the_cap_is_queued(tmp_path, monkeypatch):
     render_id = _job(db, third, "render", "cancelled", 2, ["review"])
     r = Runner(db)
     r._keep_awake = lambda on: None
+    r._insert_missing_plan_jobs = lambda *a, **k: []
     steps = r.rerun_from(third, "render")
     assert steps[0] == "render"
     row = db.one("SELECT status, resume FROM episodes WHERE id=?", (third,))
@@ -97,7 +98,7 @@ def test_a_queued_episode_is_not_started(tmp_path, monkeypatch):
     started = []
 
     class FakeThread:
-        def __init__(self, target, args, daemon=True):
+        def __init__(self, target, args, daemon=True, name=None):
             self.args = args
         def start(self):
             started.append(self.args[0])
@@ -570,3 +571,67 @@ def test_yield_parks_extra_lip_waiters(tmp_path, monkeypatch):
     assert len(parked) == 3
     r.start_next()
     assert db.one("SELECT status FROM episodes WHERE id=?", (match,))["status"] == "processing"
+
+
+def test_tick_starts_fetch_on_processing_and_ignores_review_leftovers(tmp_path, monkeypatch):
+    """HIH 4-34: Processing fetch never started because _tick scanned hundreds of review waiting jobs."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.holds_cpu_machine", lambda step: False)
+    monkeypatch.setattr("dubstudio.cloud.factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr("dubstudio.cloud.chain_wanted", lambda: False)
+    monkeypatch.setattr("dubstudio.cloud.stretch", lambda name: False)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    live = _ep(db, sid, tmp_path, 4, "processing")
+    fetch_id = db.insert("jobs", episode_id=live, run=1, step="fetch", ord=0, status="waiting",
+                         needs=[], resource="none")
+    parked = _ep(db, sid, tmp_path, 90, "review")
+    leftover = db.insert("jobs", episode_id=parked, run=1, step="render", ord=2, status="waiting",
+                         needs=["review"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._hold_openrouter_hour = lambda: None
+    r._recover_missing_work = lambda: None
+    r._enforce_cap = lambda: None
+    r._yield_lip_waiters = lambda: None
+    r.start_next = lambda: None
+    r._work_ready_to_start = lambda j: True
+    started = []
+
+    class FakeThread:
+        def __init__(self, target, args, daemon=True, name=None):
+            self.args = args
+        def start(self):
+            started.append(self.args[0])
+
+    monkeypatch.setattr(threading, "Thread", FakeThread)
+    r._tick()
+    assert fetch_id in started
+    assert leftover not in started
+    assert db.one("SELECT status FROM jobs WHERE id=?", (leftover,))["status"] == "waiting"
+
+
+def test_start_next_creates_at_most_one_from_scratch_run_per_call(tmp_path, monkeypatch):
+    """Filling 30 from-scratch HIH eps in one start_next blocked fetch on every Processing row."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    a = _ep(db, sid, tmp_path, 4, "queued")
+    b = _ep(db, sid, tmp_path, 5, "queued")
+    db.update("episodes", a, queued=1.0, resume=None)
+    db.update("episodes", b, queued=2.0, resume=None)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    made = []
+
+    def fake_create(eid):
+        made.append(eid)
+        db.update("episodes", eid, status="processing", queued=None, resume=None)
+
+    r.create_run = fake_create
+    r.start_next()
+    assert made == [a]
+    assert db.one("SELECT status FROM episodes WHERE id=?", (a,))["status"] == "processing"
+    assert db.one("SELECT status FROM episodes WHERE id=?", (b,))["status"] == "queued"

@@ -519,13 +519,15 @@ def _status_log(st):
     return str(out or "")
 
 
-def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=None, finished=None):
+def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=None, finished=None,
+         progress_stuck_s=None):
     """Wait for every job. -> ({job id: status}, [failed job ids with their reason]).
     A rented machine can be slow or taken away mid-job, so a failure is reported, not raised: the caller decides
     what to send again. The pieces that finished are kept.
 
     `timeout` only applies while the job is still in the RunPod queue. Once a worker has
-    picked it up (IN_PROGRESS), wait until it finishes — a render tail can be longer than 2 h.
+    picked it up (IN_PROGRESS), wait until it finishes — a render tail can be longer than 2 h
+    unless `progress_stuck_s` is set (lip pieces: resend a hung share, keep the rest).
 
     If the whole farm reports zero running / in-progress workers while we still think a job
     is IN_PROGRESS, the worker is gone (throttled to empty). Fail those tickets so the step
@@ -535,6 +537,7 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
     sends a new id (idle boxes often pick a fresh /run, not the stuck ticket)."""
     done, failed, start = {}, {}, time.time()
     queued_since = {}
+    progress_since = {}
     assigned = set()
     empty_since = None
     if stuck_s is None:
@@ -564,14 +567,17 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
             state = st.get("status")
             if state == "COMPLETED":
                 queued_since.pop(jid, None)
+                progress_since.pop(jid, None)
                 assigned.discard(jid)
                 done[jid] = st
             elif state in ("FAILED", "CANCELLED", "TIMED_OUT"):
                 queued_since.pop(jid, None)
+                progress_since.pop(jid, None)
                 assigned.discard(jid)
                 failed[jid] = str(st.get("error") or st.get("output") or state)[:300]
             elif state == "IN_PROGRESS":
                 queued_since.pop(jid, None)
+                progress_since.setdefault(jid, now_t)
                 assigned.add(jid)
                 if callable(finished) and finished(st):
                     try:
@@ -581,6 +587,16 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                     done[jid] = st
                     assigned.discard(jid)
                     queued_since.pop(jid, None)
+                    progress_since.pop(jid, None)
+                    continue
+                if progress_stuck_s is not None and now_t - progress_since[jid] >= progress_stuck_s:
+                    try:
+                        cancel(jid, kind=kind)
+                    except Exception:
+                        pass
+                    failed[jid] = f"on a machine with no finish after {int(progress_stuck_s)} s"
+                    progress_since.pop(jid, None)
+                    assigned.discard(jid)
                     continue
                 on_machine += 1
             elif state == "IN_QUEUE":
@@ -764,7 +780,8 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
             jobs[jid] = (i, mine, ok)
         # Lip pieces often sit IN_QUEUE longer than 45s while other CPU jobs run. Do not
         # cancel them as 'idle ignore' mid-scan — that is what failed KOTU 44–50.
-        done, failed = wait(list(jobs), on_progress=on_progress, stuck_s=600)
+        done, failed = wait(list(jobs), on_progress=on_progress, stuck_s=600,
+                            progress_stuck_s=900)
         for jid, st in done.items():
             i, mine, ok = jobs[jid]
             worker_s += st.get("executionTime", 0) / 1000

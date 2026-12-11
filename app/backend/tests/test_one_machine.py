@@ -124,6 +124,19 @@ def test_stuck_queue_is_cancelled_when_workers_are_idle(monkeypatch):
     assert cancelled == ["stuck-job"]
 
 
+def test_a_hung_lip_piece_is_resent_after_progress_stuck(monkeypatch):
+    """Odyssey 90 sat on 7/8 IN_PROGRESS forever. Lip wait must fail that share so it is sent again."""
+    cancelled = []
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_PROGRESS"})
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {"workers": {"idle": 0}, "jobs": {"inQueue": 0}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["lip-hung"], poll=0, timeout=5, stuck_s=45, progress_stuck_s=0)
+    assert done == {}
+    assert failed == {"lip-hung": "on a machine with no finish after 0 s"}
+    assert cancelled == ["lip-hung"]
+
+
 def test_wait_closes_when_chain_ok_and_masters_are_on_r2(monkeypatch):
     """Worker PUT the three masters then sat IN_PROGRESS packing the work tar. Cancel and close."""
     cancelled = []

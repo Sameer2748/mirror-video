@@ -149,7 +149,7 @@ def test_a_blocked_step_starts_when_the_failed_one_has_finished(tmp_path, monkey
     started = []
 
     class T:
-        def __init__(self, target, args, daemon):
+        def __init__(self, target, args, daemon, name=None):
             self.args = args
         def start(self):
             started.append(self.args[0])
@@ -342,7 +342,7 @@ def test_four_gpu_slots_run_same_show_face_maps_without_mixing_jobs(tmp_path, mo
     started = []
 
     class T:
-        def __init__(self, target, args, daemon):
+        def __init__(self, target, args, daemon, name=None):
             self.args = args
         def start(self):
             started.append(self.args[0])
@@ -448,7 +448,7 @@ def test_tick_does_not_start_facemap_until_lip_scan_files_exist(tmp_path, monkey
     started = []
 
     class T:
-        def __init__(self, target, args, daemon):
+        def __init__(self, target, args, daemon, name=None):
             pass
         def start(self):
             started.append(True)
@@ -709,3 +709,80 @@ def test_empty_match_visit_closes_when_check_already_passed(tmp_path, monkeypatc
     j = db.one("SELECT * FROM jobs WHERE id=?", (aid,))
     r._run_match(j)
     assert db.one("SELECT status FROM jobs WHERE id=?", (aid,))["status"] == "done"
+
+
+def test_dead_thread_marks_finished_lip_done_so_mesh_can_start(tmp_path, monkeypatch):
+    """Website thread died after '97 range files in …'. Retrying lip blocked lip_mesh for hours."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    sid = db.insert("shows", name="ODY", code="ODYSSEYUSDEWOSUBS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=90, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "lip.log"
+    log.write_text("97 range files in 548 s (workers used 3687 s, 0 retries)\n")
+    lid = db.insert("jobs", episode_id=eid, run=1, step="lip_gpu", ord=1, status="running",
+                    needs=[], resource="cpu", message="7 of 8 pieces: on a machine",
+                    started=time.time() - 200, log_path=str(log))
+    mid = db.insert("jobs", episode_id=eid, run=1, step="lip_mesh", ord=2, status="waiting",
+                    needs=["lip_gpu"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._hold_openrouter_hour = lambda: None
+    r._recover_missing_work = lambda: None
+    r._yield_lip_waiters = lambda: None
+    r.start_next = lambda: None
+    r._episode_status = lambda: None
+    r._work_ready_to_start = lambda j: True
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    monkeypatch.setattr("dubstudio.cloud.enabled_for", lambda step: False)
+
+    class Dead:
+        def is_alive(self):
+            return False
+
+    r._job_threads[lid] = Dead()
+    r._tick()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (lid,))["status"] == "done"
+    assert "already finished" in (db.one("SELECT message FROM jobs WHERE id=?", (lid,))["message"] or "")
+    assert db.one("SELECT status FROM jobs WHERE id=?", (mid,))["status"] == "waiting"
+
+
+def test_dead_thread_marks_finished_publish_done(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="IMTS", code="IMTSFRDE", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=287, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "pub.log"
+    log.write_text("11 files queued for the cloud, 85 work files kept\n")
+    pid = db.insert("jobs", episode_id=eid, run=1, step="publish", ord=1, status="running",
+                    needs=[], resource="cpu", message="packing files",
+                    started=time.time() - 200, log_path=str(log))
+    cid = db.insert("jobs", episode_id=eid, run=1, step="cleanup", ord=2, status="waiting",
+                    needs=["publish"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._hold_openrouter_hour = lambda: None
+    r._recover_missing_work = lambda: None
+    r._yield_lip_waiters = lambda: None
+    r.start_next = lambda: None
+    r._episode_status = lambda: None
+    r._work_ready_to_start = lambda j: True
+    monkeypatch.setattr("dubstudio.cloud.enabled_for", lambda step: False)
+
+    class Dead:
+        def is_alive(self):
+            return False
+
+    r._job_threads[pid] = Dead()
+    r._tick()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (pid,))["status"] == "done"
+    assert db.one("SELECT status FROM jobs WHERE id=?", (cid,))["status"] in ("waiting", "running")

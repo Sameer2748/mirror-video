@@ -498,11 +498,17 @@ class Runner:
 
         An episode queued from Render or Retry already has its jobs (resume=1): set it to processing.
         Same if Process hit a full cap while that run was still open: continue, do not wipe.
-        An episode with no open run (first Process, or from_scratch after cancel) starts a new run."""
+        An episode with no open run (first Process, or from_scratch after cancel) starts a new run.
+
+        At most one create_run per call (R2 wipe + ~40 job rows). Filling 30 from-scratch
+        episodes in one tick blocked fetch on every Processing row (HIH 4-34, 0 running).
+        Resume-into-processing is cheap and may fill several slots."""
         from . import spend_gate
         if spend_gate.held():
             return
         skipped = set()
+        new_runs = 0
+        max_new = max(1, envfile.number("DUBSTUDIO_CREATE_RUNS_PER_TICK", 1))
         while len(self.active_episodes()) < self.max_active():
             nxt = self._next_queued(skipped)
             if not nxt:
@@ -516,6 +522,8 @@ class Runner:
                 bus.publish("episode_status", nxt["id"], status="processing")
                 self.wake.set()
                 continue
+            if new_runs >= max_new:
+                return
             try:
                 try:
                     storage.free_disk(Path(nxt["work_dir"]), log=lambda m: None, db=self.db,
@@ -524,6 +532,7 @@ class Runner:
                     pass
                 self.create_run(nxt["id"])
                 self.db.update("episodes", nxt["id"], queued=None, resume=None)
+                new_runs += 1
             except Exception as ex:
                 self.db.update("episodes", nxt["id"], status="failed", queued=None, resume=None, note=str(ex)[:200])
                 bus.publish("episode_status", nxt["id"], status="failed")
@@ -596,15 +605,55 @@ class Runner:
                 text = ""
         return cloud.visit_can_close(show, ep, text)
 
+    def _log_says_step_finished(self, j):
+        """True when the worker already logged success, then the website thread died before status=done."""
+        step = j.get("step") or ""
+        path = j.get("log_path")
+        if not path or not Path(path).is_file():
+            return False
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")[-12000:]
+        except Exception:
+            return False
+        if step == "lip_gpu":
+            return "range files in " in text
+        if step == "publish":
+            return "files queued for the cloud" in text or "files to the cloud" in text
+        return False
+
+    def _step_already_finished(self, j):
+        """True when restarting this running row would redo work the next step is waiting on."""
+        if self._tail_already_finished(j):
+            return True
+        if self._log_says_step_finished(j):
+            return True
+        if (j.get("step") or "") == "lip_gpu":
+            ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+            if ep and self._work_has(ep.get("work_dir"), "lips_nets/ranges.json"):
+                return True
+        return False
+
     def _close_leftover_render(self, j, release=True):
         """Mark the leftover render done and drop the ghost RunPod ticket from a restart."""
-        if release:
+        self._close_finished_orphan(j, release=release)
+
+    def _close_finished_orphan(self, j, release=True):
+        """Mark a finished step done so the next waiting step can start (thread died after success)."""
+        step = j.get("step") or ""
+        if release and step in ("render", "lip_gpu"):
             try:
                 cloud.release_previous(j.get("log_path"))
             except Exception:
                 pass
-        self._set(j, status="done", progress=1, finished=now(),
-                  message="render was already finished; leftover row after a restart")
+        if step == "render":
+            msg = "render was already finished; leftover row after a restart"
+        elif step == "lip_gpu":
+            msg = "lip scan already finished; leftover row after a restart"
+        elif step == "publish":
+            msg = "publish already queued files to the cloud; leftover row after a restart"
+        else:
+            msg = "step already finished; leftover row after a restart"
+        self._set(j, status="done", progress=1, finished=now(), message=msg)
 
     # ---------- control ----------
     def cancel(self, job_id):
@@ -882,15 +931,27 @@ class Runner:
         # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
         self._yield_lip_waiters()
-        # Queued episodes with no waiting jobs (from_scratch, or a cancelled leftover) never
-        # entered this tick. Fill free slots so idle factory boxes are used.
-        self.start_next()
         queued = {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='queued'")}
-        jobs = self.db.q("SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') ORDER BY episode_id, run, ord")
-        reaped = self._reap_empty_farm_ghosts(jobs)
-        jobs = self.db.q("SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') ORDER BY episode_id, run, ord")
+        # Skip Review leftovers. Failed/needs_input still have real work this tick.
+        processing = [r["id"] for r in self.db.q(
+            "SELECT id FROM episodes WHERE status IN ('processing','failed','needs_input')")]
+        if processing:
+            ph = ",".join("?" * len(processing))
+            jobs = self.db.q(
+                f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
+                f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
+        else:
+            jobs = []
+        reaped = self._reap_empty_farm_ghosts(jobs) if jobs else set()
+        if processing:
+            jobs = self.db.q(
+                f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
+                f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
+        else:
+            jobs = []
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
+            self.start_next()
             self._episode_status()
             return
         busy = {"cpu": 0, "gpu": 0}
@@ -925,8 +986,8 @@ class Runner:
             if j["status"] == "running" and self._worker_thread_dead(j):
                 # Only retry when the thread is actually gone. Packing a match visit can sit on
                 # "starting" for minutes; treating that as death started 12 new tars on top of the old ones.
-                if self._tail_already_finished(j):
-                    self._close_leftover_render(j)
+                if self._step_already_finished(j):
+                    self._close_finished_orphan(j)
                     continue
                 self._set(j, status="waiting", progress=0, message="the worker thread died; trying again")
                 continue
@@ -1037,6 +1098,8 @@ class Runner:
             with self.lock:
                 self._job_threads[j["id"]] = th
             th.start()
+        # After starting work already in flight: open at most one new from-scratch run.
+        self.start_next()
         self._episode_status()
 
     def _episode_status(self):
@@ -1054,10 +1117,11 @@ class Runner:
             elif "needs_input" in st:
                 waiting = [x["step"] for x in js if x["status"] == "needs_input"]
                 new = "review" if waiting == ["review"] else "needs_input"
+            elif "waiting" in st:
+                # Retry armed the step; a later failed row must not keep the episode Failed.
+                new = "processing"
             elif "failed" in st:
                 new = "failed"
-            elif "waiting" in st:
-                new = "processing"
             elif all(s in DONE | {"cancelled", "blocked"} for s in st):
                 new = "cancelled"
             else:
@@ -1269,8 +1333,8 @@ class Runner:
                           message="work file missing on this box; fetched, trying again")
             else:
                 curj = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-                if curj and self._tail_already_finished(curj):
-                    self._close_leftover_render(curj, release=False)
+                if curj and self._step_already_finished(curj):
+                    self._close_finished_orphan(curj, release=False)
                 else:
                     self._set(j, status="failed", finished=now(), message=f"{type(e).__name__}: {e}")
         finally:
