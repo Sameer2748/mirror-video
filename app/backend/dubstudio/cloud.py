@@ -1095,6 +1095,9 @@ FILE_PRODUCER = {
     "lips_nets/ranges.json": "lip_gpu",
     "broll_library/broll_library.json": "library",
     "decisions.json": "decisions",
+    "rows.json": "sheet",
+    "manifest.json": "manifest",
+    "lipsync.json": "lipsync",
     "manifest_groups.json": "groups",
 }
 
@@ -1111,6 +1114,8 @@ STEP_INPUT_FILES = {
     "facemap": ("lips_nets/ranges.json", "broll_library/broll_library.json"),
     "cut": ("prep.json", "decisions.json"),
     "sheet": ("prep.json", "decisions.json"),
+    "lipsync": (CONFIG, "prep.json", "rows.json", "manifest.json"),
+    "groups": (CONFIG, "prep.json", "rows.json", "manifest.json"),
 }
 # Files the visit must bring back before we mark it done (so dependents do not start empty).
 STEP_OUTPUT_FILES = {
@@ -1191,7 +1196,7 @@ def ensure_work_for_cloud(show, ep, name, log=print):
     want_list = "manifest_groups.json" in need
     try:
         storage.fetch_work_files(
-            show, ep, log=log, force=True, need_edit_list=want_list)
+            show, ep, log=log, force=True, need_edit_list=want_list, need_files=need)
     except Exception as ex:
         log(f"could not fetch work files: {ex}")
     if want_list:

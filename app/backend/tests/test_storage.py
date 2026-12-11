@@ -644,6 +644,29 @@ def test_unsuffixed_cut_tar_unpacks_the_edit_list_for_the_editor(r2):
     assert json.loads((work / "config.json").read_text())["labels"] == "DE,US"
 
 
+def test_work_tar_unpacks_rows_json_when_config_already_exists(r2):
+    """Odyssey 129: config.json was loose in R2, rows.json only in the cut tar. Lipsync retry must unpack it."""
+    import io, tarfile
+    from dubstudio import storage
+    c = r2["client"]
+    s = c.post("/api/shows", json={"name": "Show", "code": "SHOW", "folder": str(r2["show"]), "preset": "WBM"}).json()
+    ep = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 129}).json()
+    import dubstudio.main as main
+    e = main.db().one("SELECT * FROM episodes WHERE id=?", (ep["id"],))
+    work = Path(e["work_dir"])
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "config.json").write_text('{"labels": "DE,US"}')
+    storage.put_bytes(storage.work_key(s, e, "config.json"), b'{"labels": "DE,US"}')
+    buf = io.BytesIO()
+    body = b'{"rows": [], "repeat": {}}'
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("rows.json"); info.size = len(body)
+        tf.addfile(info, io.BytesIO(body))
+    storage.put_bytes(storage.work_key(s, e, "cloud/cut_work_out.tar.gz"), buf.getvalue())
+    storage.fetch_work_files(s, e, force=True, need_files=("rows.json",))
+    assert json.loads((work / "rows.json").read_text())["rows"] == []
+
+
 def test_render_send_promotes_manifest_json_from_the_cut_tar(r2):
     """WBT 75–82 Render: config was in R2, the edit list lived only as manifest.json in cut_work_out.tar.gz.
     Sending render_tail used to refuse missing manifest_groups.json and never unpacked that tar."""

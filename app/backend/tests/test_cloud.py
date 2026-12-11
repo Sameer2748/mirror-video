@@ -1340,6 +1340,70 @@ def test_the_runner_sends_each_visit_as_one_chain(tmp_path, monkeypatch):
     assert [j["step"] for j in jobs] == ["scene_sheet", "check"]
 
 
+def test_lipsync_retry_sends_the_cut_visit_and_resends_sheet_if_rows_are_gone(tmp_path, monkeypatch):
+    """Odyssey 129: Retry lipsync packed that step alone; the worker FileNotFoundError'd json.load."""
+    from dubstudio.runner import Runner
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "spec.py").write_text("# spec\n")
+    (work / "prep.json").write_text("{}")
+    (work / "decisions.json").write_text("{}")
+    log = tmp_path / "job.log"
+    ctx = {"W": str(work), "scene_dir": str(work / "scene"), "library_dir": str(work / "lib"),
+           "name_scene_sheet": str(tmp_path / "scene.xlsx"), "name_en_srt": str(tmp_path / "en.srt"),
+           "en_srt_burn": str(tmp_path / "en.srt")}
+
+    def job(step, jid, cmd, status="waiting"):
+        return {"id": jid, "episode_id": 1, "run": 1, "step": step, "status": status,
+                "log_path": str(log), "params": {"cmd": cmd, "ctx": ctx}}
+
+    lip = job("lipsync", 3, ["{py}", "lipsync"])
+    by = {
+        "sheet": job("sheet", 1, ["{py}", "sheet"], "done"),
+        "manifest": job("manifest", 2, ["{py}", "manifest"], "done"),
+        "lipsync": lip,
+        "groups": job("groups", 4, ["{py}", "groups"], "waiting"),
+        "library": job("library", 5, ["{py}", "library"], "waiting"),
+        "captions": job("captions", 6, ["{py}", "captions"], "done"),
+    }
+    sent = {}
+
+    def fake_chain(db, show, ep, named, cfg, **kw):
+        sent["name"] = kw.get("name")
+        sent["steps"] = [n for n, _ in named]
+        return {"ok": True, "rc": 0}
+
+    monkeypatch.setattr(cloud, "run_chain", fake_chain)
+    monkeypatch.setattr(cloud, "stretch", lambda name: name == "cut")
+    monkeypatch.setattr(cloud, "ai_key_allowed", lambda: True)
+    monkeypatch.setattr("dubstudio.runner.storage.fetch_work_files", lambda *a, **k: 0)
+    runner = Runner(None)
+    runner._jobs_by_step = lambda j: by
+    runner._wait_for_step = lambda j, step: True
+    runner._wait_for_work_files = lambda j, rels: True
+    runner._write_spec = lambda w: work / "spec.py"
+    runner.episode_context = lambda eid: ({"code": "ODY", "id": 1},
+                                          {"id": 1, "number": 129, "work_dir": str(work)}, {})
+    runner._set = lambda j, **vals: None
+
+    runner._run_cut(lip)
+    assert sent["name"] == "cut"
+    assert sent["steps"][:4] == ["mkdec", "sheet", "manifest", "lipsync"]
+
+    (work / "rows.json").write_text("{}")
+    (work / "manifest.json").write_text("{}")
+    sent.clear()
+    runner._run_cut(lip)
+    assert sent["steps"][0] == "mkdec"
+    assert "sheet" not in sent["steps"]
+    assert "lipsync" in sent["steps"]
+
+    called = {}
+    runner._run_cut = lambda j: called.setdefault("id", j["id"])
+    runner._run_cmd(lip)
+    assert called["id"] == 3
+
+
 def test_lip_merge_and_scene_edit_travel_with_the_cpu_job(tmp_path, monkeypatch):
     """Lip merge rides the lip-mesh CPU visit. Scene edit is one CPU job with this box's script, not the web process."""
     from dubstudio.runner import Runner
@@ -1829,6 +1893,10 @@ def test_a_second_render_finds_the_source_video_when_config_still_names_work_inp
 
 def test_later_steps_require_previous_step_files():
     assert "prep.json" in cloud.required_work_files("cut")
+    assert "rows.json" in cloud.required_work_files("lipsync")
+    assert "manifest.json" in cloud.required_work_files("lipsync")
+    assert "prep.json" in cloud.required_work_files("lipsync")
+    assert "rows.json" not in cloud.required_work_files("cut")
     assert "prep.json" in cloud.required_work_files("sheet")
     assert "prep.json" in cloud.required_work_files("merged")
     assert "sentences_src.json" not in cloud.required_work_files("match")

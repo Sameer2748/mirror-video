@@ -895,7 +895,7 @@ def drop_cloud_work(show, ep, log=None):
     return n
 
 
-def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False):
+def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False, need_files=()):
     """Bring this episode's small work files down from R2 if they are not here.
 
     The editor is built out of them -- the edit list, the rows, the lip-sync, the sentences, the SRTs -- so on a
@@ -953,8 +953,12 @@ def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False):
     # Pipeline sends only unpack when config.json is missing (WBT 101–104: every proxy/words
     # visit otherwise unpacked every old tar). The editor still needs the edit list after cleanup.
     have_list = (W / "manifest_groups.json").is_file() or (W / "manifest.json").is_file()
-    if not (W / "config.json").is_file() or (need_edit_list and not have_list):
-        extra = _fetch_work_from_tars(show, ep, W, objects, prefix, log, need_edit_list=need_edit_list)
+    need_files = [n for n in (need_files or ()) if n]
+    missing_need = [n for n in need_files if not (W / n).is_file()]
+    if (not (W / "config.json").is_file() or (need_edit_list and not have_list)
+            or missing_need):
+        extra = _fetch_work_from_tars(show, ep, W, objects, prefix, log,
+                                      need_edit_list=need_edit_list, need_files=need_files)
         got += extra
     if need_edit_list and promote_edit_list(W):
         try:
@@ -1031,7 +1035,7 @@ def unpack_work_tar_members(tar_path, dest_dir):
     return wrote
 
 
-def _fetch_work_from_tars(show, ep, W, objects, prefix, log=None, need_edit_list=False):
+def _fetch_work_from_tars(show, ep, W, objects, prefix, log=None, need_edit_list=False, need_files=()):
     """When loose `config.json` / edit list were never published, unpack them from the newest work tar.
 
     Render cleanup drops the local copies. A later send then packed an empty-of-config tar (IMTS IT-DE 17)."""
@@ -1051,7 +1055,8 @@ def _fetch_work_from_tars(show, ep, W, objects, prefix, log=None, need_edit_list
         for o in tars:
             have_cfg = (Path(W) / "config.json").is_file()
             have_list = (Path(W) / "manifest_groups.json").is_file() or (Path(W) / "manifest.json").is_file()
-            if have_cfg and (not need_edit_list or have_list):
+            have_need = all((Path(W) / n).is_file() for n in (need_files or ()) if n)
+            if have_cfg and (not need_edit_list or have_list) and have_need:
                 break
             tmp.mkdir(parents=True, exist_ok=True)
             tar_path = tmp / Path(o["key"]).name

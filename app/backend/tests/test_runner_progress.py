@@ -361,6 +361,8 @@ def test_missing_config_or_prep_retries_without_a_click():
     from dubstudio.runner import Runner
     msg = 'FileNotFoundError: .../WBTDEUS_ep101/config.json'
     assert Runner.missing_work_retry("translate", msg, 0)
+    assert Runner.missing_work_retry("lipsync",
+        'FileNotFoundError: [Errno 2] No such file or directory: \'/work/rows.json\'', 3)
     assert Runner.missing_work_retry("merged", "prep.json is not on this box", 1)
     assert not Runner.missing_work_retry("translate", msg, 2)
     assert not Runner.missing_work_retry("lip_merge", msg, 0)

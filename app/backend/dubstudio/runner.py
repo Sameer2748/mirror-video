@@ -21,10 +21,10 @@ def visit_head(chain, rows, done=None):
 # Website-disk misses after R2-only fetch. Retry ourselves — do not ask for Process or a Retry click.
 WORK_RETRY_STEPS = {"translate", "merged", "sharpness", "decisions", "facemap", "analyze", "lip_mesh",
                     "mksrt_src", "mksrt_dub", "proxy", "lip_gpu", "words_src", "words_dub",
-                    "sentences_src", "sentences_dub", "story_beat"}
-WORK_RETRY_MARKERS = ("config.json", "prep.json", "_unpack_tars/", "matching files", "lips_nets",
-                      "ranges.json", "previous step", "No space left", "claude_sentences.py",
-                      "_dynamic.srt")
+                    "sentences_src", "sentences_dub", "story_beat", "lipsync", "groups"}
+WORK_RETRY_MARKERS = ("config.json", "prep.json", "rows.json", "manifest.json", "_unpack_tars/",
+                      "matching files", "lips_nets", "ranges.json", "previous step", "No space left",
+                      "claude_sentences.py", "_dynamic.srt")
 PROG_PATTERNS = [
     re.compile(r"(\d+)/(\d+) (?:chunks|segments|pieces|rows|sentences)\b"),
     re.compile(r"rendered (\d+)/(\d+)"),
@@ -664,7 +664,7 @@ class Runner:
         """True when the step died because config.json / prep.json / an unpack tar was not on this box."""
         if step not in WORK_RETRY_STEPS:
             return False
-        cap = 5 if step == "decisions" else 2
+        cap = 5 if step in ("decisions", "lipsync", "groups") else 2
         if (attempt or 0) >= cap:
             return False
         text = str(message or "")
@@ -677,7 +677,7 @@ class Runner:
             return
         rows = self.db.q(
             "SELECT * FROM jobs WHERE (status='failed' AND step IN "
-            "('translate','merged','sharpness','mksrt_dub','sentences_src','analyze')) "
+            "('translate','merged','sharpness','mksrt_dub','sentences_src','analyze','lipsync','groups')) "
             "OR (status='needs_input' AND step='decisions')")
         for j in rows:
             if not self.missing_work_retry(j["step"], j.get("message"), j.get("attempt")):
@@ -1338,6 +1338,9 @@ class Runner:
 
     def _run_cmd(self, j, cmd=None, force_local=False):
         prm = j["params"]
+        if (not force_local and cloud.stretch("cut") and j["step"] in cloud.CUT_CHAIN
+                and not (j["step"] == "library" and not cloud.ai_key_allowed())):
+            return self._run_cut(j)
         if j["step"] in ("groups", "lipsync"):
             # Clash trim + last-piece lip coverage live in our dubstitch.py. Never the Mac Desktop path on Render.
             # Tests point DUBSTUDIO_TOOLS at a fake dubstitch.py — keep that, do not swap in the real script.
@@ -1362,8 +1365,6 @@ class Runner:
                     return
                 return self._run_cloud_tail(j)
             return self._run_match(j)
-        if not force_local and j["step"] == "sheet" and cloud.stretch("cut"):
-            return self._run_cut(j)
         if (not force_local and j["step"] in ("use_scene", "fast_trim")
                 and cloud.stretch("scene") and cloud.ai_key_allowed()):
             ctx = (j["params"] or {}).get("ctx") or {}
@@ -1814,13 +1815,29 @@ class Runner:
         spec = self._write_spec(work)
         named = [("mkdec", [str(cfg.pipeline_python), str(cfg.scripts / "mkdec.py"), str(work), str(spec)])]
         to_mark = []
+        if j["step"] in ("lipsync", "groups"):
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                storage.fetch_work_files(show, ep, force=True, need_files=("rows.json", "manifest.json"))
+            except Exception:
+                pass
+        have_rows = (work / "rows.json").is_file()
+        have_manifest = (work / "manifest.json").is_file()
         for step in cloud.CUT_CHAIN:
             sj = by.get(step)
-            if not sj or sj["status"] in DONE:
+            if not sj:
                 continue
             cmd = (sj["params"] or {}).get("cmd")
             if not cmd:
                 continue
+            done = sj["status"] in DONE
+            if done and sj["id"] != j["id"]:
+                if step == "sheet" and not have_rows:
+                    pass
+                elif step == "manifest" and not have_manifest:
+                    pass
+                else:
+                    continue
             named.append((step, self._expand(cmd)))
             to_mark.append(sj)
         cap = by.get("captions")
@@ -1830,7 +1847,7 @@ class Runner:
                 named.append(("captions", self._expand(cmd)))
                 to_mark.append(cap)
         if not any(sj["id"] == j["id"] for sj in to_mark):
-            raise RuntimeError("the cut has no sheet command")
+            raise RuntimeError("the cut has no steps to run")
         self._send_visit(j, "cut", named, to_mark, t0, "the cut on one rented machine")
 
     def _send_visit(self, j, name, named, to_mark, t0, progress):
