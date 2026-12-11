@@ -581,7 +581,20 @@ class Runner:
         rows = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
                          (j["episode_id"], j["run"]))
         by = {x["step"]: x["status"] for x in rows}
-        return by.get("check") in DONE or by.get("publish") in DONE
+        if by.get("check") in DONE or by.get("publish") in DONE:
+            return True
+        try:
+            show, ep, _ = self.episode_context(j["episode_id"])
+        except Exception:
+            return False
+        text = ""
+        p = Path(j.get("log_path") or "")
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")[-12000:]
+            except Exception:
+                text = ""
+        return cloud.visit_can_close(show, ep, text)
 
     def _close_leftover_render(self, j, release=True):
         """Mark the leftover render done and drop the ghost RunPod ticket from a restart."""

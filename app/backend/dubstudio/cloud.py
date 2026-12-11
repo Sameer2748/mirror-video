@@ -498,7 +498,28 @@ def step_wait_message(label, info):
     return f"{label}: waiting for a free machine"
 
 
-def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=None):
+def visit_can_close(show, ep, log_text=""):
+    """True when the rented render tail already finished: CHAIN OK (or final check) and the three masters are on R2.
+
+    Odyssey DE: the worker PUT the videos, then the work tar was truncated or RunPod stayed IN_PROGRESS.
+    Renting again held the box while check/publish stayed waiting."""
+    text = str(log_text or "")
+    if "CHAIN OK" not in text and "FINAL CHECK PASSED" not in text:
+        return False
+    try:
+        return not storage.masters_missing_from_cloud(show, ep)
+    except Exception:
+        return False
+
+
+def _status_log(st):
+    out = (st or {}).get("output")
+    if isinstance(out, dict):
+        return str(out.get("log") or "")
+    return str(out or "")
+
+
+def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=None, finished=None):
     """Wait for every job. -> ({job id: status}, [failed job ids with their reason]).
     A rented machine can be slow or taken away mid-job, so a failure is reported, not raised: the caller decides
     what to send again. The pieces that finished are kept.
@@ -552,6 +573,15 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
             elif state == "IN_PROGRESS":
                 queued_since.pop(jid, None)
                 assigned.add(jid)
+                if callable(finished) and finished(st):
+                    try:
+                        cancel(jid, kind=kind)
+                    except Exception:
+                        pass
+                    done[jid] = st
+                    assigned.discard(jid)
+                    queued_since.pop(jid, None)
+                    continue
                 on_machine += 1
             elif state == "IN_QUEUE":
                 queued_since.setdefault(jid, now_t)
@@ -2306,13 +2336,20 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
 
     deadline = time.time() + timeout
     n, done, failed = 0, {}, {}
+
+    def _tail_finished(st):
+        if name not in CHAIN_NAMES and name not in ("check", "qc"):
+            return False
+        return visit_can_close(show, ep, _status_log(st))
+
     while True:
         left = deadline - time.time()
         if left < 20:
             break
         jid = submit(job, kind=kind)
         log(f"{name}: sent to a rented {kind} machine (job {jid})" + (f" (ticket {n + 1})" if n else ""))
-        done, failed = wait([jid], on_progress=on_progress, timeout=left, kind=kind)
+        done, failed = wait([jid], on_progress=on_progress, timeout=left, kind=kind,
+                            finished=_tail_finished)
         if not failed:
             break
         reason = list(failed.values())[0]
@@ -2326,8 +2363,13 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
     if failed:
         raise RuntimeError(f"the cloud could not run {name}: {list(failed.values())[0]}")
     res = (list(done.values())[0] or {}).get("output") or {}
+    if isinstance(res, str):
+        res = {"log": res}
     if res.get("log"):
         log(res["log"])
+    if visit_can_close(show, ep, res.get("log") or ""):
+        res["ok"] = True
+        res.setdefault("rc", 0)
 
     sent = res.get("sent") or {}
     _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
@@ -2347,15 +2389,35 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
                 key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
         except FileNotFoundError:
             log("the download file vanished; fetching the results again")
-            wrote, skipped = ingest_returned_tar(
-                key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
-        except OSError as e:
-            if e.errno != 28:
+            try:
+                wrote, skipped = ingest_returned_tar(
+                    key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
+            except (FileNotFoundError, tarfile.ReadError, tarfile.CompressionError, EOFError) as e:
+                if visit_can_close(show, ep, res.get("log") or ""):
+                    log(f"{which} tar missing after CHAIN OK; masters already on R2, not renting again ({e})")
+                    continue
                 raise
-            log("disk full while unpacking; making room and retrying")
-            _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
-            wrote, skipped = ingest_returned_tar(
-                key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
+        except tarfile.ReadError as e:
+            if visit_can_close(show, ep, res.get("log") or ""):
+                log(f"{which} tar truncated after CHAIN OK; masters already on R2, not renting again ({e})")
+                continue
+            raise
+        except tarfile.CompressionError as e:
+            if visit_can_close(show, ep, res.get("log") or ""):
+                log(f"{which} tar unreadable after CHAIN OK; masters already on R2, not renting again ({e})")
+                continue
+            raise
+        except OSError as e:
+            if e.errno == 28:
+                log("disk full while unpacking; making room and retrying")
+                _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
+                wrote, skipped = ingest_returned_tar(
+                    key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
+            elif visit_can_close(show, ep, res.get("log") or ""):
+                log(f"{which} tar incomplete after CHAIN OK; masters already on R2, not renting again ({e})")
+                continue
+            else:
+                raise
         if skipped:
             log(f"{which}: kept {wrote} small files, left {skipped} videos/caches in the cloud")
         if which == "out":
@@ -2378,10 +2440,15 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
             except Exception as e:
                 log(f"work files not copied to the cloud yet: {e}")
     if not res.get("ok"):
-        raise RuntimeError(f"{name} failed on the rented machine (exit {res.get('rc')}): "
-                           f"{(res.get('log') or res.get('error') or '')[-300:]}")
+        if visit_can_close(show, ep, res.get("log") or ""):
+            log("worker did not return ok but masters are on R2 after CHAIN OK; closing the visit")
+            res["ok"] = True
+            res.setdefault("rc", 0)
+        else:
+            raise RuntimeError(f"{name} failed on the rented machine (exit {res.get('rc')}): "
+                               f"{(res.get('log') or res.get('error') or '')[-300:]}")
     log(f"{name}: done in {res.get('seconds')} s; "
-        f"{sum(v.get('files', 0) for v in sent.values())} files came back")
+        f"{sum(v.get('files', 0) for v in sent.values() if isinstance(v, dict))} files came back")
     return res
 
 

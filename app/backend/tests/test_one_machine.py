@@ -124,6 +124,21 @@ def test_stuck_queue_is_cancelled_when_workers_are_idle(monkeypatch):
     assert cancelled == ["stuck-job"]
 
 
+def test_wait_closes_when_chain_ok_and_masters_are_on_r2(monkeypatch):
+    """Worker PUT the three masters then sat IN_PROGRESS packing the work tar. Cancel and close."""
+    cancelled = []
+    st = {"status": "IN_PROGRESS", "output": {"log": "FINAL CHECK PASSED\nCHAIN OK\nscratch dropped\n"}}
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": st)
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 0, "running": 4}, "jobs": {"inProgress": 4, "inQueue": 0}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["tail"], poll=0, timeout=5, finished=lambda s: "CHAIN OK" in cloud._status_log(s))
+    assert failed == {}
+    assert set(done) == {"tail"}
+    assert cancelled == ["tail"]
+
+
 def test_a_job_on_a_machine_is_not_killed_at_the_wait_cap(monkeypatch):
     """EP104 died at 7200 s while the CPU was still encoding. Once assigned, wait until it finishes."""
     calls = {"n": 0}

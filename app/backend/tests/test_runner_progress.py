@@ -603,6 +603,32 @@ def test_analyze_retry_allows_even_if_story_beat_said_no(tmp_path, monkeypatch):
     assert r._story_beat_allows(j) is False
 
 
+def test_leftover_render_is_closed_when_r2_has_masters_after_chain_ok(tmp_path, monkeypatch):
+    """Odyssey DE 53: CHAIN OK and three masters on R2, check still waiting. Do not rent again."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="ODY", code="ODYSSEYUSDEWOSUBS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=53, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    log = tmp_path / "render.log"
+    log.write_text("FINAL CHECK PASSED\nCHAIN OK\nworker uploaded output videos to the cloud\n")
+    rid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", log_path=str(log))
+    db.insert("jobs", episode_id=eid, run=1, step="check", ord=2, status="waiting",
+              needs=["render"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    j = db.one("SELECT * FROM jobs WHERE id=?", (rid,))
+    monkeypatch.setattr("dubstudio.storage.masters_missing_from_cloud", lambda show, ep: [])
+    assert r._tail_already_finished(j) is True
+    sent = []
+    monkeypatch.setattr("dubstudio.cloud.run_chain", lambda *a, **k: sent.append(True) or {"rc": 0})
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    r._run_cloud_tail(j)
+    assert sent == []
+    assert db.one("SELECT status FROM jobs WHERE id=?", (rid,))["status"] == "done"
+
+
 def test_leftover_render_is_closed_when_check_already_passed(tmp_path, monkeypatch):
     """A website restart used to set a finished render back to waiting and rent a second tail."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)

@@ -2292,6 +2292,62 @@ def test_render_tail_packs_qc_final(tmp_path, monkeypatch):
     assert "/opt/scene/pipeline/qc_final.py" not in cmd
 
 
+def test_visit_can_close_needs_chain_ok_and_r2_masters(monkeypatch):
+    show, ep = {"code": "ODYSSEYUSDEWOSUBS"}, {"id": 2952, "number": 53}
+    monkeypatch.setattr(cloud.storage, "masters_missing_from_cloud", lambda s, e: ["clean"])
+    assert cloud.visit_can_close(show, ep, "CHAIN OK\n") is False
+    monkeypatch.setattr(cloud.storage, "masters_missing_from_cloud", lambda s, e: [])
+    assert cloud.visit_can_close(show, ep, "still rendering") is False
+    assert cloud.visit_can_close(show, ep, "FINAL CHECK PASSED\nCHAIN OK\n") is True
+
+
+def test_truncated_work_tar_after_chain_ok_does_not_rent_again(tmp_path, monkeypatch):
+    """Odyssey DE 93: worker PUT masters, then work tar ended early. Must close, not send another CPU."""
+    show, ep = _episode(tmp_path)
+    work, out = Path(ep["work_dir"]), Path(ep["output_dir"])
+    video = tmp_path / "show/US/ep.mp4"
+    video.parent.mkdir(parents=True); video.write_bytes(b"v" * 32)
+    cfg = FakeCfg(tmp_path)
+    (work / "config.json").write_text(json.dumps({
+        "src_video": str(video), "dub_srt": f"{work}/x.srt", "clean_final": f"{out}/final.mp4"}))
+    (work / "manifest_groups.json").write_text('{"segments": []}')
+    bucket = tmp_path / "bucket"
+    notes = []
+
+    def fake_wait(ids, **kw):
+        bad = cloud_tar(bucket, "render_tail", "work_out")
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"not-a-tar")
+        obox = tmp_path / "oback"; obox.mkdir()
+        (obox / "final_clean.mp4").write_bytes(b"final")
+        with tarfile.open(cloud_tar(bucket, "render_tail", "out_out"), "w:gz") as t:
+            t.add(obox / "final_clean.mp4", arcname="final_clean.mp4")
+        return {"j": {"output": {"ok": True, "rc": 0, "seconds": 1, "log": "FINAL CHECK PASSED\nCHAIN OK\n",
+                                 "sent": {"work": {"files": 2, "bytes": 12}, "out": {"files": 1}}}}}, {}
+
+    monkeypatch.setattr(cloud, "submit", lambda job, **kw: "j")
+    monkeypatch.setattr(cloud, "wait", fake_wait)
+    monkeypatch.setattr(cloud.storage, "work_key", lambda s, e, rel: str(rel))
+    monkeypatch.setattr(cloud.storage, "presign", lambda key, *a, **k: f"https://r2/{key}")
+    monkeypatch.setattr(cloud.storage, "put_file", lambda p, key: (bucket / key).parent.mkdir(parents=True, exist_ok=True)
+                        or shutil.copy(p, bucket / key))
+    monkeypatch.setattr(cloud.storage, "download", lambda key, path, **kw: shutil.copy(bucket / key, path))
+    monkeypatch.setattr(cloud, "_file_in_cloud", lambda db, s, e, path: f"input/{Path(path).name}")
+    monkeypatch.setattr(cloud.storage, "masters_missing_from_cloud", lambda s, e: [])
+    monkeypatch.setattr(cloud.storage, "drop_render_scratch", lambda *a, **k: None)
+    monkeypatch.setattr(cloud.storage, "publish_outputs", lambda *a, **k: None)
+    monkeypatch.setattr(cloud, "_maybe_free_disk", lambda *a, **k: None)
+    monkeypatch.setattr(cloud.storage, "free_disk", lambda *a, **k: {"freed": 0})
+
+    res = cloud.run_command({}, show, ep, "render_tail",
+                            [cfg.pipeline_python, f"{cfg.scripts}/dubstitch.py", "render", "--work", str(work)],
+                            cfg, log=notes.append)
+    assert res.get("ok") is True
+    joined = "\n".join(str(m) for m in notes)
+    assert "not renting again" in joined
+    assert "CHAIN OK" in joined
+
+
 def test_account_usage_reads_runpod_balance(monkeypatch):
     """The sidebar badge is prepaid balance + boxes running, not a daily cap."""
     import json, io
