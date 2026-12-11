@@ -786,3 +786,145 @@ def test_dead_thread_marks_finished_publish_done(tmp_path, monkeypatch):
     r._tick()
     assert db.one("SELECT status FROM jobs WHERE id=?", (pid,))["status"] == "done"
     assert db.one("SELECT status FROM jobs WHERE id=?", (cid,))["status"] in ("waiting", "running")
+
+
+def _stub_tick(r, monkeypatch):
+    r._keep_awake = lambda on: None
+    r._maybe_daily_cleanup = lambda: None
+    r._tick_link_imports = lambda: None
+    r._hold_openrouter_hour = lambda: None
+    r._recover_missing_work = lambda: None
+    r._yield_lip_waiters = lambda: None
+    r.start_next = lambda: None
+    r._episode_status = lambda: None
+    r._work_ready_to_start = lambda j: True
+    monkeypatch.setattr("dubstudio.cloud.enabled_for", lambda step: False)
+
+
+def test_restart_keeps_watching_stored_runpod_ids(tmp_path, monkeypatch):
+    """A deploy must not pack the same visit again while RunPod still has the ticket."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="HIH", code="HIHJPUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=5, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    jid = db.insert("jobs", episode_id=eid, run=1, step="facemap", ord=1, status="running",
+                    needs=[], resource="gpu", message="on a machine",
+                    started=time.time() - 200, log_path=str(tmp_path / "f.log"),
+                    params={"cloud_watch": {"mode": "command", "kind": "gpu", "name": "facemap",
+                                            "ids": ["rp-keep"]}})
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._resume_link_imports = lambda: None
+    r._enforce_cap = lambda: None
+    r.thread = type("T", (), {"start": lambda self: None})()
+    # start() walks running rows then starts the loop thread; skip the loop.
+    import threading
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    r.start()
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "running"
+    assert "resumed after a restart" not in (row.get("message") or "")
+    assert (row.get("params") or {}).get("cloud_watch", {}).get("ids") == ["rp-keep"]
+
+
+def test_tick_marks_done_when_runpod_job_completed(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    sid = db.insert("shows", name="HIH", code="HIHJPUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=5, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "f.log"
+    log.write_text("")
+    jid = db.insert("jobs", episode_id=eid, run=1, step="facemap", ord=1, status="running",
+                    needs=[], resource="gpu", message="on a machine",
+                    started=time.time() - 200, log_path=str(log),
+                    params={"cloud_watch": {"mode": "command", "kind": "gpu", "name": "facemap",
+                                            "ids": ["rp1"], "back_work": "bw", "back_out": "bo", "there": []}})
+    r = Runner(db)
+    _stub_tick(r, monkeypatch)
+    monkeypatch.setattr("dubstudio.cloud.snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {"rp1": {"status": "COMPLETED", "output": {"ok": True, "rc": 0, "seconds": 1, "sent": {}}}},
+        "failed": {}, "pending": [], "on_machine": 0, "waiting": 0})
+    monkeypatch.setattr("dubstudio.cloud.apply_command_result", lambda *a, **k: {"ok": True})
+    r._tick()
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    assert not (row.get("params") or {}).get("cloud_watch")
+
+
+def test_tick_closes_watch_when_r2_already_has_outputs(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    (work / "broll_library").mkdir()
+    (work / "broll_library" / "face_map.json").write_text("{}")
+    sid = db.insert("shows", name="HIH", code="HIHJPUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=5, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "f.log"
+    log.write_text("facemap: done in 10 s; 2 files came back\n")
+    jid = db.insert("jobs", episode_id=eid, run=1, step="facemap", ord=1, status="running",
+                    needs=[], resource="gpu", message="on a machine",
+                    started=time.time() - 200, log_path=str(log),
+                    params={"cloud_watch": {"mode": "command", "kind": "gpu", "name": "facemap",
+                                            "ids": ["rp-pending"]}})
+    r = Runner(db)
+    _stub_tick(r, monkeypatch)
+    monkeypatch.setattr("dubstudio.cloud.snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {}, "pending": ["rp-pending"], "on_machine": 1, "waiting": 0})
+    monkeypatch.setattr("dubstudio.cloud.step_outputs_ready", lambda *a, **k: True)
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    r._tick()
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "done"
+    assert "already finished" in (row.get("message") or "")
+
+
+def test_tick_marks_visit_siblings_when_chain_completes(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    sid = db.insert("shows", name="HIH", code="HIHJPUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=5, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "lips.log"
+    log.write_text("")
+    mesh = db.insert("jobs", episode_id=eid, run=1, step="lip_mesh", ord=1, status="running",
+                     needs=[], resource="cpu", message="lips: waiting for a free machine",
+                     started=time.time() - 200, log_path=str(log))
+    merge = db.insert("jobs", episode_id=eid, run=1, step="lip_merge", ord=2, status="waiting",
+                      needs=["lip_mesh"], resource="cpu")
+    db.update("jobs", mesh, params={"cloud_watch": {
+        "mode": "command", "kind": "cpu", "name": "lips", "ids": ["rp-lips"],
+        "back_work": "bw", "back_out": "bo", "there": [], "to_mark": [mesh, merge]}})
+    r = Runner(db)
+    _stub_tick(r, monkeypatch)
+    monkeypatch.setattr("dubstudio.cloud.snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {"rp-lips": {"status": "COMPLETED", "output": {"ok": True, "rc": 0, "seconds": 2, "sent": {}}}},
+        "failed": {}, "pending": [], "on_machine": 0, "waiting": 0})
+    monkeypatch.setattr("dubstudio.cloud.apply_command_result", lambda *a, **k: {"ok": True})
+    r._tick()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (mesh,))["status"] == "done"
+    assert db.one("SELECT status FROM jobs WHERE id=?", (merge,))["status"] == "done"
+
+
+def test_worker_thread_dead_is_false_while_cloud_watch_ids_exist(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="HIH", code="HIHJPUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=5, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    j = {"id": 1, "status": "running", "started": time.time() - 200,
+         "params": {"cloud_watch": {"ids": ["rp1"]}}}
+    r = Runner(db)
+    assert r._worker_thread_dead(j) is False

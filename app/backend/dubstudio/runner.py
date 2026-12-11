@@ -182,8 +182,12 @@ class Runner:
     def start(self):
         for j in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')"):
             self._stop_orphan(j["log_path"])
-            if self._tail_already_finished(j):
-                self._close_leftover_render(j)
+            if self._step_already_finished(j):
+                self._close_finished_orphan(j)
+                continue
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            if watch.get("ids"):
+                # RunPod still has the ticket. Tick will reap it; do not pack again.
                 continue
             self.db.update("jobs", j["id"], status="waiting", message="resumed after a restart")
         self._resume_link_imports()
@@ -619,6 +623,8 @@ class Runner:
             return "range files in " in text
         if step == "publish":
             return "files queued for the cloud" in text or "files to the cloud" in text
+        if step == "facemap":
+            return "facemap: done in" in text
         return False
 
     def _step_already_finished(self, j):
@@ -631,6 +637,10 @@ class Runner:
             ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
             if ep and self._work_has(ep.get("work_dir"), "lips_nets/ranges.json"):
                 return True
+        if (j.get("step") or "") == "facemap":
+            ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+            if ep and self._work_has(ep.get("work_dir"), "broll_library/face_map.json"):
+                return True
         return False
 
     def _close_leftover_render(self, j, release=True):
@@ -640,7 +650,7 @@ class Runner:
     def _close_finished_orphan(self, j, release=True):
         """Mark a finished step done so the next waiting step can start (thread died after success)."""
         step = j.get("step") or ""
-        if release and step in ("render", "lip_gpu"):
+        if release and step in ("render", "lip_gpu", "facemap"):
             try:
                 cloud.release_previous(j.get("log_path"))
             except Exception:
@@ -651,9 +661,22 @@ class Runner:
             msg = "lip scan already finished; leftover row after a restart"
         elif step == "publish":
             msg = "publish already queued files to the cloud; leftover row after a restart"
+        elif step == "facemap":
+            msg = "face map already finished; leftover row after a restart"
         else:
             msg = "step already finished; leftover row after a restart"
         self._set(j, status="done", progress=1, finished=now(), message=msg)
+        watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        for i in watch.get("to_mark") or []:
+            if i == j["id"]:
+                continue
+            sj = self.db.one("SELECT * FROM jobs WHERE id=?", (i,))
+            if sj and sj.get("status") not in DONE:
+                self._set(sj, status="done", progress=1, finished=now(), message=msg)
+        if watch:
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
 
     # ---------- control ----------
     def cancel(self, job_id):
@@ -949,6 +972,11 @@ class Runner:
                 f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
         else:
             jobs = []
+        if jobs:
+            self._reap_cloud_jobs(jobs)
+            jobs = self.db.q(
+                f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
+                f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
             self.start_next()
@@ -1255,11 +1283,116 @@ class Runner:
         started = j.get("started")
         if not started or now() - started < 30:
             return False
+        watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        if watch.get("ids"):
+            return False
         with self.lock:
             th = self._job_threads.get(j["id"])
         if th is not None and th.is_alive():
             return False
         return True
+
+    def _save_cloud_watch(self, j, watch):
+        prm = dict(j.get("params") or {})
+        prm["cloud_watch"] = watch
+        self.db.update("jobs", j["id"], params=prm)
+        j["params"] = prm
+
+    def _reap_cloud_jobs(self, jobs):
+        """Poll stored RunPod ids. Close the row when the machine finished (or R2 already has the files)."""
+        for j in jobs:
+            if j.get("status") != "running":
+                continue
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            if not watch.get("ids"):
+                continue
+            try:
+                self._reap_one_cloud(j, watch)
+            except Exception as ex:
+                with open(j.get("log_path") or os.devnull, "a") as f:
+                    f.write(f"cloud watch: {ex}\n")
+                try:
+                    show, ep, _ = self.episode_context(j["episode_id"])
+                    if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
+                        prm = dict(j.get("params") or {})
+                        prm.pop("cloud_watch", None)
+                        self.db.update("jobs", j["id"], params=prm)
+                        self._finish_cloud_watch(j, watch)
+                        continue
+                except Exception:
+                    pass
+                self._set(j, status="failed", finished=now(), message=f"{type(ex).__name__}: {ex}")
+
+    def _reap_one_cloud(self, j, watch):
+        show, ep, _ = self.episode_context(j["episode_id"])
+        mode = watch.get("mode") or "command"
+        kind = watch.get("kind") or cloud.kind_for(j["step"])
+        if mode == "lip_scan":
+            out = cloud.lip_scan_tick(show, ep, watch, log=lambda m: None)
+            if out.get("pending"):
+                self._save_cloud_watch(j, out["watch"])
+                info = out.get("info") or {}
+                done, total = info.get("done") or 0, info.get("total") or 1
+                self._set(j, progress=round(done / max(total, 1), 3),
+                          message=cloud.step_wait_message(f"{done} of {total} pieces", info))
+                return
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(j, status="done", progress=1, finished=now(),
+                      message=f"{out.get('files')} pieces scanned on {out.get('pieces')} machines in {out.get('seconds'):.0f} s")
+            return
+        snap = cloud.snapshot_jobs(watch.get("ids") or [], kind=kind)
+        if snap.get("pending"):
+            if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
+                prm = dict(j.get("params") or {})
+                prm.pop("cloud_watch", None)
+                self.db.update("jobs", j["id"], params=prm)
+                self._close_finished_orphan(j, release=True)
+                return
+            self._set(j, message=cloud.step_wait_message("this step", snap))
+            return
+        if snap.get("failed") and not snap.get("done"):
+            if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
+                prm = dict(j.get("params") or {})
+                prm.pop("cloud_watch", None)
+                self.db.update("jobs", j["id"], params=prm)
+                self._close_finished_orphan(j, release=True)
+                return
+            tries = int(watch.get("tries") or 0)
+            reason = list(snap["failed"].values())[0]
+            if tries < 8 and (cloud._transient_cloud_error(reason) or "gone" in str(reason).lower()):
+                watch = cloud.resubmit_command(watch)
+                self._save_cloud_watch(j, watch)
+                self._set(j, message="this step: waiting for a free machine")
+                return
+            raise RuntimeError(reason)
+        done = snap.get("done") or {}
+        if not done:
+            self._set(j, message=cloud.step_wait_message("this step", snap))
+            return
+        st = list(done.values())[0]
+        with open(j.get("log_path") or os.devnull, "a", encoding="utf-8") as f:
+            def log(m):
+                f.write(str(m).rstrip() + "\n"); f.flush()
+            cloud.apply_command_result(self.db, show, ep, watch, st, log)
+        prm = dict(j.get("params") or {})
+        prm.pop("cloud_watch", None)
+        self.db.update("jobs", j["id"], params=prm)
+        if j["step"] == "groups":
+            snapshot_latest_groups(ep["work_dir"])
+        self._finish_cloud_watch(j, watch)
+
+    def _finish_cloud_watch(self, j, watch):
+        ids = watch.get("to_mark") or []
+        if ids:
+            rows = [self.db.one("SELECT * FROM jobs WHERE id=?", (i,)) for i in ids]
+            rows = [r for r in rows if r]
+            msg = "done on a rented machine"
+            self._mark_visit(rows, msg)
+            self._copy_chain_logs(j.get("log_path"), rows)
+            return
+        self._set(j, status="done", progress=1, finished=now(), message="done on a rented machine")
 
     def _run_job(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -1496,9 +1629,9 @@ class Runner:
         self._set(j, status="done", progress=1, finished=now(), eta=0,
                   message=f"done in {time.time() - t0:.0f} s" + (f" ({rounds} rounds)" if rounds > 1 else ""))
 
-    def _worker_cmd(self, j, cmd):
+    def _worker_cmd(self, j, cmd, defer_wait=True):
         """Run this command on a rented machine when the step is in CLOUD_STEPS. The caller marks the job done.
-        -> True when it ran there."""
+        -> True when it ran there. -> 'watch' when the RunPod id is stored and the tick will finish it."""
         if not (cloud.enabled_for(j["step"]) or cloud.claimed_by_stretch(j["step"])):
             return False
         show, ep, _ = self.episode_context(j["episode_id"])
@@ -1508,9 +1641,13 @@ class Runner:
             self._set(j, message="sending the files to a rented machine")
             def prog(done, total, info):
                 self._set(j, message=cloud.step_wait_message("this step", info))
-            cloud.run_command(self.db, show, ep, j["step"], cmd, cfg, log=log, on_progress=prog,
-                              timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
-                              release_log=j["log_path"])
+            res = cloud.run_command(self.db, show, ep, j["step"], cmd, cfg, log=log, on_progress=prog,
+                                    timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
+                                    release_log=j["log_path"], defer_wait=defer_wait)
+            if isinstance(res, dict) and res.get("pending"):
+                self._save_cloud_watch(j, res["watch"])
+                self._set(j, message="this step: waiting for a free machine")
+                return "watch"
         return True
 
     def _run_cmd_cloud(self, j, cmd):
@@ -1532,7 +1669,11 @@ class Runner:
             res = cloud.run_command(self.db, show, ep, j["step"], self._expand(cmd), cfg,
                                     log=log, on_progress=prog,
                                     timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
-                                    release_log=j["log_path"])
+                                    release_log=j["log_path"], defer_wait=True)
+        if isinstance(res, dict) and res.get("pending"):
+            self._save_cloud_watch(j, res["watch"])
+            self._set(j, message="this step: waiting for a free machine")
+            return
         if res.get("rc") == 3:                             # "not finished -- run again (it resumes)"
             return self._run_cmd_cloud(j, cmd)
         if j["step"] == "groups":
@@ -1925,7 +2066,15 @@ class Runner:
 
             self._set(j, message=f"sending {name} to one rented machine")
             res = cloud.run_chain(self.db, show, ep, named, cfg, log=log, on_progress=prog,
-                                  timeout=cfg.step_max_seconds or 7200, name=name, release_log=j["log_path"])
+                                  timeout=cfg.step_max_seconds or 7200, name=name, release_log=j["log_path"],
+                                  defer_wait=True)
+        if isinstance(res, dict) and res.get("pending"):
+            watch = dict(res["watch"])
+            watch["to_mark"] = [sj["id"] for sj in to_mark]
+            watch["visit_name"] = name
+            self._save_cloud_watch(j, watch)
+            self._set(j, message=f"{name}: waiting for a free machine")
+            return
         if res.get("rc") == 3:
             if name == "match":
                 return self._run_match(j)
@@ -2227,7 +2376,15 @@ class Runner:
 
             self._set(j, message="sending the render tail to one rented machine")
             res = cloud.run_chain(self.db, show, ep, named, cfg, log=log, on_progress=prog,
-                                  timeout=cfg.step_max_seconds or 7200, release_log=j["log_path"])
+                                  timeout=cfg.step_max_seconds or 7200, release_log=j["log_path"],
+                                  defer_wait=True)
+        if isinstance(res, dict) and res.get("pending"):
+            watch = dict(res["watch"])
+            watch["to_mark"] = [sj["id"] for sj in to_mark]
+            watch["visit_name"] = "render_tail"
+            self._save_cloud_watch(j, watch)
+            self._set(j, message="render tail: waiting for a free machine")
+            return
         if res.get("rc") == 3:
             return self._run_cloud_tail(j)
         msg = f"done on one rented machine in {time.time() - t0:.0f} s ({', '.join(n for n, _ in named)})"
@@ -2418,7 +2575,11 @@ class Runner:
                 self._set(j, progress=round(done / max(total, 1), 3),
                           message=cloud.step_wait_message(f"{done} of {total} pieces", info))
             out = cloud.lip_scan(self.db, show, ep, float(dur), log=log, on_progress=progress,
-                                 release_log=j["log_path"])
+                                 release_log=j["log_path"], defer_wait=True)
+        if isinstance(out, dict) and out.get("pending"):
+            self._save_cloud_watch(j, out["watch"])
+            self._set(j, message="0 of 8 pieces: waiting for a free machine")
+            return
         if not self._work_has(ep["work_dir"], "lips_nets/ranges.json"):
             try:
                 storage.fetch_work_files(show, ep, force=True)
@@ -2475,11 +2636,13 @@ class Runner:
                 self._worker_cmd(j, ["ffmpeg", "-v", "error", "-y", "-i", a["path"], "-map", "0:v:0", "-map", "0:a:0?",
                                      "-vf", "scale=-2:'min(540,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
                                      "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*0.5)",
-                                     "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", str(out)])
+                                     "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", str(out)],
+                                 defer_wait=False)
             dub_out = Path(work) / timeline.DUB_PREVIEW
             if d and not dub_out.exists():
                 self._worker_cmd(j, ["ffmpeg", "-v", "error", "-y", "-i", d["path"], "-map", "0:a:0", "-c:a", "aac",
-                                     "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(dub_out)])
+                                     "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(dub_out)],
+                                 defer_wait=False)
             if d:
                 # Masters stay in R2. Do not stat the local path — that is what failed WBT 101–104
                 # after ffmpeg already ran on the rented machine.
@@ -2524,7 +2687,10 @@ class Runner:
         out = Path(work) / timeline.SHARPNESS
         tool = Path(timeline.__file__).with_name("sharpness_tool.py")
         cmd = [str(cfg.pipeline_python), str(tool), "--video", str(video), "--out", str(out)]
-        if not self._worker_cmd(j, cmd):
+        ran = self._worker_cmd(j, cmd)
+        if ran == "watch":
+            return
+        if not ran:
             with open(j["log_path"], "a") as f:
                 timeline.make_sharpness(work, video, cfg.pipeline_python, log=lambda m: f.write(m + "\n"))
         self._set(j, status="done", progress=1, finished=now(), message="sharpness measured")
@@ -2604,7 +2770,10 @@ class Runner:
                 # This image has dubstitch.py, so the old path ran Google's fallback on Render without
                 # config.json (WBT 101–109). Keep the fallback on a rented machine when the file is gone.
                 if (not (W / "config.json").is_file()) or not (cfg.scripts / "dubstitch.py").is_file():
-                    if not self._worker_cmd(j, full):
+                    ran = self._worker_cmd(j, full)
+                    if ran == "watch":
+                        return
+                    if not ran:
                         raise RuntimeError("translate needs config.json and the pipeline scripts; Retry after they are in R2")
                     return
                 p = subprocess.run(full, cwd=self._local_cwd(), capture_output=True, text=True)
@@ -2734,6 +2903,8 @@ class Runner:
                               message="every flagged row has a decision; the cut continues on one machine")
                     return
                 n = self._mkdec(j, work)
+                if ((j.get("params") or {}).get("cloud_watch") or {}).get("ids"):
+                    return
                 self._set(j, status="done", progress=1, finished=now(),
                           message=f"every flagged row has a decision (mkdec.py: {n})")
                 return
@@ -2759,7 +2930,10 @@ class Runner:
         against its text by the skill's own tool)."""
         w = Path(work); spec = self._write_spec(work)
         mkdec = cfg.scripts / "mkdec.py"
-        if self._worker_cmd(j, [str(cfg.pipeline_python), str(mkdec), str(w), str(spec)]):
+        ran = self._worker_cmd(j, [str(cfg.pipeline_python), str(mkdec), str(w), str(spec)])
+        if ran == "watch":
+            return "mkdec watching a rented machine"
+        if ran:
             return "mkdec on a rented machine"
         if not mkdec.is_file():
             raise RuntimeError("mkdec.py is not on this machine")

@@ -2431,3 +2431,23 @@ def test_account_usage_reads_runpod_balance(monkeypatch):
     got = cloud.account_usage(ttl=0)
     assert got["balance"] == 41.2 and got["spend_per_hr"] == 1.05
     assert got["cpu"]["running"] == 3 and got["gpu"]["running"] == 1
+
+
+def test_lip_scan_defer_wait_returns_job_ids(tmp_path, monkeypatch, ep):
+    show, episode = ep
+    FakeCloud(tmp_path / "bucket").install(monkeypatch)
+    res = cloud.lip_scan({}, show, episode, duration_s=30.0, n_pieces=2, log=lambda m: None, defer_wait=True)
+    assert res["pending"] is True
+    assert res["watch"]["mode"] == "lip_scan"
+    assert len(res["watch"]["ids"]) == 2
+    assert not (Path(episode["work_dir"]) / "lips_nets" / "ranges.json").exists()
+
+
+def test_lip_scan_tick_closes_when_ranges_are_already_on_disk(tmp_path, ep):
+    show, episode = ep
+    nets = Path(episode["work_dir"]) / "lips_nets"
+    nets.mkdir()
+    (nets / "ranges.json").write_text("[[0.0, 15.0]]")
+    (nets / "range_0_15.json").write_text("{}")
+    out = cloud.lip_scan_tick(show, episode, {"n_pieces": 1, "ids": ["old"]})
+    assert out.get("ok") and out["files"] == 1

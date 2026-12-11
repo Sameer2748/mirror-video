@@ -519,6 +519,47 @@ def _status_log(st):
     return str(out or "")
 
 
+def snapshot_jobs(job_ids, kind="cpu"):
+    """One status pass, no sleep. -> done, failed, pending, on_machine, waiting.
+
+    The website tick uses this so a wait-thread does not have to sit on Render until RunPod finishes."""
+    done, failed, pending = {}, {}, []
+    on_machine = waiting = 0
+    for jid in job_ids:
+        try:
+            st = status(jid, kind=kind)
+        except urllib.error.HTTPError as ex:
+            if getattr(ex, "code", None) in (400, 404, 410, 422):
+                failed[jid] = "the machine job is gone"
+            else:
+                pending.append(jid)
+            continue
+        except json.JSONDecodeError:
+            pending.append(jid)
+            continue
+        except (urllib.error.URLError, TimeoutError):
+            pending.append(jid)
+            continue
+        if not st:
+            pending.append(jid)
+            continue
+        state = st.get("status")
+        if state == "COMPLETED":
+            done[jid] = st
+        elif state in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            failed[jid] = str(st.get("error") or st.get("output") or state)[:300]
+        elif state == "IN_PROGRESS":
+            on_machine += 1
+            pending.append(jid)
+        elif state == "IN_QUEUE":
+            waiting += 1
+            pending.append(jid)
+        else:
+            pending.append(jid)
+    return {"done": done, "failed": failed, "pending": pending,
+            "on_machine": on_machine, "waiting": waiting}
+
+
 def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=None, finished=None,
          progress_stuck_s=None):
     """Wait for every job. -> ({job id: status}, [failed job ids with their reason]).
@@ -748,7 +789,8 @@ def _keep_or_fail_empty_lip_pieces(empty, cuts, nets, duration_s, log):
     return kept
 
 
-def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=None, tries=3, release_log=None):
+def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=None, tries=3, release_log=None,
+             defer_wait=False):
     """Scan the whole source video on rented machines and write `<work>/lips_nets` exactly as the local step would.
 
     The episode is cut into the pipeline's own pieces and shared between machines. A share that fails (a slow or
@@ -778,6 +820,15 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
                           "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
             log(f"lip piece {i}: sent to a rented cpu machine (job {jid})")
             jobs[jid] = (i, mine, ok)
+        if defer_wait:
+            return {"pending": True, "watch": {
+                "mode": "lip_scan", "kind": "cpu", "name": "lip_gpu",
+                "ids": list(jobs),
+                "pieces": {jid: {"i": i, "ranges": mine, "ok": ok} for jid, (i, mine, ok) in jobs.items()},
+                "send": send, "video_key": key, "duration_s": float(duration_s),
+                "n_pieces": len(shares), "cuts": cuts, "tries": tries, "hard_tries": hard_tries,
+                "t0": t0, "worker_s": worker_s, "retries": retries,
+            }}
         # Lip pieces often sit IN_QUEUE longer than 45s while other CPU jobs run. Do not
         # cancel them as 'idle ignore' mid-scan — that is what failed KOTU 44–50.
         done, failed = wait(list(jobs), on_progress=on_progress, stuck_s=600,
@@ -853,6 +904,96 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
         raise RuntimeError(f"{len(missing)} pieces are missing, e.g. {missing[:3]}")
     log(f"{files} range files in {time.time() - t0:.0f} s (workers used {worker_s:.0f} s, {retries} retries)")
     return {"pieces": len(shares), "files": files, "seconds": round(time.time() - t0, 1),
+            "worker_seconds": round(worker_s, 1), "retries": retries}
+
+
+def lip_scan_tick(show, ep, watch, log=print):
+    """One tick of a deferred lip scan: collect finished pieces, resubmit failures, close when ranges.json is whole."""
+    nets = Path(ep["work_dir"]) / "lips_nets"
+    nets.mkdir(parents=True, exist_ok=True)
+    if (nets / "ranges.json").is_file():
+        cuts = json.loads((nets / "ranges.json").read_text())
+        files = len(list(nets.glob("range_*.json")))
+        return {"ok": True, "files": files, "pieces": int(watch.get("n_pieces") or 0),
+                "seconds": 0, "worker_seconds": float(watch.get("worker_s") or 0),
+                "retries": int(watch.get("retries") or 0)}
+    pieces = dict(watch.get("pieces") or {})
+    ids = list(watch.get("ids") or pieces)
+    snap = snapshot_jobs(ids, kind="cpu")
+    collected = set(watch.get("collected") or [])
+    worker_s = float(watch.get("worker_s") or 0)
+    retries = int(watch.get("retries") or 0)
+    send = watch.get("send")
+    video_key = watch.get("video_key")
+    for jid, st in (snap.get("done") or {}).items():
+        if jid in collected:
+            continue
+        meta = pieces.get(jid) or {}
+        i, ok = meta.get("i"), meta.get("ok")
+        if ok:
+            tar = nets.parent / f"_piece_{int(i):02d}.tar.gz"
+            storage.download(ok, tar)
+            with tarfile.open(tar) as tf:
+                tf.extractall(nets.parent / "_piece")
+            for f in (nets.parent / "_piece" / "lips_nets").glob("range_*.json"):
+                f.replace(nets / f.name)
+            tar.unlink(missing_ok=True)
+        collected.add(jid)
+        worker_s += (st.get("executionTime") or 0) / 1000
+    new_ids = list(snap.get("pending") or [])
+    new_pieces = {jid: pieces[jid] for jid in new_ids if jid in pieces}
+    for jid, reason in (snap.get("failed") or {}).items():
+        meta = pieces.get(jid) or {}
+        i, mine, ok = meta.get("i"), meta.get("ranges"), meta.get("ok")
+        if i is None or mine is None:
+            continue
+        video = storage.presign(video_key, 10800)
+        ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{int(i):02d}.tar.gz")
+        nid = submit({"step": "lip_scan", "inputs": {"video": video},
+                      "args": {"ranges": mine, "device": "cpu"},
+                      "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
+        log(f"lip piece {i}: sent again ({reason[:80]}) (job {nid})")
+        new_pieces[nid] = {"i": i, "ranges": mine, "ok": ok}
+        new_ids.append(nid)
+        retries += 1
+    watch = dict(watch)
+    watch["ids"] = new_ids
+    watch["pieces"] = new_pieces
+    watch["collected"] = list(collected)
+    watch["worker_s"] = worker_s
+    watch["retries"] = retries
+    n_pieces = int(watch.get("n_pieces") or max(len(collected) + len(new_ids), 1))
+    if new_ids:
+        return {"pending": True, "watch": watch,
+                "info": {"on_machine": snap.get("on_machine") or 0, "waiting": snap.get("waiting") or 0,
+                         "done": len(collected), "total": n_pieces}}
+    cuts = watch.get("cuts") or []
+    empty = _empty_lip_pieces(nets, cuts)
+    if empty and int(watch.get("empty_tries") or 0) < int(watch.get("tries") or 3):
+        extra = int(watch.get("empty_tries") or 0)
+        log(f"{len(empty)} piece(s) came back empty; scanning them again")
+        video = storage.presign(video_key, 10800)
+        ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra:02d}.tar.gz")
+        nid = submit({"step": "lip_scan", "inputs": {"video": video},
+                      "args": {"ranges": empty, "device": "cpu"},
+                      "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
+        watch["ids"] = [nid]
+        watch["pieces"] = {nid: {"i": 1000 + extra, "ranges": empty, "ok": ok}}
+        watch["empty_tries"] = extra + 1
+        watch["collected"] = []
+        return {"pending": True, "watch": watch,
+                "info": {"on_machine": 0, "waiting": 1, "done": 0, "total": 1}}
+    if empty:
+        duration_s = float(watch.get("duration_s") or 0)
+        cuts = _keep_or_fail_empty_lip_pieces(empty, cuts, nets, duration_s, log)
+    (nets / "ranges.json").write_text(json.dumps(cuts))
+    files = len(list(nets.glob("range_*.json")))
+    want = len(cuts)
+    if files < want:
+        raise RuntimeError(f"the cloud returned {files} of {want} range files")
+    t0 = float(watch.get("t0") or time.time())
+    log(f"{files} range files in {time.time() - t0:.0f} s (workers used {worker_s:.0f} s, {retries} retries)")
+    return {"ok": True, "files": files, "pieces": n_pieces, "seconds": round(time.time() - t0, 1),
             "worker_seconds": round(worker_s, 1), "retries": retries}
 
 
@@ -2195,7 +2336,7 @@ def _loose_output_puts(show, ep):
 
 
 def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeout=7200, preset_files=None, kind="cpu",
-                release_log=None, retry_wait=60):
+                release_log=None, retry_wait=60, defer_wait=False):
     """Run one pipeline step on a rented machine. -> the worker's answer.
 
     The episode's small work files go up as one tar, the big inputs as signed GET links. The worker GETs
@@ -2370,6 +2511,14 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
             break
         jid = submit(job, kind=kind)
         log(f"{name}: sent to a rented {kind} machine (job {jid})" + (f" (ticket {n + 1})" if n else ""))
+        if defer_wait:
+            payload = {k: v for k, v in job.items() if k != "env"}
+            return {"pending": True, "watch": {
+                "mode": "command", "kind": kind, "name": name, "ids": [jid], "send": send,
+                "back_work": back_work, "back_out": back_out, "there": there,
+                "deadline": deadline, "tries": n, "payload": payload,
+                "work_in_key": work_in_key, "out_in_key": out_in_key, "file_keys": file_keys,
+            }}
         done, failed = wait([jid], on_progress=on_progress, timeout=left, kind=kind,
                             finished=_tail_finished)
         if not failed:
@@ -2384,7 +2533,18 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
         _resign()
     if failed:
         raise RuntimeError(f"the cloud could not run {name}: {list(failed.values())[0]}")
-    res = (list(done.values())[0] or {}).get("output") or {}
+    return apply_command_result(db, show, ep, {
+        "name": name, "back_work": back_work, "back_out": back_out, "there": there,
+    }, list(done.values())[0], log)
+
+
+def apply_command_result(db, show, ep, watch, st, log=print):
+    """Ingest a COMPLETED command visit. Used by the wait path and by the tick watcher."""
+    name = watch["name"]
+    back_work, back_out = watch["back_work"], watch["back_out"]
+    there = watch.get("there") or []
+    W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
+    res = (st or {}).get("output") or {}
     if isinstance(res, str):
         res = {"log": res}
     if res.get("log"):
@@ -2472,6 +2632,54 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
     log(f"{name}: done in {res.get('seconds')} s; "
         f"{sum(v.get('files', 0) for v in sent.values() if isinstance(v, dict))} files came back")
     return res
+
+
+def step_outputs_ready(show, ep, name):
+    """True when this visit's result files are already in R2, so a leftover watch can close."""
+    rels = list(STEP_OUTPUT_FILES.get(name) or ())
+    if name == "facemap":
+        rels = list(rels) + ["broll_library/face_map.json"]
+    if name == "lip_gpu":
+        rels = list(rels) + ["lips_nets/ranges.json"]
+    if not rels:
+        return False
+    try:
+        return all(storage.head(storage.work_key(show, ep, rel)) for rel in rels)
+    except Exception:
+        return False
+
+
+def resubmit_command(watch, log=print):
+    """New RunPod ticket for the same packed visit (expired signed URLs get refreshed)."""
+    job = dict(watch.get("payload") or {})
+    if ai_key_allowed():
+        job["env"] = {k: v for k in ("OPENROUTER_API_KEY", "OPENROUTER_CLAUDE_MODEL", "OPENROUTER_FAST_MODEL",
+                                     "OPENROUTER_BASE", "AI_PROVIDER", "AI_CACHE")
+                      if (v := envfile.get(k))}
+    kind = watch.get("kind") or "cpu"
+    name = watch.get("name") or "step"
+    work_in_key, out_in_key = watch.get("work_in_key"), watch.get("out_in_key")
+    file_keys = watch.get("file_keys") or {}
+    back_work, back_out = watch.get("back_work"), watch.get("back_out")
+    if work_in_key:
+        job["work_in"] = storage.presign(work_in_key, 10800)
+    if out_in_key:
+        job["out_in"] = storage.presign(out_in_key, 10800)
+    if file_keys:
+        job.setdefault("files", {})
+        for token, r2k in file_keys.items():
+            job["files"][token] = storage.presign(r2k, 10800)
+    if back_work and back_out:
+        job["outputs"] = {"work": storage.presign(back_work, 10800, method="PUT"),
+                          "out": storage.presign(back_out, 10800, method="PUT"),
+                          "loose": job.get("outputs", {}).get("loose") or {}}
+    jid = submit(job, kind=kind)
+    log(f"{name}: sent to a rented {kind} machine (job {jid}) (ticket {int(watch.get('tries') or 0) + 1})")
+    watch = dict(watch)
+    watch["ids"] = [jid]
+    watch["tries"] = int(watch.get("tries") or 0) + 1
+    watch["payload"] = {k: v for k, v in job.items() if k != "env"}
+    return watch
 
 
 # The existing worker only knows one command (`step: command`). The render tail is several commands that must
@@ -2615,7 +2823,7 @@ def _fill_tokens(arg, places):
 
 
 def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeout=7200, kind="cpu",
-              name="render_tail", release_log=None):
+              name="render_tail", release_log=None, defer_wait=False):
     """Run several pipeline steps on ONE rented machine, in order. -> the worker's answer.
 
     `named_cmds` is [(name, cmd), ...] with this machine's paths, exactly as the runner would have run them
@@ -2693,7 +2901,7 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
                        [cfg.pipeline_python if hasattr(cfg, "pipeline_python") else "{py}",
                         str(W / "_cloud_chain.py")],
                        cfg, log=log, on_progress=on_progress, timeout=timeout, preset_files=files, kind=kind,
-                       release_log=release_log)
+                       release_log=release_log, defer_wait=defer_wait)
 
 
 def _file_in_cloud(db, show, ep, path):
