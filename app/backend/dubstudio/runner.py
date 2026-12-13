@@ -621,6 +621,8 @@ class Runner:
             return False
         if step == "lip_gpu":
             return "range files in " in text
+        if step == "lip_mesh":
+            return "lip mesh on one rented machine" in text or "(lip_mesh, lip_merge)" in text
         if step == "publish":
             return "files queued for the cloud" in text or "files to the cloud" in text
         if step == "facemap":
@@ -640,6 +642,11 @@ class Runner:
         if (j.get("step") or "") == "facemap":
             ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
             if ep and self._work_has(ep.get("work_dir"), "broll_library/face_map.json"):
+                return True
+        if (j.get("step") or "") in ("lip_mesh", "lip_merge"):
+            ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+            if ep and (self._work_has(ep.get("work_dir"), "lips_range")
+                       or self._work_has(ep.get("work_dir"), "lips_range.json")):
                 return True
         return False
 
@@ -663,9 +670,20 @@ class Runner:
             msg = "publish already queued files to the cloud; leftover row after a restart"
         elif step == "facemap":
             msg = "face map already finished; leftover row after a restart"
+        elif step == "lip_mesh":
+            msg = "lip mesh already finished; leftover row after a restart"
+        elif step == "lip_merge":
+            msg = "lip merge already finished; leftover row after a restart"
         else:
             msg = "step already finished; leftover row after a restart"
         self._set(j, status="done", progress=1, finished=now(), message=msg)
+        if step == "lip_mesh":
+            merge = self.db.one(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='lip_merge'",
+                (j["episode_id"], j["run"]))
+            if merge and merge.get("status") not in DONE:
+                self._set(merge, status="done", progress=1, finished=now(),
+                          message="lip merge already finished with the mesh visit")
         watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
         for i in watch.get("to_mark") or []:
             if i == j["id"]:
@@ -1797,19 +1815,20 @@ class Runner:
         return False
 
     def _wait_for_step(self, j, step):
-        """Hold this job (no machine rented yet) until `step` has finished. -> False if this job was cancelled."""
-        while not self.stop.is_set():
-            if j["id"] in self.cancelled:
-                self._set(j, status="cancelled", finished=now(), message="cancelled")
-                return False
-            other = self.db.one("SELECT status FROM jobs WHERE episode_id=? AND run=? AND step=?",
-                                (j["episode_id"], j["run"], step))
-            if not other or other["status"] in DONE:
-                return True
-            if other["status"] in ("failed", "cancelled", "blocked"):
-                raise RuntimeError(f"{step} did not finish ({other['status']})")
-            self._set(j, message=f"waiting for {step} before renting a machine")
-            time.sleep(1.0)
+        """True when `step` is already finished. Do not sleep here: a wait-loop holds Running for hours
+        (IMTS FR-DE 320: manifest waited for lip_merge while merge stayed waiting). The tick starts this
+        job again when the dependency is done."""
+        if j["id"] in self.cancelled:
+            self._set(j, status="cancelled", finished=now(), message="cancelled")
+            return False
+        other = self.db.one("SELECT status FROM jobs WHERE episode_id=? AND run=? AND step=?",
+                            (j["episode_id"], j["run"], step))
+        if not other or other["status"] in DONE:
+            return True
+        if other["status"] in ("failed", "cancelled", "blocked"):
+            raise RuntimeError(f"{step} did not finish ({other['status']})")
+        self._set(j, status="waiting", progress=0,
+                  message=f"waiting for {step} before renting a machine")
         return False
 
     def _mark_visit(self, jobs, message):

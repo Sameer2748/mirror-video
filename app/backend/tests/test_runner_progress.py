@@ -711,6 +711,47 @@ def test_empty_match_visit_closes_when_check_already_passed(tmp_path, monkeypatc
     assert db.one("SELECT status FROM jobs WHERE id=?", (aid,))["status"] == "done"
 
 
+def test_wait_for_step_parks_when_lip_merge_is_not_done(tmp_path, monkeypatch):
+    """Cut/manifest must not sit Running in a sleep loop until merge finishes (IMTS FR 320)."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="IMTS", code="IMTSFRDE", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=320, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    mid = db.insert("jobs", episode_id=eid, run=1, step="manifest", ord=1, status="running",
+                    needs=["sheet"], resource="cpu")
+    db.insert("jobs", episode_id=eid, run=1, step="lip_merge", ord=2, status="waiting",
+              needs=["lip_mesh"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    j = db.one("SELECT * FROM jobs WHERE id=?", (mid,))
+    assert r._wait_for_step(j, "lip_merge") is False
+    row = db.one("SELECT * FROM jobs WHERE id=?", (mid,))
+    assert row["status"] == "waiting"
+    assert "lip_merge" in (row.get("message") or "")
+
+
+def test_closing_finished_mesh_also_closes_waiting_merge(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    sid = db.insert("shows", name="IMTS", code="IMTSFRDE", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=320, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    mesh = db.insert("jobs", episode_id=eid, run=1, step="lip_mesh", ord=1, status="running",
+                     needs=[], resource="cpu", log_path=str(tmp_path / "m.log"))
+    merge = db.insert("jobs", episode_id=eid, run=1, step="lip_merge", ord=2, status="waiting",
+                      needs=["lip_mesh"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    j = db.one("SELECT * FROM jobs WHERE id=?", (mesh,))
+    r._close_finished_orphan(j)
+    assert db.one("SELECT status FROM jobs WHERE id=?", (mesh,))["status"] == "done"
+    assert db.one("SELECT status FROM jobs WHERE id=?", (merge,))["status"] == "done"
+
+
 def test_dead_thread_marks_finished_lip_done_so_mesh_can_start(tmp_path, monkeypatch):
     """Website thread died after '97 range files in …'. Retrying lip blocked lip_mesh for hours."""
     import time
