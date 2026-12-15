@@ -742,7 +742,15 @@ class Runner:
 
     def retry(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-        if not j or j["status"] in ACTIVE:
+        if not j:
+            return
+        if j["status"] in ACTIVE:
+            # A render sitting IN_PROGRESS is still ACTIVE; retry() used to no-op (KOTU 13/16/127).
+            self.cancel(job_id)
+            j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+            if not j:
+                return
+        if j["status"] in ACTIVE:
             return
         self.cancelled.discard(job_id)
         down = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? AND status IN ('cancelled','blocked')",

@@ -71,6 +71,26 @@ def test_retry_check_without_rerender_waits_for_translate_and_does_not_start_ren
     assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
 
 
+def test_retry_of_a_running_render_cancels_then_requeues(tmp_path, monkeypatch):
+    """Retry used to no-op while status=running, so zombie render tails could not be kicked."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="KOTU", code="KOTUFRUSSUBS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=13, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    rid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", attempt=2, message="on a machine")
+    db.insert("jobs", episode_id=eid, run=1, step="verify", ord=2, status="waiting",
+              needs=["render"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._room_for = lambda eid: False
+    r.retry(rid)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (rid,))
+    assert j["status"] == "waiting"
+    assert (j["attempt"] or 0) >= 3
+
+
 def test_abandon_scratch_run_retries_the_failed_step_of_the_previous_run(tmp_path, monkeypatch):
     """Process again after a failed render used to start lip-scan from zero. Drop that new run and
     retry the old render instead."""

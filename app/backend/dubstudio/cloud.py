@@ -400,17 +400,16 @@ def health_cached(kind="cpu", ttl=5):
 
 
 def idle_ignoring_queue(kind="cpu", snap=None):
-    """True when the farm is idle and still not taking IN_QUEUE tickets.
+    """True when idle boxes exist and tickets are still sitting IN_QUEUE.
 
-    Idle + a backlog is not enough: lip scan sends 8 tickets while other episodes already
-    occupy boxes. Those tickets wait in the RunPod line. Cancelling them at 45s is what
-    printed '8 share(s) still failing after 3 tries' while GPUs sat unused (lip is CPU)."""
+    Serverless often picks a fresh /run and ignores an old id. Other jobs can be
+    running at the same time (KOTU FR US SUBS 16 sat IN_QUEUE while 20 boxes were idle).
+    Lip shares that are waiting for *capacity* (idle=0) are not this case — wait()
+    still uses a longer stuck_s for those."""
     h = snap if snap is not None else health_cached(kind)
     if not h:
         return False
     w, j = h.get("workers") or {}, h.get("jobs") or {}
-    if int(w.get("running") or 0) > 0:
-        return False
     return int(w.get("idle") or 0) > 0 and int(j.get("inQueue") or 0) > 0
 
 
@@ -579,6 +578,7 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
     done, failed, start = {}, {}, time.time()
     queued_since = {}
     progress_since = {}
+    progress_exec = {}
     assigned = set()
     empty_since = None
     if stuck_s is None:
@@ -609,16 +609,30 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
             if state == "COMPLETED":
                 queued_since.pop(jid, None)
                 progress_since.pop(jid, None)
+                progress_exec.pop(jid, None)
                 assigned.discard(jid)
                 done[jid] = st
             elif state in ("FAILED", "CANCELLED", "TIMED_OUT"):
                 queued_since.pop(jid, None)
                 progress_since.pop(jid, None)
+                progress_exec.pop(jid, None)
                 assigned.discard(jid)
                 failed[jid] = str(st.get("error") or st.get("output") or state)[:300]
             elif state == "IN_PROGRESS":
                 queued_since.pop(jid, None)
-                progress_since.setdefault(jid, now_t)
+                exec_ms = st.get("executionTime")
+                try:
+                    exec_ms = int(exec_ms) if exec_ms is not None else None
+                except (TypeError, ValueError):
+                    exec_ms = None
+                prev_exec = progress_exec.get(jid)
+                advanced = False
+                if exec_ms is not None and (prev_exec is None or exec_ms > prev_exec):
+                    progress_exec[jid] = exec_ms
+                    progress_since[jid] = now_t
+                    advanced = True
+                else:
+                    progress_since.setdefault(jid, now_t)
                 assigned.add(jid)
                 if callable(finished) and finished(st):
                     try:
@@ -629,14 +643,17 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                     assigned.discard(jid)
                     queued_since.pop(jid, None)
                     progress_since.pop(jid, None)
+                    progress_exec.pop(jid, None)
                     continue
-                if progress_stuck_s is not None and now_t - progress_since[jid] >= progress_stuck_s:
+                if (not advanced and progress_stuck_s is not None
+                        and now_t - progress_since[jid] >= progress_stuck_s):
                     try:
                         cancel(jid, kind=kind)
                     except Exception:
                         pass
                     failed[jid] = f"on a machine with no finish after {int(progress_stuck_s)} s"
                     progress_since.pop(jid, None)
+                    progress_exec.pop(jid, None)
                     assigned.discard(jid)
                     continue
                 on_machine += 1
@@ -1343,6 +1360,24 @@ def _work_tar_relpaths(W, name):
 def produced_work_files(name):
     """Small files this visit must leave in the work folder before dependents may start."""
     return list(STEP_OUTPUT_FILES.get(name) or ())
+
+
+def chain_finished_without_videos(name, output):
+    """True when a render-tail visit returned COMPLETED but put no videos.
+
+    The website used to mark render done from the worker status. KOTU FR US SUBS
+    13/16/127 sat IN_PROGRESS then COMPLETED/timeout with nothing in R2."""
+    if name not in CHAIN_NAMES and name not in ("tail", "render_tail"):
+        return None
+    sent = (output or {}).get("sent")
+    if not sent:
+        return None
+    if sent.get("out") or sent.get("work"):
+        return None
+    loose = sent.get("loose") if isinstance(sent.get("loose"), dict) else {}
+    if loose.get("out") or loose.get("work"):
+        return None
+    return "completed with no output videos"
 
 
 def ensure_work_for_cloud(show, ep, name, log=print):
@@ -2310,8 +2345,11 @@ def _transient_cloud_error(msg):
     return any(x in s for x in (
         "http error 500", "http error 502", "http error 503", "http error 504",
         "internal server error", "bad gateway", "gateway timeout", "service unavailable",
-        "connection reset", "remote disconnected", "timed out",
+        "connection reset", "remote disconnected", "timed out", "timeout",
         "idle workers ignored the queue",
+        "on a machine with no finish",
+        "completed with no output videos",
+        "the machine job is gone",
     ))
 
 
@@ -2519,10 +2557,17 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
                 "deadline": deadline, "tries": n, "payload": payload,
                 "work_in_key": work_in_key, "out_in_key": out_in_key, "file_keys": file_keys,
             }}
+        stall = envfile.number("DUBSTUDIO_PROGRESS_STUCK_SECONDS", 10800)
         done, failed = wait([jid], on_progress=on_progress, timeout=left, kind=kind,
-                            finished=_tail_finished)
+                            finished=_tail_finished,
+                            progress_stuck_s=stall if stall > 0 else None)
         if not failed:
-            break
+            res0 = (list(done.values())[0] or {}).get("output") or {}
+            miss = chain_finished_without_videos(name, res0)
+            if miss:
+                failed = {jid: miss}
+            else:
+                break
         reason = list(failed.values())[0]
         if not _transient_cloud_error(reason):
             break

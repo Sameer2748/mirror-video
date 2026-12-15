@@ -214,12 +214,13 @@ def test_unknown_tickets_fail_when_the_farm_is_empty(monkeypatch):
     assert cancelled == ["ghost"]
 
 
-def test_queued_lip_tickets_are_not_cancelled_while_cpus_are_working(monkeypatch):
+def test_queued_tickets_wait_when_there_is_no_idle_capacity(monkeypatch):
+    """Idle=0: tickets are waiting for a box, not ignored. Do not cancel."""
     cancelled = []
     monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_QUEUE"})
     monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
     monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
-        "workers": {"idle": 17, "running": 7}, "jobs": {"inQueue": 38, "inProgress": 7}})
+        "workers": {"idle": 0, "running": 7}, "jobs": {"inQueue": 38, "inProgress": 7}})
     cloud._health_memo.clear()
     done, failed = cloud.wait(["lip-piece"], poll=0, timeout=1, stuck_s=0)
     assert cancelled == []
@@ -227,11 +228,60 @@ def test_queued_lip_tickets_are_not_cancelled_while_cpus_are_working(monkeypatch
     assert done == {}
 
 
+def test_queued_ticket_is_resent_when_idle_boxes_ignore_it(monkeypatch):
+    """KOTU 16: IN_QUEUE while other jobs ran and idle boxes sat unused."""
+    cancelled = []
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_QUEUE"})
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 17, "running": 7}, "jobs": {"inQueue": 38, "inProgress": 7}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["render-tail"], poll=0, timeout=5, stuck_s=0)
+    assert cancelled == ["render-tail"]
+    assert failed == {"render-tail": "idle workers ignored the queue"}
+    assert done == {}
+
+
 def test_idle_ignoring_queue_needs_idle_and_backlog():
     assert cloud.idle_ignoring_queue(snap={"workers": {"idle": 18, "running": 0}, "jobs": {"inQueue": 181}})
-    assert not cloud.idle_ignoring_queue(snap={"workers": {"idle": 18, "running": 8}, "jobs": {"inQueue": 75}})
+    assert cloud.idle_ignoring_queue(snap={"workers": {"idle": 18, "running": 8}, "jobs": {"inQueue": 75}})
     assert not cloud.idle_ignoring_queue(snap={"workers": {"idle": 0}, "jobs": {"inQueue": 181}})
     assert not cloud.idle_ignoring_queue(snap={"workers": {"idle": 18}, "jobs": {"inQueue": 0}})
+
+
+def test_execution_time_growth_is_progress(monkeypatch):
+    """A long render whose executionTime keeps rising is not stalled."""
+    cancelled, n = [], {"i": 0}
+
+    def status(jid, kind="cpu"):
+        n["i"] += 1
+        if n["i"] >= 5:
+            return {"status": "COMPLETED", "output": {}}
+        return {"status": "IN_PROGRESS", "executionTime": n["i"] * 1000}
+
+    monkeypatch.setattr(cloud, "status", status)
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {"workers": {"idle": 0}, "jobs": {"inQueue": 0}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["tail"], poll=0, timeout=5, progress_stuck_s=0)
+    assert cancelled == []
+    assert failed == {}
+    assert set(done) == {"tail"}
+
+
+def test_chain_finished_without_videos():
+    assert cloud.chain_finished_without_videos("render_tail", {}) is None
+    assert cloud.chain_finished_without_videos("render_tail", {"sent": {}}) is None
+    assert cloud.chain_finished_without_videos("render_tail", {"sent": {"out": {"bytes": 12}}}) is None
+    assert cloud.chain_finished_without_videos("render_tail", {"sent": {"loose": {"out": {"a.mp4": 1}}}}) is None
+    assert cloud.chain_finished_without_videos("render_tail", {"sent": {"ignored": True}}) == "completed with no output videos"
+    assert cloud.chain_finished_without_videos("facemap", {}) is None
+
+
+def test_timeout_and_empty_output_are_transient():
+    assert cloud._transient_cloud_error("cloud watch: executionTimeout exceeded")
+    assert cloud._transient_cloud_error("completed with no output videos")
+    assert cloud._transient_cloud_error("on a machine with no finish after 10800 s")
 
 
 def test_factory_queue_full_when_backlog_beats_idle(monkeypatch):
