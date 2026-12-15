@@ -174,7 +174,7 @@ def _persist(db, d):
     if row:
         db.ex("UPDATE settings SET value=? WHERE key=?", (payload, PAUSE_DB_KEY))
     else:
-        db.insert("settings", key=PAUSE_DB_KEY, value=payload)
+        db.ex("INSERT INTO settings (key, value) VALUES (?, ?)", (PAUSE_DB_KEY, payload))
 
 
 def _hour_usd(samples, now, spend):
