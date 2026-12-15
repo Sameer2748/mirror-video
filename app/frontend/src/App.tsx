@@ -17,8 +17,8 @@ import Accounts from "./pages/Accounts";
 type AiStatus = {
   configured: boolean; model?: string; spend?: number; max_budget?: number; error?: string;
   credits_left?: number; credits_used?: number; credits_total?: number;
-  hour_cap?: { hold?: boolean; hour_usd?: number; hour_eps?: number; usd_cap?: number;
-               eps_cap?: number; reason?: string | null; message?: string | null };
+  hour_cap?: { hold?: boolean; paused?: boolean; processing_off?: boolean; hour_usd?: number; hour_eps?: number; usd_cap?: number;
+               eps_cap?: number; reason?: string | null; message?: string | null; paused_by?: string | null };
   runpod?: { balance?: number; spend_per_hr?: number; lifetime?: number;
              cpu?: { running: number; idle: number }; gpu?: { running: number; idle: number } };
 };
@@ -96,8 +96,22 @@ function HourCapBanner() {
     const t = setTimeout(() => setHide(true), left);
     return () => clearTimeout(t);
   }, [key]);
+  if (cap?.paused) return null;
   if (!cap?.hold || !cap.message || hide) return null;
   return <div className="error hour-cap-banner">{cap.message}</div>;
+}
+
+function PauseBanner() {
+  const [s, setS] = useState<AiStatus | null>(null);
+  useEffect(() => {
+    const load = () => api.get<AiStatus>("/api/ai/status").then(setS).catch(() => setS(null));
+    load();
+    const t = setInterval(load, 20000);
+    return () => clearInterval(t);
+  }, []);
+  const cap = s?.hour_cap;
+  if (!cap?.paused) return null;
+  return <div className="error hour-cap-banner">{cap.message || "Processing is off. Episodes can still queue."}</div>;
 }
 
 export function BrandMark() {
@@ -118,6 +132,35 @@ function WhoAmI({ me, onOut }: { me: User | null; onOut: () => void }) {
       </span>
       <button className="small ghost" onClick={onOut}>Sign out</button>
     </div>
+  );
+}
+
+function ProcessingSwitch() {
+  const [paused, setPaused] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => api.get<AiStatus>("/api/ai/status").then((s) => setPaused(!!s.hour_cap?.paused)).catch(() => {});
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 20000);
+    return () => clearInterval(t);
+  }, []);
+  async function toggle() {
+    if (paused == null || busy) return;
+    const next = !paused;
+    if (next && !confirm("Turn processing off? People can still add shows from a sheet. Episodes wait in the queue and OpenRouter is not spent until you turn it on.")) return;
+    setBusy(true);
+    try {
+      const r = await api.post<{ paused: boolean }>("/api/queue/pause", { paused: next });
+      setPaused(!!r.paused);
+    } catch { /* keep last */ }
+    setBusy(false);
+  }
+  if (paused == null) return null;
+  return (
+    <button className={`nav-item processing-switch ${paused ? "is-off" : ""}`} onClick={toggle} disabled={busy}
+      title={paused ? "Processing is off. Sheet uploads still queue." : "Processing is on. Click to hold the queue."}>
+      {paused ? "⏸ Processing off" : "▶ Processing on"}
+    </button>
   );
 }
 
@@ -142,6 +185,7 @@ function Sidebar({ me, onOut }: { me: User | null; onOut: () => void }) {
       {manas && <NavLink to="/renders" className="nav-item">▤ Render queue{active ? <><span className="grow" /><span className="chip chip-blue" style={{ padding: "1px 7px" }}>{active}</span></> : null}</NavLink>}
       {manas && <NavLink to="/account" className="nav-item">◉ Accounts</NavLink>}
       <NavLink to="/settings" className="nav-item">⚙ Settings</NavLink>
+      {manas && <ProcessingSwitch />}
       {shows.length > 0 && <div className="side-label">Shows</div>}
       <div className="side-shows">
       {shows.map((s) => {
@@ -187,13 +231,14 @@ export default function App() {
       <Sidebar me={me} onOut={signOut} />
       <main className="main">
         <div className="main-body">
+          <PauseBanner />
           <HourCapBanner />
           <Routes>
             <Route path="/" element={<Shows />} />
             <Route path="/shows/new" element={<NewShow />} />
             <Route path="/renders" element={isManas(me) ? <Renders /> : <Navigate to="/" replace />} />
             <Route path="/account" element={isManas(me) ? <Accounts me={me} onMe={setMe} /> : <Navigate to="/" replace />} />
-            <Route path="/settings" element={<Settings />} />
+            <Route path="/settings" element={<Settings me={me} />} />
             <Route path="/shows/:sid" element={<ShowPage />} />
             <Route path="/shows/:sid/new-episode" element={<NewEpisode />} />
             <Route path="/shows/:sid/bulk/:bid" element={<BulkStatus />} />

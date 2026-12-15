@@ -1555,6 +1555,24 @@ def queue():
     return runner().queue_view(db())
 
 
+@app.post("/api/queue/pause")
+def queue_pause(request: Request, body: dict = Body(...)):
+    """Manas: turn processing off/on. Sheet uploads still queue; the factory does not spend OpenRouter."""
+    from . import spend_gate
+    user = me(request)
+    if not spend_gate.can_toggle(user):
+        raise HTTPException(403, "only Manas can turn processing on or off")
+    on = bool(body.get("paused"))
+    st = spend_gate.set_paused(on, by=user.get("username"))
+    r = runner()
+    if on:
+        r._hold_openrouter_hour()
+    else:
+        r.start_next()
+        r.wake.set()
+    return {**st, "ok": True}
+
+
 @app.post("/api/queue/order")
 def queue_order(body: dict = Body(...)):
     """ids: episode ids in line order. from_scratch: Process again when the slot opens (no resume)."""

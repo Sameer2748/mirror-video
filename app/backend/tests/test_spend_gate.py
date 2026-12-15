@@ -156,7 +156,19 @@ def test_chat_is_blocked_when_the_hour_cap_holds(tmp_path, monkeypatch):
     sg.refresh(db=None, now=t0, spend=0)
     sg.refresh(db=None, now=t0 + 10, spend=200)
     monkeypatch.setattr(ai, "_req", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no OpenRouter call")))
-    with pytest.raises(RuntimeError, match="hour cap"):
+    with pytest.raises(RuntimeError, match="Factory is on hold"):
+        ai.chat("hello")
+
+
+def test_chat_is_blocked_when_manas_pauses_processing(tmp_path, monkeypatch):
+    import pytest
+    from dubstudio import ai
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    sg.set_paused(True, by="manas")
+    monkeypatch.setattr(ai, "_req", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no OpenRouter call")))
+    with pytest.raises(RuntimeError, match="Processing is off"):
         ai.chat("hello")
 
 
@@ -216,3 +228,58 @@ def test_ai_gate_stops_when_hour_cap_is_held(tmp_path, monkeypatch):
     sg.refresh(db=None, now=t0 + 10, spend=200)
     with pytest.raises(RuntimeError, match="Sameer"):
         Runner.ai_gate()
+
+
+def test_manual_pause_survives_hour_refresh_under_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    sg.set_paused(True, by="manas")
+    assert sg.paused() is True
+    assert sg.held() is True
+    t0 = 1_700_000_000
+    st = sg.refresh(db=None, now=t0, spend=10)
+    assert st["paused"] is True
+    assert st["hold"] is False
+    assert st["processing_off"] is True
+    assert "Manas" in (st["message"] or "")
+    sg.set_paused(False)
+    assert sg.held() is False
+    assert sg.refresh(db=None, now=t0 + 10, spend=10)["paused"] is False
+
+
+def test_manual_pause_parks_processing_and_sheet_still_queues(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    a = _ep(db, sid, tmp_path, 1, "processing")
+    db.insert("jobs", episode_id=a, run=1, step="analyze", ord=1, status="running", needs=[], resource="cpu")
+    fresh = _ep(db, sid, tmp_path, 2, "new")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.cancel = lambda jid: db.update("jobs", jid, status="cancelled")
+    r.episode_context = lambda eid: ({}, db.one("SELECT * FROM episodes WHERE id=?", (eid,)),
+                                     {"src_video": "v", "dub_audio": "a"})
+    created = []
+    monkeypatch.setattr(r, "create_run", lambda eid: created.append(eid) or 1)
+    sg.set_paused(True, by="manas")
+    r._hold_openrouter_hour()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (a,))["status"] == "queued"
+    assert db.one("SELECT status, message FROM jobs WHERE episode_id=?", (a,))["status"] == "waiting"
+    out = r.submit(fresh)
+    assert out["queued"] is True
+    assert created == []
+    assert db.one("SELECT status FROM episodes WHERE id=?", (fresh,))["status"] == "queued"
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (fresh,))["status"] == "queued"
+    sg.set_paused(False)
+    r.start_next()
+    assert created == [fresh]
+
+
+def test_editor_cannot_toggle_processing_pause(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setenv("ADMIN_USERNAME", "owner")
+    assert sg.can_toggle({"username": "manas"}) is True
+    assert sg.can_toggle({"username": "owner"}) is True
+    assert sg.can_toggle({"username": "luca"}) is False
+    assert sg.can_toggle({"username": "Manas"}) is True

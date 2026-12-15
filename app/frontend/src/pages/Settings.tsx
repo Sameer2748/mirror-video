@@ -1,7 +1,7 @@
 // Settings: the AI gateway (Claude for matching and translation), paths and performance, and a health check of
 // everything Dub Studio needs on this Mac. The AI key is written to app/.env and never shown again.
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isManas, User } from "../api";
 import { ErrorBox, fmtSize } from "../ui";
 
 type Storage = {
@@ -17,6 +17,39 @@ type S = {
   storage: Storage;
   accounts: { required: boolean; ttl_seconds: number; me: any; users: number };
 };
+function ProcessingSettings() {
+  const [paused, setPaused] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const load = () => api.get<{ hour_cap?: { paused?: boolean; message?: string | null } }>("/api/ai/status")
+    .then((s) => { setPaused(!!s.hour_cap?.paused); setMsg(s.hour_cap?.paused ? (s.hour_cap.message || null) : null); })
+    .catch(() => {});
+  useEffect(() => { load(); }, []);
+  async function setOn(next: boolean) {
+    setBusy(true);
+    try {
+      const r = await api.post<{ paused: boolean; message?: string | null }>("/api/queue/pause", { paused: next });
+      setPaused(!!r.paused);
+      setMsg(r.paused ? (r.message || null) : null);
+    } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
+  }
+  return (
+    <>
+      <h3>Processing queue</h3>
+      <div className="muted small-text" style={{ marginBottom: 10 }}>
+        Turn this off when OpenRouter credits are low. People can still add shows and episodes from a sheet; those wait in the queue until you turn processing on. Jobs are parked, not failed.
+      </div>
+      <div className="panel">
+        {paused ? <div className="error">{msg || "Processing is off."}</div> : <div className="ok-box">Processing is on.</div>}
+        <div className="row" style={{ gap: 8, marginTop: 12 }}>
+          <button className="primary" disabled={!!busy || paused === false} onClick={() => setOn(false)}>Turn processing on</button>
+          <button disabled={!!busy || paused === true} onClick={() => setOn(true)}>Turn processing off</button>
+        </div>
+      </div>
+    </>
+  );
+}
+
 const APP_FIELDS: [string, string, string][] = [
   ["tools_dir", "Pipeline folder (adaptation-tool)", "the folder with scripts/dubstitch.py"],
   ["pipeline_python", "Pipeline Python", "app/pipeline_env/bin/python (made by scripts/setup_pipeline.sh)"],
@@ -30,7 +63,7 @@ const APP_FIELDS: [string, string, string][] = [
   ["port", "Port", "8765"],
 ];
 
-export default function Settings() {
+export default function Settings({ me }: { me?: User | null }) {
   const [s, setS] = useState<S | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [ai, setAi] = useState({ base: "", email: "", key: "", model: "", model_fast: "" });
@@ -98,6 +131,8 @@ export default function Settings() {
     <div className="page narrow">
       <h1>Settings</h1>
       {msg && <div className={msg.err ? "error" : "ok-box"}>{msg.text}</div>}
+
+      {isManas(me) && <ProcessingSettings />}
 
       <h3>Health</h3>
       <div className={bad.length ? "warn" : "ok-box"}>{bad.length ? `${bad.length} thing${bad.length > 1 ? "s" : ""} to look at` : "Everything Mirror Video needs is in place."}</div>

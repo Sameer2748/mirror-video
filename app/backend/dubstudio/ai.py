@@ -107,9 +107,9 @@ def chat(prompt, model=None, max_tokens=4000, system=None, retries=4, temperatur
     """One call. `prompt` is a string or an OpenAI-style content list. Returns (text, usage).
     `reasoning` is forwarded as-is (e.g. {"effort": "low"} on OpenRouter Claude 5.5)."""
     try:
-        from .spend_gate import held, status as hour_status
+        from .spend_gate import held, block_message
         if held():
-            raise RuntimeError((hour_status() or {}).get("message") or "OpenRouter hour cap: factory is on hold")
+            raise RuntimeError(block_message() or "OpenRouter hour cap: factory is on hold")
     except RuntimeError:
         raise
     except Exception:

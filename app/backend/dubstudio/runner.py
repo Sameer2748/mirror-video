@@ -348,11 +348,12 @@ class Runner:
 
     def submit(self, ep_id):
         """Press Start processing: begin now if the machine is free, otherwise wait in the line."""
+        from . import spend_gate
         show, ep, assets = self.episode_context(ep_id)
         missing = [k for k in ("src_video", "dub_audio") if not assets.get(k)]
         if missing:
             raise ValueError(f"missing input files: {', '.join(missing)}")
-        if not self._room_for(ep_id):
+        if spend_gate.held() or not self._room_for(ep_id):
             # Cap full: if this episode already has a run in flight, wait and continue it.
             # resume=None here used to mean "Process again when a slot opens" and wiped
             # verify/render work (IMTS IT-DE 23/35). First Process (no open run) still
@@ -375,6 +376,9 @@ class Runner:
 
     def _room_for(self, ep_id):
         """True when this episode may be one of the max_active episodes being worked on."""
+        from . import spend_gate
+        if spend_gate.held():
+            return False
         active = [e for e in self.active_episodes() if e != ep_id]
         return len(active) < self.max_active()
 
@@ -388,12 +392,12 @@ class Runner:
         bus.publish("episode_status", ep_id, status="queued")
 
     def _hold_openrouter_hour(self):
-        """Over $150 or 40 finished episodes in an hour: park Processing, do not start the next one."""
+        """Hour cap or Manas processing-off: park Processing, do not start the next one, do not fail jobs."""
         from . import spend_gate
-        st = spend_gate.refresh(self.db)
-        if not st.get("hold"):
+        spend_gate.refresh(self.db)
+        if not spend_gate.held():
             return False
-        msg = spend_gate.HOLD_JOB_MSG
+        msg = spend_gate.block_message() or spend_gate.HOLD_JOB_MSG
         for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
             for j in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],)):
                 self.cancel(j["id"])
@@ -580,8 +584,12 @@ class Runner:
                         "progress": round(done / steps, 3) if steps else 0})
         for i, e in enumerate([x for x in out if x["status"] == "queued"], start=1):
             e["position"] = i
+        from . import spend_gate
+        st = spend_gate.status()
         return {"max_active": self.max_active(), "working": [e for e in out if e["working"]],
-                "waiting": [e for e in out if e["status"] == "queued"]}
+                "waiting": [e for e in out if e["status"] == "queued"],
+                "paused": bool(st.get("paused")), "processing_off": bool(st.get("processing_off")),
+                "pause_message": st.get("message") if st.get("paused") else None}
 
     def latest_run(self, ep_id):
         r = self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))
@@ -1247,8 +1255,8 @@ class Runner:
                                    f"top up, then Retry")
         from . import spend_gate
         hour = spend_gate.status()
-        if hour.get("hold"):
-            raise RuntimeError(hour.get("message") or spend_gate.HOLD_JOB_MSG)
+        if spend_gate.held():
+            raise RuntimeError(spend_gate.block_message() or spend_gate.HOLD_JOB_MSG)
         if left is not None:
             return
         spend, cap = i.get("spend"), i.get("max_budget")

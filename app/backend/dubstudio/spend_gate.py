@@ -14,6 +14,7 @@ BANNER_SECS = 180  # red bar hides after 3 minutes; factory stay held
 DEFAULT_USD = 150.0
 DEFAULT_EPS = 70
 HOLD_JOB_MSG = "paused: OpenRouter hour cap — Sameer, check spend before Retry"
+PAUSE_JOB_MSG = "paused: Manas turned processing off — episodes stay in the queue until processing is on"
 
 
 def usd_cap():
@@ -41,10 +42,16 @@ def _load():
             d.setdefault("message", None)
             d.setdefault("hour_usd", 0.0)
             d.setdefault("hour_eps", 0)
+            d.setdefault("paused", False)
+            d.setdefault("paused_by", None)
+            d.setdefault("paused_at", None)
+            d.setdefault("pause_message", None)
             return d
     except (OSError, ValueError):
         pass
-    return {"samples": [], "hold": False, "hold_since": None, "reason": None, "message": None, "hour_usd": 0.0, "hour_eps": 0}
+    return {"samples": [], "hold": False, "hold_since": None, "reason": None, "message": None,
+            "hour_usd": 0.0, "hour_eps": 0, "paused": False, "paused_by": None, "paused_at": None,
+            "pause_message": None}
 
 
 def _save(d):
@@ -55,8 +62,34 @@ def _save(d):
     tmp.replace(p)
 
 
+def paused():
+    return bool(_load().get("paused"))
+
+
 def held():
-    return bool(_load().get("hold"))
+    """True when the factory must not start work: hour cap or Manas turned processing off."""
+    d = _load()
+    return bool(d.get("hold") or d.get("paused"))
+
+
+def block_message():
+    d = _load()
+    if d.get("paused"):
+        return d.get("pause_message") or PAUSE_JOB_MSG
+    if d.get("hold"):
+        return d.get("message") or HOLD_JOB_MSG
+    return None
+
+
+def can_toggle(user):
+    """Manas (live ADMIN_USERNAME) or the env owner account. Editors cannot."""
+    name = (user.get("username") or "").strip().lower()
+    if not name:
+        return False
+    if name == "manas":
+        return True
+    admin = (envfile.get("ADMIN_USERNAME") or "").strip().lower()
+    return bool(admin) and name == admin
 
 
 def _banner_message(d, now=None):
@@ -71,15 +104,35 @@ def _banner_message(d, now=None):
 
 def status(now=None):
     d = _load()
+    pause = bool(d.get("paused"))
+    hour_hold = bool(d.get("hold"))
     return {
-        "hold": bool(d.get("hold")),
+        "hold": hour_hold,
+        "paused": pause,
+        "processing_off": hour_hold or pause,
         "hour_usd": float(d.get("hour_usd") or 0),
         "hour_eps": int(d.get("hour_eps") or 0),
         "usd_cap": usd_cap(),
         "eps_cap": eps_cap(),
         "reason": d.get("reason"),
-        "message": _banner_message(d, now),
+        "message": (d.get("pause_message") if pause else _banner_message(d, now)),
+        "paused_by": d.get("paused_by") if pause else None,
     }
+
+
+def set_paused(on, by=None):
+    """Manas switch: people can still sheet-queue; the factory does not process until this is off."""
+    d = _load()
+    on = bool(on)
+    d["paused"] = on
+    d["paused_by"] = (by or "manas") if on else None
+    d["paused_at"] = time.time() if on else None
+    d["pause_message"] = (
+        "Processing is off. Shows and episodes can still go in the queue from a sheet. "
+        "OpenRouter is not spent until Manas turns processing on."
+    ) if on else None
+    _save(d)
+    return status()
 
 
 def _hour_usd(samples, now, spend):
@@ -156,6 +209,10 @@ def refresh(db=None, now=None, spend=None):
     d.update(samples=samples[-200:], hold=hold, hold_since=hold_since, reason=why,
              hour_usd=round(hour_usd, 2), hour_eps=hour_eps,
              message=_message(hour_usd, hour_eps, why) if hold else None,
-             at=now)
+             at=now,
+             paused=bool(d.get("paused")),
+             paused_by=d.get("paused_by"),
+             paused_at=d.get("paused_at"),
+             pause_message=d.get("pause_message") if d.get("paused") else None)
     _save(d)
     return status(now=now)
