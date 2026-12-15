@@ -168,7 +168,7 @@ def test_chat_is_blocked_when_manas_pauses_processing(tmp_path, monkeypatch):
     monkeypatch.delenv("AI_PROVIDER", raising=False)
     sg.set_paused(True, by="manas")
     monkeypatch.setattr(ai, "_req", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no OpenRouter call")))
-    with pytest.raises(RuntimeError, match="Processing is off"):
+    with pytest.raises(RuntimeError, match="until Sameer turns processing on"):
         ai.chat("hello")
 
 
@@ -240,7 +240,7 @@ def test_manual_pause_survives_hour_refresh_under_cap(tmp_path, monkeypatch):
     assert st["paused"] is True
     assert st["hold"] is False
     assert st["processing_off"] is True
-    assert "Manas" in (st["message"] or "")
+    assert "Sameer" in (st["message"] or "")
     sg.set_paused(False)
     assert sg.held() is False
     assert sg.refresh(db=None, now=t0 + 10, spend=10)["paused"] is False

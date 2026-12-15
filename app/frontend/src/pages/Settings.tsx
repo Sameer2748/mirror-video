@@ -37,7 +37,7 @@ function ProcessingSettings() {
     <>
       <h3>Processing queue</h3>
       <div className="muted small-text" style={{ marginBottom: 10 }}>
-        Turn this off when OpenRouter credits are low. People can still add shows and episodes from a sheet; those wait in the queue until you turn processing on. Jobs are parked, not failed.
+        Turn this off when OpenRouter credits are low. People can still add shows and episodes from a sheet; those wait in the queue until Sameer turns processing on. Jobs are parked, not failed.
       </div>
       <div className="panel">
         {paused ? <div className="error">{msg || "Processing is off."}</div> : <div className="ok-box">Processing is on.</div>}

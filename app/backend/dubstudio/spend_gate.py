@@ -14,7 +14,11 @@ BANNER_SECS = 180  # red bar hides after 3 minutes; factory stay held
 DEFAULT_USD = 150.0
 DEFAULT_EPS = 70
 HOLD_JOB_MSG = "paused: OpenRouter hour cap — Sameer, check spend before Retry"
-PAUSE_JOB_MSG = "paused: Manas turned processing off — episodes stay in the queue until processing is on"
+PAUSE_JOB_MSG = "paused: Sameer turned processing off — episodes stay in the queue until Sameer turns processing on"
+PAUSE_BANNER = (
+    "Processing is off. Shows and episodes can still go in the queue from a sheet. "
+    "OpenRouter is not spent until Sameer turns processing on."
+)
 
 
 def usd_cap():
@@ -75,7 +79,7 @@ def held():
 def block_message():
     d = _load()
     if d.get("paused"):
-        return d.get("pause_message") or PAUSE_JOB_MSG
+        return PAUSE_JOB_MSG
     if d.get("hold"):
         return d.get("message") or HOLD_JOB_MSG
     return None
@@ -115,7 +119,7 @@ def status(now=None):
         "usd_cap": usd_cap(),
         "eps_cap": eps_cap(),
         "reason": d.get("reason"),
-        "message": (d.get("pause_message") if pause else _banner_message(d, now)),
+        "message": (PAUSE_BANNER if pause else _banner_message(d, now)),
         "paused_by": d.get("paused_by") if pause else None,
     }
 
@@ -127,10 +131,7 @@ def set_paused(on, by=None):
     d["paused"] = on
     d["paused_by"] = (by or "manas") if on else None
     d["paused_at"] = time.time() if on else None
-    d["pause_message"] = (
-        "Processing is off. Shows and episodes can still go in the queue from a sheet. "
-        "OpenRouter is not spent until Manas turns processing on."
-    ) if on else None
+    d["pause_message"] = PAUSE_BANNER if on else None
     _save(d)
     return status()
 

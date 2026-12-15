@@ -111,7 +111,7 @@ function PauseBanner() {
   }, []);
   const cap = s?.hour_cap;
   if (!cap?.paused) return null;
-  return <div className="error hour-cap-banner">{cap.message || "Processing is off. Episodes can still queue."}</div>;
+  return <div className="error hour-cap-banner">{cap.message || "Processing is off. Episodes can still queue until Sameer turns processing on."}</div>;
 }
 
 export function BrandMark() {
@@ -147,7 +147,7 @@ function ProcessingSwitch() {
   async function toggle() {
     if (paused == null || busy) return;
     const next = !paused;
-    if (next && !confirm("Turn processing off? People can still add shows from a sheet. Episodes wait in the queue and OpenRouter is not spent until you turn it on.")) return;
+    if (next && !confirm("Turn processing off? People can still add shows from a sheet. Episodes wait in the queue and OpenRouter is not spent until Sameer turns processing on.")) return;
     setBusy(true);
     try {
       const r = await api.post<{ paused: boolean }>("/api/queue/pause", { paused: next });
