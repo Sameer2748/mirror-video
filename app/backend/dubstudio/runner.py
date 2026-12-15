@@ -190,8 +190,12 @@ class Runner:
                 # RunPod still has the ticket. Tick will reap it; do not pack again.
                 continue
             self.db.update("jobs", j["id"], status="waiting", message="resumed after a restart")
+        from . import spend_gate
+        spend_gate.restore(self.db)
         self._resume_link_imports()
         self._enforce_cap()
+        if spend_gate.held():
+            self._hold_openrouter_hour()
         self.thread = threading.Thread(target=self._loop, name="dubstudio-runner", daemon=True)
         self.thread.start()
 

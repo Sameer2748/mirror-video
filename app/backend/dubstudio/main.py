@@ -1563,7 +1563,7 @@ def queue_pause(request: Request, body: dict = Body(...)):
     if not spend_gate.can_toggle(user):
         raise HTTPException(403, "only Manas can turn processing on or off")
     on = bool(body.get("paused"))
-    st = spend_gate.set_paused(on, by=user.get("username"))
+    st = spend_gate.set_paused(on, by=user.get("username"), db=db())
     r = runner()
     if on:
         r._hold_openrouter_hour()

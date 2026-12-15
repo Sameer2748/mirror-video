@@ -124,7 +124,10 @@ def status(now=None):
     }
 
 
-def set_paused(on, by=None):
+PAUSE_DB_KEY = "processing_paused"
+
+
+def set_paused(on, by=None, db=None):
     """Manas switch: people can still sheet-queue; the factory does not process until this is off."""
     d = _load()
     on = bool(on)
@@ -133,7 +136,45 @@ def set_paused(on, by=None):
     d["paused_at"] = time.time() if on else None
     d["pause_message"] = PAUSE_BANNER if on else None
     _save(d)
+    if db is not None:
+        _persist(db, d)
     return status()
+
+
+def restore(db):
+    """After a deploy the disk file is empty; keep Manas's switch from Postgres."""
+    if db is None:
+        return status()
+    row = db.one("SELECT value FROM settings WHERE key=?", (PAUSE_DB_KEY,))
+    raw = (row or {}).get("value")
+    if not raw:
+        return status()
+    try:
+        saved = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        saved = {"paused": str(raw).lower() in ("1", "true", "yes")}
+    if not isinstance(saved, dict):
+        saved = {"paused": bool(saved)}
+    if saved.get("paused"):
+        set_paused(True, by=saved.get("by"), db=None)
+    else:
+        d = _load()
+        if d.get("paused"):
+            set_paused(False, db=None)
+    return status()
+
+
+def _persist(db, d):
+    payload = json.dumps({
+        "paused": bool(d.get("paused")),
+        "by": d.get("paused_by"),
+        "at": d.get("paused_at"),
+    })
+    row = db.one("SELECT key FROM settings WHERE key=?", (PAUSE_DB_KEY,))
+    if row:
+        db.ex("UPDATE settings SET value=? WHERE key=?", (payload, PAUSE_DB_KEY))
+    else:
+        db.insert("settings", key=PAUSE_DB_KEY, value=payload)
 
 
 def _hour_usd(samples, now, spend):

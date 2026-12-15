@@ -276,6 +276,17 @@ def test_manual_pause_parks_processing_and_sheet_still_queues(tmp_path, monkeypa
     assert created == [fresh]
 
 
+def test_pause_is_restored_from_the_database_after_the_file_is_gone(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sg.set_paused(True, by="manas", db=db)
+    (tmp_path / "gate.json").unlink()
+    st = sg.restore(db)
+    assert st["paused"] is True
+    assert "Sameer" in (st["message"] or "")
+
+
 def test_editor_cannot_toggle_processing_pause(tmp_path, monkeypatch):
     monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(tmp_path / "gate.json"))
     monkeypatch.setenv("ADMIN_USERNAME", "owner")
