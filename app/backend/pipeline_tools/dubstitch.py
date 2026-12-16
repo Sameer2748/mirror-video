@@ -1890,11 +1890,17 @@ def cmd_render(a):
             if cf:
                 frame = f"{cf},{frame}"
         vf = f"setpts={k:.6f}*PTS,{frame},fps={FPS},tpad=stop_mode=clone:stop_duration=2"
-        return subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}",
-             "-i", src, "-vf", vf, "-frames:v", str(nfi), "-r", str(FPS), "-pix_fmt", "yuv420p",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", "-movflags", "+faststart", dest],
-            capture_output=True, text=True)
+        # Slow leftover / hide-zoom cuts must finish; a hung seek used to block the whole visit for hours.
+        limit = max(90, int(nfi / max(float(FPS), 1) * 8) + 30)
+        try:
+            return subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}",
+                 "-i", src, "-vf", vf, "-frames:v", str(nfi), "-r", str(FPS), "-pix_fmt", "yuv420p",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", "-movflags", "+faststart", dest],
+                capture_output=True, text=True, timeout=limit)
+        except subprocess.TimeoutExpired as e:
+            print(f"TIMEOUT segment piece {os.path.basename(dest)} after {limit}s", flush=True)
+            return subprocess.CompletedProcess(e.cmd or [], 1, e.stdout or "", (e.stderr or "") + "\ntimeout")
 
     def job(i):
         s = segs[i]; out = os.path.join(d, f"{i:04d}.mp4")

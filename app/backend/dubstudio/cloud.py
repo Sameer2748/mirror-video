@@ -581,6 +581,28 @@ def snapshot_jobs(job_ids, kind="cpu"):
             "on_machine": on_machine, "waiting": waiting}
 
 
+def command_stall_seconds():
+    """How long a render visit may sit IN_PROGRESS with no finish. Typical done tails are 8-25 min."""
+    return float(envfile.number("DUBSTUDIO_PROGRESS_STUCK_SECONDS", 2400) or 0)
+
+
+def stall_watch_if_silent(watch, snap, started=None):
+    """Website tick path: snapshot_jobs never ran wait(), so a hung ffmpeg sat for hours.
+
+    Stamp in_progress_since once (job start if we already had the ticket). Return a
+    transient fail reason when that clock exceeds command_stall_seconds()."""
+    if not (snap or {}).get("on_machine"):
+        return None
+    stall = command_stall_seconds()
+    if stall <= 0:
+        return None
+    if not watch.get("in_progress_since"):
+        watch["in_progress_since"] = float(started or time.time())
+    if time.time() - float(watch["in_progress_since"]) >= stall:
+        return f"on a machine with no finish after {int(stall)} s"
+    return None
+
+
 def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=None, finished=None,
          progress_stuck_s=None):
     """Wait for every job. -> ({job id: status}, [failed job ids with their reason]).
@@ -588,8 +610,8 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
     what to send again. The pieces that finished are kept.
 
     `timeout` only applies while the job is still in the RunPod queue. Once a worker has
-    picked it up (IN_PROGRESS), wait until it finishes — a render tail can be longer than 2 h
-    unless `progress_stuck_s` is set (lip pieces: resend a hung share, keep the rest).
+    picked it up (IN_PROGRESS), wait until it finishes unless `progress_stuck_s` is set
+    (render tail ~40 min; lip pieces resend a hung share and keep the rest).
 
     If the whole farm reports zero running / in-progress workers while we still think a job
     is IN_PROGRESS, the worker is gone (throttled to empty). Fail those tickets so the step
@@ -650,10 +672,10 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                 prev_exec = progress_exec.get(jid)
                 advanced = False
                 if exec_ms is None:
-                    # GET /status often omits executionTime while the worker is encoding
-                    # (WBT 73 cancel then showed 5.8 h). Do not treat that as a stall.
-                    progress_since[jid] = now_t
-                    advanced = True
+                    # GET /status often omits executionTime while encoding (WBT 73).
+                    # Start the stall clock once; do not reset it every poll or a hung
+                    # ffmpeg never trips progress_stuck_s.
+                    progress_since.setdefault(jid, now_t)
                 elif prev_exec is None or exec_ms > prev_exec:
                     progress_exec[jid] = exec_ms
                     progress_since[jid] = now_t
@@ -2590,7 +2612,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
                 "deadline": deadline, "tries": n, "payload": payload,
                 "work_in_key": work_in_key, "out_in_key": out_in_key, "file_keys": file_keys,
             }}
-        stall = envfile.number("DUBSTUDIO_PROGRESS_STUCK_SECONDS", 10800)
+        stall = command_stall_seconds()
         done, failed = wait([jid], on_progress=on_progress, timeout=left, kind=kind,
                             finished=_tail_finished,
                             progress_stuck_s=stall if stall > 0 else None)
@@ -2757,6 +2779,7 @@ def resubmit_command(watch, log=print):
     watch["ids"] = [jid]
     watch["tries"] = int(watch.get("tries") or 0) + 1
     watch["payload"] = {k: v for k, v in job.items() if k != "env"}
+    watch["in_progress_since"] = time.time()
     return watch
 
 
@@ -2858,16 +2881,31 @@ def prefer_staged(cmd):
         out.append(a)
     return out
 
+def step_limit(name):
+    # A normal render tail is 8-25 min. One hung ffmpeg used to sit until RunPod's hours-long cap.
+    if name in ("before_render", "render", "transitions", "subs_dub", "subs_en", "bookends", "clean_master"):
+        return 2400
+    return 900
+
 remember_files()
 pull_place()
 for item in jobs["steps"]:
     name, cmd = item["name"], prefer_staged(item["cmd"])
     print(f"=== {name} ===", flush=True)
     pull_missing(cmd)
+    resumes = 0
     while True:
-        p = subprocess.run(cmd)
+        try:
+            p = subprocess.run(cmd, timeout=step_limit(name))
+        except subprocess.TimeoutExpired:
+            print(f"{name}: still running after {step_limit(name)} s — stopping this visit", flush=True)
+            sys.exit(1)
         if p.returncode == 3:
-            print(f"(resuming {name})", flush=True)
+            resumes += 1
+            if resumes > 2:
+                print(f"{name}: not finished after {resumes} resumes — stopping this visit", flush=True)
+                sys.exit(1)
+            print(f"(resuming {name} {resumes})", flush=True)
             continue
         if p.returncode != 0:
             # verify exits 1 when one picture does not match. The videos are already on this machine;

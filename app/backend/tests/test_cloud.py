@@ -1243,6 +1243,21 @@ def test_verify_failing_one_picture_does_not_stop_the_visit(tmp_path):
     assert "BAD FRAME" in p.stdout and "BOOKENDS_RAN" in p.stdout and "CHAIN OK" in p.stdout
 
 
+def test_chain_driver_stops_after_two_resumes(tmp_path):
+    """Render used to exit 3 forever when a segment mp4 never appeared (WBT 73 hours on one CPU)."""
+    import subprocess, sys
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "_cloud_chain.json").write_text(json.dumps({"steps": [
+        {"name": "check", "cmd": [sys.executable, "-c", "import sys; sys.exit(3)"]},
+    ]}))
+    (work / "_cloud_chain.py").write_text(cloud.CHAIN_DRIVER)
+    p = subprocess.run([sys.executable, str(work / "_cloud_chain.py")], cwd=str(work),
+                       capture_output=True, text=True)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "not finished after 3 resumes" in p.stdout
+
+
 def test_the_runner_sends_each_visit_as_one_chain(tmp_path, monkeypatch):
     """The cut is one CPU visit: mkdec, the sheet, the edit list, lip-sync, groups, the shot library, then captions.
     The face map is not in that list. The final check is on the render machine, after the sheet it reads."""

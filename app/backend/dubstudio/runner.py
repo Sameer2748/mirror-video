@@ -1388,8 +1388,18 @@ class Runner:
                 self.db.update("jobs", j["id"], params=prm)
                 self._close_finished_orphan(j, release=True)
                 return
-            self._set(j, message=cloud.step_wait_message("this step", snap))
-            return
+            stalled = cloud.stall_watch_if_silent(watch, snap, j.get("started"))
+            self._save_cloud_watch(j, watch)
+            if not stalled:
+                self._set(j, message=cloud.step_wait_message("this step", snap))
+                return
+            for jid in list(watch.get("ids") or []):
+                try:
+                    cloud.cancel(jid, kind=kind)
+                except Exception:
+                    pass
+            snap = {"done": {}, "failed": {(watch.get("ids") or ["stalled"])[0]: stalled},
+                    "pending": [], "on_machine": 0, "waiting": 0}
         if snap.get("failed") and not snap.get("done"):
             if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
                 prm = dict(j.get("params") or {})

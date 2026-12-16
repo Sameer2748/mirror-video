@@ -108,6 +108,36 @@ def test_concat_is_refused_when_a_segment_mp4_is_still_missing(tmp_path, monkeyp
     assert e.value.code == 3
 
 
+def test_a_hung_ffmpeg_cut_becomes_black_instead_of_blocking_the_visit(tmp_path, monkeypatch):
+    work, src, dub = _work(tmp_path)
+    segs = work / "segs_groups"
+    segs.mkdir()
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[0] == "ffmpeg" and "-ss" in cmd and src.name in str(cmd):
+            raise D.subprocess.TimeoutExpired(cmd, kw.get("timeout") or 90)
+        out = cmd[-1]
+        if cmd[0] == "ffmpeg" and "-f" in cmd and cmd[cmd.index("-f") + 1] == "lavfi":
+            Path(out).write_bytes(b"B" * 80)
+            return Proc()
+        if cmd[0] == "ffmpeg" and "-f" in cmd and cmd[cmd.index("-f") + 1] == "concat":
+            Path(out).write_bytes(b"C" * 80)
+            return Proc()
+        if cmd[0] == "ffmpeg" and "-i" in cmd:
+            Path(out).write_bytes(b"M" * 80)
+            return Proc()
+        return Proc()
+
+    monkeypatch.setattr(D, "probe_video", lambda p: (64, 64, 25))
+    monkeypatch.setattr(D, "probe_duration_ms", lambda p: 80)
+    monkeypatch.setattr(D.subprocess, "run", fake_run)
+    D.cmd_render(_args(work))
+    assert any("-f" in c and "lavfi" in c for c in calls)
+    assert (segs / "0000.mp4").stat().st_size >= 64
+
+
 EP28_STDERR = (
     "[in#0/mov,mp4,m4a,3gp,3g2,mj2 @ 0x5e2729568cc0] stream 0, offset 0x1dd6969e: partial file\n"
     "[h264 @ 0x5e2729c789c0] Invalid NAL unit size (48259 > 25621).\n"
