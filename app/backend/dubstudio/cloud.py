@@ -333,6 +333,8 @@ def _call(path, body=None, timeout=60, kind="cpu"):
 # Once a worker has the job, RunPod must not kill it at the old 2 h endpoint cap.
 _RUN_EXEC_MS = 6 * 3600 * 1000
 _RUN_TTL_MS = 8 * 3600 * 1000
+# 3 h GET/PUT links expired while a render tail was still encoding (WBT 73/74 sat IN_PROGRESS).
+SIGN_S = 12 * 3600
 
 
 def submit(job_input, kind="cpu"):
@@ -432,12 +434,32 @@ def cancel(job_id, kind="cpu"):
 _LOGGED_JOB = re.compile(r"job ([0-9a-f]{8}-[0-9a-f-]{20,})")
 
 
-def release_previous(log_path, kind="cpu", log=None):
-    """Drop machine jobs this step already sent that are still queued or running.
+def latest_running_job(log_path, kind="cpu"):
+    """Newest logged RunPod id that is still IN_PROGRESS. Restart must keep that box, not kill it."""
+    path = Path(log_path) if log_path else None
+    if path is None or not path.is_file():
+        return None
+    ids, seen = [], set()
+    for match in _LOGGED_JOB.finditer(path.read_text(encoding="utf-8", errors="replace")):
+        jid = match.group(1)
+        if jid not in seen:
+            seen.add(jid)
+            ids.append(jid)
+    for jid in reversed(ids):
+        try:
+            st = status(jid, kind=kind) or {}
+        except Exception:
+            continue
+        if st.get("status") == "IN_PROGRESS":
+            return jid
+    return None
 
-    A restart sends the step again. The new send is the one the site watches. The job that
-    was already on a machine would keep that machine and its result would never be picked up,
-    so that job is cancelled before the new one is sent. A finished job is left alone.
+
+def release_previous(log_path, kind="cpu", log=None):
+    """Drop queued leftovers for this step. A job already encoding must stay (WBT 73/74).
+
+    A restart used to cancel IN_PROGRESS and send again from zero, so a 6 h render died
+    every time the website thread packed again. Finished jobs are left alone.
     """
     path = Path(log_path) if log_path else None
     if path is None or not path.is_file():
@@ -454,7 +476,7 @@ def release_previous(log_path, kind="cpu", log=None):
             state = (status(jid, kind=kind) or {}).get("status")
         except Exception:
             continue
-        if state not in ("IN_QUEUE", "IN_PROGRESS"):
+        if state != "IN_QUEUE":
             continue
         try:
             cancel(jid, kind=kind)
@@ -464,7 +486,7 @@ def release_previous(log_path, kind="cpu", log=None):
             continue
         released.append(jid)
     if released and log:
-        log(f"released {len(released)} earlier machine job(s) for this step, so only the new one is kept")
+        log(f"released {len(released)} queued leftover job(s) for this step")
     return released
 
 
@@ -627,7 +649,12 @@ def wait(job_ids, on_progress=None, timeout=7200, poll=10, kind="cpu", stuck_s=N
                     exec_ms = None
                 prev_exec = progress_exec.get(jid)
                 advanced = False
-                if exec_ms is not None and (prev_exec is None or exec_ms > prev_exec):
+                if exec_ms is None:
+                    # GET /status often omits executionTime while the worker is encoding
+                    # (WBT 73 cancel then showed 5.8 h). Do not treat that as a stall.
+                    progress_since[jid] = now_t
+                    advanced = True
+                elif prev_exec is None or exec_ms > prev_exec:
                     progress_exec[jid] = exec_ms
                     progress_since[jid] = now_t
                     advanced = True
@@ -828,13 +855,13 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
     todo = list(enumerate(shares))
     hard_tries = 0
     while todo and hard_tries < tries and time.time() - t0 < 7200:
-        video = storage.presign(key, 10800)                            # fresh links for each attempt
+        video = storage.presign(key, SIGN_S)                            # fresh links for each attempt
         jobs = {}
         for i, mine in todo:
             ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{i:02d}.tar.gz")
             jid = submit({"step": "lip_scan", "inputs": {"video": video},
                           "args": {"ranges": mine, "device": "cpu"},
-                          "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
+                          "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
             log(f"lip piece {i}: sent to a rented cpu machine (job {jid})")
             jobs[jid] = (i, mine, ok)
         if defer_wait:
@@ -884,11 +911,11 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
         if not empty:
             break
         log(f"{len(empty)} piece(s) came back empty; scanning them again")
-        video = storage.presign(key, 10800)
+        video = storage.presign(key, SIGN_S)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra_i + extra:02d}.tar.gz")
         jid = submit({"step": "lip_scan", "inputs": {"video": video},
                       "args": {"ranges": empty, "device": "cpu"},
-                      "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
+                      "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
         log(f"lip empty pieces: sent to a rented cpu machine (job {jid})")
         done, failed = wait([jid], on_progress=on_progress)
         if failed:
@@ -964,11 +991,11 @@ def lip_scan_tick(show, ep, watch, log=print):
         i, mine, ok = meta.get("i"), meta.get("ranges"), meta.get("ok")
         if i is None or mine is None:
             continue
-        video = storage.presign(video_key, 10800)
+        video = storage.presign(video_key, SIGN_S)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{int(i):02d}.tar.gz")
         nid = submit({"step": "lip_scan", "inputs": {"video": video},
                       "args": {"ranges": mine, "device": "cpu"},
-                      "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
+                      "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
         log(f"lip piece {i}: sent again ({reason[:80]}) (job {nid})")
         new_pieces[nid] = {"i": i, "ranges": mine, "ok": ok}
         new_ids.append(nid)
@@ -989,11 +1016,11 @@ def lip_scan_tick(show, ep, watch, log=print):
     if empty and int(watch.get("empty_tries") or 0) < int(watch.get("tries") or 3):
         extra = int(watch.get("empty_tries") or 0)
         log(f"{len(empty)} piece(s) came back empty; scanning them again")
-        video = storage.presign(video_key, 10800)
+        video = storage.presign(video_key, SIGN_S)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra:02d}.tar.gz")
         nid = submit({"step": "lip_scan", "inputs": {"video": video},
                       "args": {"ranges": empty, "device": "cpu"},
-                      "outputs": {"result": storage.presign(ok, 10800, method="PUT")}})
+                      "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
         watch["ids"] = [nid]
         watch["pieces"] = {nid: {"i": 1000 + extra, "ranges": empty, "ok": ok}}
         watch["empty_tries"] = extra + 1
@@ -2359,7 +2386,7 @@ def _loose_output_puts(show, ep):
     if not show or not ep:
         return work, out
     for rel in LOOSE_WORK_FILES:
-        work[rel] = storage.presign(storage.work_key(show, ep, rel), 10800, method="PUT")
+        work[rel] = storage.presign(storage.work_key(show, ep, rel), SIGN_S, method="PUT")
     try:
         from . import presets
         prof = (show or {}).get("profile") or {}
@@ -2367,7 +2394,7 @@ def _loose_output_puts(show, ep):
             for name in presets.names(show["code"], ep["number"], prof).values():
                 if name:
                     out[Path(name).name] = storage.presign(
-                        storage.out_key(show, ep, Path(name).name), 10800, method="PUT")
+                        storage.out_key(show, ep, Path(name).name), SIGN_S, method="PUT")
     except Exception:
         pass
     return work, out
@@ -2382,7 +2409,13 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
     step's own log when it fails, so a failure reads like a local one.
     `preset_files` keeps `{F0}` etc. assigned by a caller that already tokenised several commands (the render tail)."""
     if release_log:
+        held = latest_running_job(release_log, kind=kind)
         release_previous(release_log, kind=kind, log=log)
+        if held and defer_wait:
+            log(f"{name}: keeping rented {kind} machine (job {held})")
+            return {"pending": True, "watch": {
+                "mode": "command", "kind": kind, "name": name, "ids": [held],
+            }}
     send = new_send()
     W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
     _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
@@ -2473,7 +2506,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
         work_in_key = storage.work_key(show, ep, step_object(name, "work_in", send))
         storage.put_file(tar, work_in_key)
         tar.unlink(missing_ok=True)
-        job["work_in"] = storage.presign(work_in_key, 10800)
+        job["work_in"] = storage.presign(work_in_key, SIGN_S)
         log(f"{n} work files sent up")
     if O.is_dir():
         osmall = [p.relative_to(O) for p in O.rglob("*") if p.is_file() and p.stat().st_size <= SMALL]
@@ -2483,7 +2516,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
             out_in_key = storage.work_key(show, ep, step_object(name, "out_in", send))
             storage.put_file(tar, out_in_key)
             tar.unlink(missing_ok=True)
-            job["out_in"] = storage.presign(out_in_key, 10800)
+            job["out_in"] = storage.presign(out_in_key, SIGN_S)
 
     # the big inputs, each as a signed link (uploaded once; an episode's video is reused by every step)
     file_keys = {}
@@ -2502,7 +2535,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
                 log(f"{p.name} is not in the cloud yet; this visit writes it")
                 continue
             file_keys[token] = r2k
-            job["files"][token] = storage.presign(r2k, 10800)
+            job["files"][token] = storage.presign(r2k, SIGN_S)
             job["names"][token] = p.name
             ready[token] = path
         if ready:
@@ -2514,8 +2547,8 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
     back_work = storage.work_key(show, ep, step_object(name, "work_out", send))
     back_out = storage.work_key(show, ep, step_object(name, "out_out", send))
     loose_work, loose_out = _loose_output_puts(show, ep)
-    job["outputs"] = {"work": storage.presign(back_work, 10800, method="PUT"),
-                      "out": storage.presign(back_out, 10800, method="PUT"),
+    job["outputs"] = {"work": storage.presign(back_work, SIGN_S, method="PUT"),
+                      "out": storage.presign(back_out, SIGN_S, method="PUT"),
                       "loose": {"work": loose_work, "out": loose_out}}
 
     if ai_key_allowed():
@@ -2525,14 +2558,14 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
 
     def _resign():
         if work_in_key:
-            job["work_in"] = storage.presign(work_in_key, 10800)
+            job["work_in"] = storage.presign(work_in_key, SIGN_S)
         if out_in_key:
-            job["out_in"] = storage.presign(out_in_key, 10800)
+            job["out_in"] = storage.presign(out_in_key, SIGN_S)
         for token, r2k in file_keys.items():
-            job["files"][token] = storage.presign(r2k, 10800)
+            job["files"][token] = storage.presign(r2k, SIGN_S)
         loose_work, loose_out = _loose_output_puts(show, ep)
-        job["outputs"] = {"work": storage.presign(back_work, 10800, method="PUT"),
-                          "out": storage.presign(back_out, 10800, method="PUT"),
+        job["outputs"] = {"work": storage.presign(back_work, SIGN_S, method="PUT"),
+                          "out": storage.presign(back_out, SIGN_S, method="PUT"),
                           "loose": {"work": loose_work, "out": loose_out}}
 
     deadline = time.time() + timeout
@@ -2707,16 +2740,16 @@ def resubmit_command(watch, log=print):
     file_keys = watch.get("file_keys") or {}
     back_work, back_out = watch.get("back_work"), watch.get("back_out")
     if work_in_key:
-        job["work_in"] = storage.presign(work_in_key, 10800)
+        job["work_in"] = storage.presign(work_in_key, SIGN_S)
     if out_in_key:
-        job["out_in"] = storage.presign(out_in_key, 10800)
+        job["out_in"] = storage.presign(out_in_key, SIGN_S)
     if file_keys:
         job.setdefault("files", {})
         for token, r2k in file_keys.items():
-            job["files"][token] = storage.presign(r2k, 10800)
+            job["files"][token] = storage.presign(r2k, SIGN_S)
     if back_work and back_out:
-        job["outputs"] = {"work": storage.presign(back_work, 10800, method="PUT"),
-                          "out": storage.presign(back_out, 10800, method="PUT"),
+        job["outputs"] = {"work": storage.presign(back_work, SIGN_S, method="PUT"),
+                          "out": storage.presign(back_out, SIGN_S, method="PUT"),
                           "loose": job.get("outputs", {}).get("loose") or {}}
     jid = submit(job, kind=kind)
     log(f"{name}: sent to a rented {kind} machine (job {jid}) (ticket {int(watch.get('tries') or 0) + 1})")
@@ -2928,7 +2961,7 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     place = _media_place_list(files, W, O)
     for item, path in zip(place, files.values()):
         try:
-            item["url"] = storage.presign(_file_in_cloud(db, show, ep, Path(path)), 10800)
+            item["url"] = storage.presign(_file_in_cloud(db, show, ep, Path(path)), SIGN_S)
         except Exception:
             pass
     places = dict(WORKER_PLACES)

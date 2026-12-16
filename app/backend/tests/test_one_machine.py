@@ -1,8 +1,8 @@
 """One episode keeps one machine, and the status line is about that episode.
 
-A restart sends the step again. The job already on a machine has to be released first,
-or the site watches the new job while the old one holds the machine. The status line
-counts this step's jobs, not how many machines the whole pool is using.
+A restart must not cancel a job already encoding. Only leftover IN_QUEUE tickets are
+released. The status line counts this step's jobs, not how many machines the whole pool
+is using.
 """
 import urllib.error
 from pathlib import Path
@@ -28,9 +28,26 @@ def test_a_restart_releases_only_the_job_still_holding_the_machine(tmp_path, mon
     monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append((jid, kind)))
     notes = []
     released = cloud.release_previous(log, kind="cpu", log=notes.append)
-    assert released == [HELD, QUEUED]
-    assert cancelled == [(HELD, "cpu"), (QUEUED, "cpu")]
-    assert notes == ["released 2 earlier machine job(s) for this step, so only the new one is kept"]
+    assert released == [QUEUED]
+    assert cancelled == [(QUEUED, "cpu")]
+    assert notes == ["released 1 queued leftover job(s) for this step"]
+    assert cloud.latest_running_job(log, kind="cpu") == HELD
+
+
+def test_run_command_keeps_an_in_progress_machine(tmp_path, monkeypatch):
+    """Website restart used to cancel the encoding box and pack from zero."""
+    log = tmp_path / "render.log"
+    log.write_text(f"sent (job {HELD})\n")
+    monkeypatch.setattr(cloud, "latest_running_job", lambda *a, **k: HELD)
+    monkeypatch.setattr(cloud, "release_previous", lambda *a, **k: [])
+    packed = []
+    monkeypatch.setattr(cloud, "_tar", lambda *a, **k: packed.append(1) or 0)
+    out = cloud.run_command(
+        None, {}, {"id": 1, "work_dir": str(tmp_path), "output_dir": str(tmp_path / "out")},
+        "render_tail", ["echo"], object(), release_log=str(log), kind="cpu", defer_wait=True)
+    assert out.get("pending") is True
+    assert out["watch"]["ids"] == [HELD]
+    assert packed == []
 
 
 def test_a_finished_job_is_not_released(tmp_path, monkeypatch):
@@ -127,7 +144,7 @@ def test_stuck_queue_is_cancelled_when_workers_are_idle(monkeypatch):
 def test_a_hung_lip_piece_is_resent_after_progress_stuck(monkeypatch):
     """Odyssey 90 sat on 7/8 IN_PROGRESS forever. Lip wait must fail that share so it is sent again."""
     cancelled = []
-    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_PROGRESS"})
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_PROGRESS", "executionTime": 1000})
     monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
     monkeypatch.setattr(cloud, "health", lambda kind="cpu": {"workers": {"idle": 0}, "jobs": {"inQueue": 0}})
     cloud._health_memo.clear()
