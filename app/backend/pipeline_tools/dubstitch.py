@@ -2791,29 +2791,43 @@ def cmd_transitions(a):
                     grab(ob.get("video") or src_video, b0, b1, zoom=True),
                 )
             return cache[id(q)]
-        dec = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{f0 / FPS:.6f}", "-i", src, "-frames:v", str(f1 - f0), "-f", "rawvideo",
+        need = f1 - f0
+        dec = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{f0 / FPS:.6f}", "-i", src, "-frames:v", str(need), "-f", "rawvideo",
                                 "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
         enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
                                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-an", p], stdin=subprocess.PIPE)
-        m = 0
-        while m < f1 - f0:
-            buf = dec.stdout.read(W * H * 3)
-            if len(buf) < W * H * 3: break
-            t = (f0 + m + 0.5) / FPS
-            q = next((q for q in mine if q["t"] - q["hb"] <= t < q["t"] + q["ha"]), None)
-            if q and q["hb"] > 0.02 and q["ha"] > 0.02:
-                dt = t - q["t"]; x = dt / q["hb"] if dt < 0 else dt / q["ha"]
-                w = _ss(1 - abs(x)); p_ = _ss((x + 1) / 2)
-                fa, fb = frames(q)
-                oa, ob = q["out"], q["inn"]
-                A = at(fa, oa["u"] + dt * oa["sp"], oa["u0"], oa["u1"])
-                B = at(fb, ob["u"] + dt * ob["sp"], ob["u0"], ob["u1"])
-                buf = transition_frame(q["style"], A, B, x, w, p_).tobytes()
+        m, last, cloned = 0, None, 0
+        while m < need:
+            if cloned:
+                buf = last
+                cloned += 1
+            else:
+                buf = dec.stdout.read(W * H * 3)
+                if len(buf) < W * H * 3:
+                    # Last chunk is often 1 frame short (ffprobe packet count vs decode). WBT 73: 1375/1376.
+                    if last is None:
+                        break
+                    buf = last
+                    cloned = 1
+                else:
+                    t = (f0 + m + 0.5) / FPS
+                    q = next((q for q in mine if q["t"] - q["hb"] <= t < q["t"] + q["ha"]), None)
+                    if q and q["hb"] > 0.02 and q["ha"] > 0.02:
+                        dt = t - q["t"]; x = dt / q["hb"] if dt < 0 else dt / q["ha"]
+                        w = _ss(1 - abs(x)); p_ = _ss((x + 1) / 2)
+                        fa, fb = frames(q)
+                        oa, ob = q["out"], q["inn"]
+                        A = at(fa, oa["u"] + dt * oa["sp"], oa["u0"], oa["u1"])
+                        B = at(fb, ob["u"] + dt * ob["sp"], ob["u0"], ob["u1"])
+                        buf = transition_frame(q["style"], A, B, x, w, p_).tobytes()
+                    last = buf
             enc.stdin.write(buf); m += 1
         enc.stdin.close(); enc.wait(); dec.wait()
-        if m == f1 - f0 and enc.returncode == 0 and segment_mp4_ready(p):
+        if cloned:
+            print(f"chunk {k}: decoder ended {cloned} frame(s) short; cloned last frame", flush=True)
+        if m == need and enc.returncode == 0 and segment_mp4_ready(p):
             open(p + ".ok", "w").write(sig)
-        else: print(f"FAILED chunk {k}: {m}/{f1 - f0} frames")
+        else: print(f"FAILED chunk {k}: {m}/{need} frames")
     with ThreadPoolExecutor(a.workers) as ex: list(ex.map(job, range(len(chunks))))
     done = sum(segment_mp4_ready(os.path.join(d, f"part{k:03d}.mp4"), f"{sig0}|{chunks[k][0]}|{chunks[k][1]}")
                for k in range(len(chunks)))
