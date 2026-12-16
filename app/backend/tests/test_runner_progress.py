@@ -989,3 +989,37 @@ def test_worker_thread_dead_is_false_while_cloud_watch_ids_exist(tmp_path, monke
          "params": {"cloud_watch": {"ids": ["rp1"]}}}
     r = Runner(db)
     assert r._worker_thread_dead(j) is False
+
+
+def test_tick_resends_a_render_that_sat_on_a_machine_with_no_finish(tmp_path, monkeypatch):
+    """Live watch uses snapshot_jobs, not wait(). A silent IN_PROGRESS never stalled (WBT 73)."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    sid = db.insert("shows", name="WBT", code="WBTFRDE", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=73, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "r.log"
+    log.write_text("")
+    jid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", message="this step: on a machine",
+                    started=time.time() - 4000, log_path=str(log),
+                    params={"cloud_watch": {"mode": "command", "kind": "cpu", "name": "render_tail",
+                                            "ids": ["old-ticket"], "payload": {}}})
+    r = Runner(db)
+    _stub_tick(r, monkeypatch)
+    cancelled = []
+    monkeypatch.setattr("dubstudio.cloud.snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {}, "pending": ["old-ticket"], "on_machine": 1, "waiting": 0})
+    monkeypatch.setattr("dubstudio.cloud.step_outputs_ready", lambda *a, **k: False)
+    monkeypatch.setattr("dubstudio.cloud.cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr("dubstudio.cloud.resubmit_command", lambda watch, log=print: dict(
+        watch, ids=["new-ticket"], tries=int(watch.get("tries") or 0) + 1,
+        in_progress_since=time.time()))
+    r._tick()
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert cancelled == ["old-ticket"]
+    assert (row.get("params") or {}).get("cloud_watch", {}).get("ids") == ["new-ticket"]
+    assert row["status"] == "running"

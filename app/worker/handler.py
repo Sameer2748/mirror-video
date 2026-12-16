@@ -214,8 +214,8 @@ def run_logged(cmd, cwd=None, env=None):
     not keep the cancelled episode's files or a process that could still upload them.
     """
     proc = subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True)
+        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, start_new_session=True, bufsize=1)
 
     def stop(signum, frame):
         try:
@@ -226,9 +226,14 @@ def run_logged(cmd, cwd=None, env=None):
         raise SystemExit(128 + signum)
 
     previous = signal.signal(signal.SIGTERM, stop)
+    chunks = []
     try:
-        out, err = proc.communicate()
-        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        for line in proc.stdout:
+            chunks.append(line)
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        proc.wait()
+        return subprocess.CompletedProcess(cmd, proc.returncode, "".join(chunks), "")
     finally:
         signal.signal(signal.SIGTERM, previous)
 

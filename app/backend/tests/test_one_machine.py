@@ -141,6 +141,20 @@ def test_stuck_queue_is_cancelled_when_workers_are_idle(monkeypatch):
     assert cancelled == ["stuck-job"]
 
 
+def test_missing_execution_time_still_counts_as_a_stall(monkeypatch):
+    """RunPod GET omits executionTime while encoding. Resetting the stall clock every poll
+    is why WBT 73 sat IN_PROGRESS for hours with no mp4."""
+    cancelled = []
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_PROGRESS"})
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {"workers": {"idle": 0}, "jobs": {"inQueue": 0}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["tail-silent"], poll=0, timeout=5, stuck_s=45, progress_stuck_s=0)
+    assert done == {}
+    assert failed == {"tail-silent": "on a machine with no finish after 0 s"}
+    assert cancelled == ["tail-silent"]
+
+
 def test_a_hung_lip_piece_is_resent_after_progress_stuck(monkeypatch):
     """Odyssey 90 sat on 7/8 IN_PROGRESS forever. Lip wait must fail that share so it is sent again."""
     cancelled = []
@@ -299,6 +313,7 @@ def test_timeout_and_empty_output_are_transient():
     assert cloud._transient_cloud_error("cloud watch: executionTimeout exceeded")
     assert cloud._transient_cloud_error("completed with no output videos")
     assert cloud._transient_cloud_error("on a machine with no finish after 10800 s")
+    assert cloud._transient_cloud_error("on a machine with no finish after 2400 s")
 
 
 def test_factory_queue_full_when_backlog_beats_idle(monkeypatch):
