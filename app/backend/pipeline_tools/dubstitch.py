@@ -249,6 +249,40 @@ def should_auto_src_offset(lag, peak, other, end_s, media_s, max_lag=8.0):
     return True
 
 
+def srt_timestamp(ms):
+    ms = max(int(round(ms)), 0)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def write_cues_srt(path, cues):
+    blocks = []
+    for i, c in enumerate(cues, 1):
+        blocks.append(f"{i}\n{srt_timestamp(c.start_ms)} --> {srt_timestamp(c.end_ms)}\n{c.text}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n\n".join(blocks) + ("\n" if blocks else ""))
+
+
+def clip_cues_to_media(cues, media_s):
+    """Keep cues that overlap this video. BTR FR 121: SRT 868s, mp4 330s, lag -0.02s (same edit, extra tail)."""
+    limit = float(media_s) * 1000
+    out = []
+    for c in cues:
+        if c.start_ms >= limit:
+            continue
+        end = min(c.end_ms, limit)
+        if end > c.start_ms:
+            out.append(Cue(len(out), c.start_ms, int(round(end)), c.text))
+    return out
+
+
+def srt_tail_is_past_this_cut(lag, end_s, media_s):
+    """True when speech lines up but the SRT file continues after this video ends."""
+    return abs(lag) <= 1.0 and end_s > media_s + 1.0
+
+
 def check_timing(cfg, a, say):
     """Measure and fix the source SRT offset; then verify BOTH SRTs line up with their media's speech."""
     src_off_ms = 0; how = "none needed"
@@ -277,7 +311,23 @@ def check_timing(cfg, a, say):
             clear = peak >= 1.5 * other
             say(f"SOURCE SRT OFFSET: {src_off_ms / 1000:+.3f}s ({how}); recheck {lag:+.2f}s "
                 f"(match {peak:.2f} vs {other:.2f})")
-        if (abs(lag) > 1.0 and clear) or end_s > media_s + 1.0:
+        if srt_tail_is_past_this_cut(lag, end_s, media_s):
+            orig_end = end_s
+            clipped = clip_cues_to_media(cues, media_s)
+            if not clipped:
+                raise SystemExit(f"{side} SRT has no cues inside the {media_s:.1f}s media")
+            work = getattr(a, "work", None) or os.path.dirname(srt)
+            dest = os.path.join(work, f"{side}_timed_to_media.srt")
+            write_cues_srt(dest, clipped)
+            if side == "src":
+                cfg["src_srt"] = dest
+            else:
+                cfg["dub_srt"] = dest
+            cues = clipped
+            end_s = cues[-1].end_ms / 1000
+            say(f"TIMING CHECK {side.upper()}: SRT continued past this {media_s:.1f}s cut "
+                f"(last cue was {orig_end:.1f}s); kept {len(clipped)} overlapping cards in {os.path.basename(dest)}")
+        elif (abs(lag) > 1.0 and clear) or end_s > media_s + 1.0:
             flag = "--src-offset" if side == "src" else "a re-timed dub SRT"
             raise SystemExit(f"\n** {side.upper()} SRT IS NOT TIMED TO {media} **\n"
                              f"   its subtitles run {lag:+.2f}s against the speech (last subtitle {end_s:.1f}s, media {media_s:.1f}s).\n"
