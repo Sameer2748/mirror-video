@@ -152,6 +152,10 @@ def srt_stats(path):
             "language": guess_lang_text(txt)}
 
 
+# Shown on Failed in the UI. Matching hears English from the source soundtrack.
+SRC_NO_AUDIO = "Source video has no audio. Re-upload a file that includes the English soundtrack."
+
+
 def check_asset(kind, path, url=None):
     """Probe one input; returns (info, problems).
 
@@ -170,7 +174,7 @@ def check_asset(kind, path, url=None):
         if kind == "src_video" and not pr.get("video"):
             probs.append("src_video: no video stream")
         if kind == "src_video" and not pr.get("audio"):
-            probs.append("src_video: no audio stream (English matching needs the source soundtrack)")
+            probs.append(SRC_NO_AUDIO)
         if kind == "dub_audio" and not pr.get("audio"):
             probs.append("dub_audio: no audio stream")
     elif kind.endswith("_srt"):

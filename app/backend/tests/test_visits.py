@@ -1,4 +1,4 @@
-from dubstudio.visits import display_status, job_on_cpu, label_for_step, live_for_jobs
+from dubstudio.visits import display_status, human_job_message, job_on_cpu, label_for_step, live_for_jobs
 
 
 def test_preview_and_translate_sit_inside_matching():
@@ -43,3 +43,13 @@ def test_outer_chip_is_failed_when_render_died_and_transitions_are_only_waiting(
 def test_outer_chip_is_processing_when_a_cpu_is_packing():
     jobs = [{"step": "render", "status": "running", "message": "sending the files to a rented machine"}]
     assert display_status("processing", jobs) == "processing"
+
+
+def test_empty_en_srt_crash_reads_as_no_audio():
+    msg = human_job_message(
+        "RuntimeError: match failed...\n  File \"/work/_pipe/dubstitch.py\", line 430, in cmd_words\n"
+        "    t_to = a.until or (sents[-1].end_ms / 1000 + 5.0)\nIndexError: list index out of range")
+    assert "no audio" in msg.lower()
+    assert "IndexError" not in msg
+    live = live_for_jobs([{"step": "mksrt_dub", "status": "failed", "message": "sents[-1]"}])
+    assert "no audio" in (live["message"] or "").lower()

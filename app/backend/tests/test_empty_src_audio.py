@@ -19,7 +19,8 @@ def test_src_video_without_audio_is_a_problem(monkeypatch, tmp_path):
         "duration": 605.44, "video": {"width": 1080, "height": 1080, "fps": 25}, "audio": None,
     })
     _info, probs = scan.check_asset("src_video", str(p))
-    assert any("no audio stream" in x for x in probs)
+    assert any("no audio" in x.lower() for x in probs)
+    assert "Re-upload" in probs[0]
 
 
 def test_src_video_with_audio_is_ok(monkeypatch, tmp_path):
