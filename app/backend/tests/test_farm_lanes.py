@@ -14,8 +14,8 @@ def _ep(db, sid, tmp_path, number, status="processing"):
                      work_dir=str(tmp_path / f"w{number}"), output_dir=str(tmp_path / f"o{number}"))
 
 
-def _job(db, eid, step, status, resource="cpu", message=""):
-    return db.insert("jobs", episode_id=eid, run=1, step=step, ord=1, status=status,
+def _job(db, eid, step, status, resource="cpu", message="", ord=1):
+    return db.insert("jobs", episode_id=eid, run=1, step=step, ord=ord, status=status,
                      needs=[], resource=resource, message=message)
 
 
@@ -123,6 +123,29 @@ def test_gpu_face_maps_do_not_block_whisper(tmp_path, monkeypatch):
     _job(db, nxt, "mksrt_dub", "waiting")
     r = _runner(db, monkeypatch)
     r._enforce_cap = lambda: None
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
+def test_queued_sheet_ignores_later_waiting_face_map(tmp_path, monkeypatch):
+    """Odyssey 203: leftover facemap/render waiting rows must not take the GPU/render lane."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "gpu_send_cap", lambda n=1: 4)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(4):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "facemap", "running", resource="gpu", message="this step: on a machine")
+    nxt = _ep(db, sid, tmp_path, 203, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "facemap", "waiting", resource="gpu", ord=20)
+    _job(db, nxt, "render", "waiting", ord=30)
+    _job(db, nxt, "lip_gpu", "waiting", resource="none", ord=10)
+    _job(db, nxt, "sheet", "waiting", ord=5)
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._episode_lane(nxt) == "other"
     r.start_next()
     assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
 
