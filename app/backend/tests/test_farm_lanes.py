@@ -250,6 +250,33 @@ def test_tick_starts_sheet_while_renders_and_gpus_are_busy(tmp_path, monkeypatch
     assert db.one("SELECT status FROM jobs WHERE id=?", (sheet,))["status"] == "running"
 
 
+def test_tick_starts_whisper_when_lip_queue_has_no_idle_but_pool_can_scale(tmp_path, monkeypatch):
+    """TBK Whisper sat waiting while 3 lips had IN_QUEUE and idle=0, pool still under 40."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 0, "running": 12}, "jobs": {"inQueue": 20}})
+    monkeypatch.setattr(cloud, "stretch", lambda name: False)
+    monkeypatch.setattr(cloud, "chain_wanted", lambda: False)
+    monkeypatch.setattr(cloud, "allow_cpu_send", lambda *a, **k: True)
+    monkeypatch.setattr(cloud, "pack_kind", lambda step: "other" if step in ("mksrt_dub", "lip_gpu") else None)
+    monkeypatch.setattr(cloud, "pack_limit", lambda kind: 8)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running",
+             message="0 of 8 pieces: 2 on a machine, 6 waiting for a free machine")
+    ep = _ep(db, sid, tmp_path, 211)
+    _job(db, ep, "ingest", "done", ord=1, resource="none")
+    whisper = _job(db, ep, "mksrt_dub", "waiting", ord=2)
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r.start_next = lambda: None
+    r._tick()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (whisper,))["status"] == "running"
+
+
 def test_website_tail_does_not_rent_or_wait_for_a_cpu(monkeypatch):
     """CLOUD_STEPS=all used to send publish/cleanup as other-CPU jobs behind PACK_AT_ONCE."""
     from dubstudio import cloud

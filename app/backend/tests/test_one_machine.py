@@ -327,6 +327,22 @@ def test_factory_queue_full_when_backlog_beats_idle(monkeypatch):
     assert not cloud.factory_queue_full()
 
 
+def test_factory_queue_full_allows_whisper_when_lip_queue_and_pool_can_scale(monkeypatch):
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu", "RUNPOD_CPU_RENDER_ENDPOINT": "rnd"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 40, "DUBSTUDIO_RENDER_MAX": 12,
+    }.get(k, d))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 0, "running": 12}, "jobs": {"inQueue": 20}})
+    cloud._health_memo.clear()
+    assert cloud.factory_queue_full("cpu") is False
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 0, "running": 40}, "jobs": {"inQueue": 20}})
+    cloud._health_memo.clear()
+    assert cloud.factory_queue_full("cpu") is True
+
+
 def test_a_cancel_stops_the_step_and_clears_its_folders(tmp_path):
     """The rented machine cannot be picked by name. When the job is cancelled it must stop
     its own step, including children, and clear the folders before the machine is reused."""
