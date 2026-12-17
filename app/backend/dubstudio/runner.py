@@ -1021,19 +1021,18 @@ class Runner:
             self._episode_status()
             return
         busy = {"cpu": 0, "gpu": 0}
-        packing = 0
+        packing = cloud.packing_now(jobs)
         for j in jobs:
             if j["status"] != "running":
                 continue
             msg = j.get("message") or ""
-            if (msg in ("starting", "packing files") or "sending the files" in msg) and cloud.holds_cpu_machine(j["step"]):
-                packing += 1
             # P8: a job already on RunPod must not fill cpu_slots. Those slots are for new sends
-            # when the queue is waiting and boxes are idle.
-            if j["resource"] == "cpu" and cloud.waiting_on_rented_cpu(msg):
+            # when the queue is waiting and boxes are idle. Same for GPU (face map waiting
+            # with idle CUDA workers used to consume the only gpu_slot).
+            if cloud.waiting_on_rented_cpu(msg):
                 continue
             busy[j["resource"]] = busy.get(j["resource"], 0) + 1
-        slots = {"cpu": cfg.cpu_slots, "gpu": cfg.gpu_slots}
+        slots = {"cpu": cfg.cpu_slots, "gpu": cloud.gpu_send_cap(cfg.gpu_slots)}
         chain_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and o["step"] in cloud.CHAIN}
         cloud_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])}
         cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
@@ -1042,10 +1041,6 @@ class Runner:
         lip_running = sum(1 for o in jobs if o["status"] == "running" and o["step"] == "lip_gpu")
         render_n, other_n = cloud.cpu_boxes_in_use(jobs)
         render_hungry = cloud.render_occupying(jobs)
-        # How many new CPU visits we pack on this website tick. 12 parallel tars on Render
-        # killed the worker thread before it logged (God Seed analyze, TGS ep31). 3 packs
-        # still fills the farm; later ticks send the rest once a tar is on the wire.
-        PACK_AT_ONCE = max(1, envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3))
         # Face map is per episode: work tar + video + broll_library live under that episode's folder.
         # The GPU worker wipes /work /out /files before each job, so a reused machine cannot see the last ep.
         # gpu_slots (not show) is the cap — several IMTS face maps may run at once.
@@ -1138,10 +1133,15 @@ class Runner:
                 weight = cloud.cpu_send_weight(j["step"], j.get("message"))
                 if cloud.counts_against_cpu_slots(j["step"]) and cloud_load + weight > (slots.get("cpu") or 0):
                     continue
-                if packing >= PACK_AT_ONCE:
+                pk = cloud.pack_kind(j["step"])
+                if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
                     continue
                 # 181 IN_QUEUE + idle boxes: more sends will not get a worker. wait() resubmits stuck tickets.
                 if cloud.factory_queue_full(cloud.kind_for(j["step"])):
+                    continue
+            else:
+                pk = cloud.pack_kind(j["step"])
+                if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
                     continue
             res = j["resource"]
             if res in slots and busy.get(res, 0) >= slots[res]:
@@ -1151,7 +1151,6 @@ class Runner:
             if cloud.holds_cpu_machine(j["step"]):
                 cloud_busy.add(j["episode_id"])
                 cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
-                packing += 1
                 if cloud.kind_for(j["step"]) == "cpu_render" or j["step"] == "render":
                     render_n += box_w
                     render_hungry = True
@@ -1159,6 +1158,9 @@ class Runner:
                     other_n += box_w
                 if j["step"] == "lip_gpu":
                     lip_running += 1
+            pk = cloud.pack_kind(j["step"])
+            if pk:
+                packing[pk] = packing.get(pk, 0) + 1
             self.cancelled.discard(j["id"])
             self._set(j, status="running", started=now(), progress=0, message="starting")
             th = threading.Thread(target=self._run_job, args=(j["id"],), daemon=True, name=f"job-{j['id']}")

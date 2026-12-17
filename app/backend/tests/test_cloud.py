@@ -361,6 +361,41 @@ def test_cpu_boxes_in_use_does_not_treat_five_waiting_lips_as_forty(monkeypatch)
     assert cloud.allow_cpu_send("render", render_n, other_n, False, 1)
 
 
+def test_pack_kind_splits_other_render_and_gpu(monkeypatch):
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu", "RUNPOD_CPU_RENDER_ENDPOINT": "rnd",
+                "RUNPOD_GPU_ENDPOINT": "gpu", "CLOUD_STEPS": "all"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 40, "DUBSTUDIO_RENDER_MAX": 12,
+        "DUBSTUDIO_PACK_AT_ONCE": 3, "DUBSTUDIO_RENDER_PACK_AT_ONCE": 4, "DUBSTUDIO_GPU_PACK_AT_ONCE": 4,
+    }.get(k, d))
+    assert cloud.pack_kind("lip_gpu") == "other"
+    assert cloud.pack_kind("sheet") == "other"
+    assert cloud.pack_kind("render") == "render"
+    assert cloud.pack_kind("check") == "render"
+    assert cloud.pack_kind("facemap") == "gpu"
+    assert cloud.pack_limit("other") == 3
+    assert cloud.pack_limit("render") == 4
+    jobs = [
+        {"status": "running", "step": "lip_gpu", "message": "starting"},
+        {"status": "running", "step": "mksrt_src", "message": "packing files"},
+        {"status": "running", "step": "render", "message": "sending the files to a rented machine"},
+        {"status": "running", "step": "render", "message": "render tail: on a machine"},
+        {"status": "running", "step": "facemap", "message": "starting"},
+    ]
+    got = cloud.packing_now(jobs)
+    assert got == {"other": 2, "render": 1, "gpu": 1}
+    assert got["render"] < cloud.pack_limit("render")
+
+
+def test_gpu_send_cap_follows_idle_workers(monkeypatch):
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"running": 1, "idle": 7}, "jobs": {"inProgress": 1}})
+    assert cloud.gpu_send_cap(1) == 8
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: None)
+    assert cloud.gpu_send_cap(1) == 1
+
+
 def test_farm_has_no_workers():
     assert cloud.farm_has_no_workers(None) is False
     assert cloud.farm_has_no_workers({"workers": {"running": 0}, "jobs": {"inProgress": 0}}) is True
