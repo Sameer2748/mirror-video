@@ -127,15 +127,13 @@ def farm_lane(step, resource=None):
 
     Without a split render pool, encode tails share the other-CPU episode cap.
     """
-    if step in WEBSITE_ONLY:
+    if not step or step in WEBSITE_ONLY:
         return None
     if step in GPU_STEPS or resource == "gpu" or kind_for(step) == "gpu":
         return "gpu"
     if kind_for(step) == "cpu_render":
         return "render"
-    if holds_cpu_machine(step) or step == "render":
-        return "other"
-    return None
+    return "other"
 
 
 def is_cpu_kind(kind):
@@ -436,7 +434,8 @@ def packing_now(jobs):
         if o.get("status") != "running":
             continue
         msg = o.get("message") or ""
-        if msg not in ("starting", "packing files") and "sending the files" not in msg:
+        ml = msg.lower()
+        if msg not in ("starting", "packing files") and "sending" not in ml and "packing" not in ml:
             continue
         k = pack_kind(o.get("step"))
         if k:

@@ -110,7 +110,7 @@ def test_renders_do_not_block_queued_sheet_on_the_other_pool(tmp_path, monkeypat
     r.start_next()
     assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
     assert r._lane_count("render") == 8
-    assert r._lane_count("other") == 4  # 3 lips + sheet
+    assert r._lane_count("other") == 3  # lips on a box; admitted sheet is not in-flight yet
 
 
 def test_gpu_face_maps_do_not_block_whisper(tmp_path, monkeypatch):
@@ -448,3 +448,66 @@ def test_tick_parks_unsent_then_admits_pack_budget(tmp_path, monkeypatch):
                      if db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing")
     assert processing == 3
     assert db.one("SELECT status FROM episodes WHERE id=?", (extra_q,))["status"] == "queued"
+
+
+def test_website_visits_are_not_working_and_do_not_fill_other_cap(tmp_path, monkeypatch):
+    """Publish/cleanup/decisions used to sit in Working and push the farm over max_active 20."""
+    _split(monkeypatch)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 4, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running", message="0 of 8 pieces: 8 on a machine")
+    pub = _ep(db, sid, tmp_path, 90)
+    _job(db, pub, "publish", "waiting", resource="none")
+    cln = _ep(db, sid, tmp_path, 91)
+    _job(db, cln, "cleanup", "waiting", resource="none")
+    dec = _ep(db, sid, tmp_path, 92)
+    _job(db, dec, "decisions", "waiting", resource="none")
+    nxt = _ep(db, sid, tmp_path, 50, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "mksrt_dub", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    view = r.queue_view()
+    working_ids = {e["id"] for e in view["working"]}
+    assert pub not in working_ids
+    assert cln not in working_ids
+    assert dec not in working_ids
+    assert r._lane_count("other") == 3
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
+def test_unsent_farm_chips_do_not_block_the_line(tmp_path, monkeypatch):
+    """17 Working sheet chips with no running job used to fill max_active while CPUs sat idle."""
+    _split(monkeypatch)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 4, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running", message="0 of 8 pieces: 8 on a machine")
+    unsent = []
+    for n in range(10, 14):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "sheet", "waiting")
+        unsent.append(eid)
+    nxt = _ep(db, sid, tmp_path, 50, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "mksrt_dub", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._lane_count("other") == 3
+    r._yield_unsent_visits()
+    for eid in unsent:
+        assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "queued"
+    r.start_next()
+    got = [db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] for eid in unsent]
+    assert got.count("processing") == 3
+    assert r._lane_count("other") == 3
