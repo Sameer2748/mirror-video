@@ -2852,13 +2852,16 @@ def _transient_cloud_error(msg):
     ))
 
 
-def _loose_output_puts(show, ep):
-    """Signed PUTs so the worker uploads videos itself. Unknown names still ride in the tar."""
-    work, out = {}, {}
-    if not show or not ep:
-        return work, out
-    for rel in LOOSE_WORK_FILES:
-        work[rel] = storage.presign(storage.work_key(show, ep, rel), SIGN_S, method="PUT")
+def _work_srt_names(show, ep):
+    """Dub and source SRT names mksrt writes under /work (burn file + *_sentences.srt)."""
+    names, seen = [], set()
+
+    def add(name):
+        name = Path(str(name or "")).name
+        if name.lower().endswith(".srt") and name not in seen:
+            seen.add(name)
+            names.append(name)
+
     W = Path((ep or {}).get("work_dir") or "")
     conf = W / CONFIG if W else None
     if conf and conf.is_file():
@@ -2867,12 +2870,39 @@ def _loose_output_puts(show, ep):
         except (OSError, ValueError):
             data = {}
         for value in _walk_strings(data):
-            name = Path(str(value or "")).name
-            if name.lower().endswith(".srt") and name not in work:
-                try:
-                    work[name] = storage.presign(storage.work_key(show, ep, name), SIGN_S, method="PUT")
-                except Exception:
-                    continue
+            s = str(value or "").replace("\\", "/")
+            if "/out/" in s or "/output/" in s:
+                continue
+            add(value)
+    try:
+        from . import epslot
+        prof = (show or {}).get("profile") or {}
+        labels = str(prof.get("labels") or "")
+        if prof.get("file_prefix") and labels:
+            d_label = prof.get("dub_label") or labels.split(",")[0]
+            src = (prof.get("src_lang") or "en").upper()
+            n = epslot.file_n(ep["number"])
+            for d in (d_label, src):
+                pre = prof["file_prefix"].format(SHOW=str(show.get("code") or "").upper(), N=n, D=d)
+                add(f"{pre}.srt")
+                add(f"{pre}_sentences.srt")
+    except Exception:
+        pass
+    return names
+
+
+def _loose_output_puts(show, ep):
+    """Signed PUTs so the worker uploads videos itself. Unknown names still ride in the tar."""
+    work, out = {}, {}
+    if not show or not ep:
+        return work, out
+    for rel in LOOSE_WORK_FILES:
+        work[rel] = storage.presign(storage.work_key(show, ep, rel), SIGN_S, method="PUT")
+    for name in _work_srt_names(show, ep):
+        try:
+            work[name] = storage.presign(storage.work_key(show, ep, name), SIGN_S, method="PUT")
+        except Exception:
+            continue
     try:
         from . import presets
         prof = (show or {}).get("profile") or {}
@@ -3376,38 +3406,50 @@ def post_status(text):
 
 def push_work():
     """Each finished step copies its small work files to R2. The editor and the next
-    machine read them from there, not from this CPU's disk."""
+    machine read them from there, not from this CPU's disk. SRTs are also PUT as their
+    own objects as soon as mksrt writes them, so a later fail does not drop them."""
     url = jobs.get("work_sync_put")
-    if not url:
-        return
-    import tarfile
-    buf = os.path.join(here, "_work_sync.tar.gz")
-    skip = {"input", "segs", "segs_groups", "segs_groups.auto", "thumbs", "pieces", "bookends", "_pipe", "_app"}
-    try:
-        with tarfile.open(buf, "w:gz") as tar:
-            for root, dirs, names in os.walk("/work"):
-                dirs[:] = [d for d in dirs if d not in skip and not d.startswith("_")]
-                for n in names:
-                    if not (n.endswith(".json") or n == "spec.py"):
-                        continue
-                    fp = os.path.join(root, n)
-                    try:
-                        if os.path.getsize(fp) > 20 * 1024 * 1024:
+    if url:
+        import tarfile
+        buf = os.path.join(here, "_work_sync.tar.gz")
+        skip = {"input", "segs", "segs_groups", "segs_groups.auto", "thumbs", "pieces", "bookends", "_pipe", "_app"}
+        try:
+            with tarfile.open(buf, "w:gz") as tar:
+                for root, dirs, names in os.walk("/work"):
+                    dirs[:] = [d for d in dirs if d not in skip and not d.startswith("_")]
+                    for n in names:
+                        if not (n.endswith(".json") or n.endswith(".srt") or n == "spec.py"):
                             continue
-                    except OSError:
-                        continue
-                    rel = os.path.relpath(fp, "/work")
-                    if rel.startswith("input/") or rel.startswith("_"):
-                        continue
-                    tar.add(fp, arcname=rel)
-        data = open(buf, "rb").read()
-        if len(data) < 32:
-            return
-        req = urllib.request.Request(url, data=data, method="PUT")
-        urllib.request.urlopen(req, timeout=180).read()
-        print("SYNC %s bytes" % len(data), flush=True)
-    except Exception as e:
-        print("SYNC %s" % e, flush=True)
+                        fp = os.path.join(root, n)
+                        try:
+                            if os.path.getsize(fp) > 20 * 1024 * 1024:
+                                continue
+                        except OSError:
+                            continue
+                        rel = os.path.relpath(fp, "/work")
+                        if rel.startswith("input/") or rel.startswith("_"):
+                            continue
+                        tar.add(fp, arcname=rel)
+            data = open(buf, "rb").read()
+            if len(data) >= 32:
+                req = urllib.request.Request(url, data=data, method="PUT")
+                urllib.request.urlopen(req, timeout=180).read()
+                print("SYNC %s bytes" % len(data), flush=True)
+        except Exception as e:
+            print("SYNC %s" % e, flush=True)
+    for name, put in (jobs.get("srt_puts") or {}).items():
+        fp = os.path.join("/work", name)
+        if not (put and os.path.isfile(fp)):
+            continue
+        try:
+            if os.path.getsize(fp) < 32:
+                continue
+            data = open(fp, "rb").read()
+            req = urllib.request.Request(put, data=data, method="PUT")
+            urllib.request.urlopen(req, timeout=60).read()
+            print("SRT PUT %s %s bytes" % (name, len(data)), flush=True)
+        except Exception as e:
+            print("SRT PUT %s %s" % (name, e), flush=True)
 
 remember_files()
 pull_place()
@@ -3554,6 +3596,11 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
                 storage.work_key(show, ep, "one_cpu_status.txt"), SIGN_S, method="PUT")
             payload["work_sync_put"] = storage.presign(
                 storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S, method="PUT")
+            srt_puts = {}
+            for srt_name in _work_srt_names(show, ep):
+                srt_puts[srt_name] = storage.presign(
+                    storage.work_key(show, ep, srt_name), SIGN_S, method="PUT")
+            payload["srt_puts"] = srt_puts
         except Exception:
             pass
     (W / "_cloud_chain.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
