@@ -610,6 +610,25 @@ def test_one_cpu_pack_is_not_a_dead_worker(tmp_path, monkeypatch):
     assert r._worker_thread_dead(row) is False
 
 
+def test_hold_does_not_start_a_second_pack(tmp_path, monkeypatch):
+    """The tick kicks the pack, then the job loop must not send it again."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.wants", lambda episode_id: True)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="TGSEED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=1, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    jid = db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=2, status="waiting",
+                    needs=[], resource="cpu", params={})
+    r = Runner(db)
+    r._one_cpu_packing = {eid}
+    started = []
+    r._start_episode_cpu = lambda *a, **k: started.append(1)
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._one_cpu_hold(row) is True
+    assert started == []
+
+
 def test_skipped_story_beat_still_allows_analyze_rematch(tmp_path, monkeypatch):
     """Rerun-from analyze marks story_beat skipped. That must not empty the match visit."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
