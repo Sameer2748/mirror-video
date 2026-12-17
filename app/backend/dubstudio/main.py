@@ -1644,6 +1644,7 @@ def complete_from_cloud(eid: int):
                           message="closed: masters already in the cloud")
     db().update("episodes", eid, status="done", queued=None, resume=None, updated=now())
     bus.publish("episode_status", eid, status="done")
+    runner().start_next()
     return _episode_full(eid)
 
 

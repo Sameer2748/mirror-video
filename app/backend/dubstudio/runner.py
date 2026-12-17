@@ -1490,6 +1490,10 @@ class Runner:
             sent += 1
 
     def _tick(self):
+        # Finished episodes must drop to done and free a slot before we pack or admit anyone else.
+        # Waiting until the farm loop ended left BOD ep3 at 100% jobs / still Working, so the next
+        # episode never got a CPU.
+        self._episode_status()
         self._kick_one_cpu()
         self._maybe_daily_cleanup()
         self._tick_link_imports()
@@ -1731,7 +1735,10 @@ class Runner:
                     except Exception:
                         pass
                 if new in ("done", "failed", "cancelled", "review", "needs_input"):
-                    self.start_next()          # this episode has let the machine go: the next in the line starts
+                    try:
+                        self.start_next()          # this episode has let the machine go: the next in the line starts
+                    except Exception as ex:
+                        print(f"start_next after {new} episode {e['id']}: {ex}", flush=True)
 
     def _cloud_upload(self, eid):
         """A finished episode's deliverables go up to R2 by themselves (switch off with R2_AUTO_UPLOAD=false)."""
@@ -3290,10 +3297,21 @@ class Runner:
                 "        os.makedirs(os.path.dirname(dest) or '.', exist_ok=True)\n"
                 "        shutil.copy(src, dest)\n"
                 "    c.setdefault('translation', {})['out'] = dest\n"
-                "    json.dump(c, open(p, 'w'), indent=1)\n"
                 "    print('translated SRT', c['translation']['out'])\n"
                 "else:\n"
-                "    print('translated SRT not next to the videos')\n"]
+                "    print('translated SRT not next to the videos')\n"
+                "maps = []\n"
+                "q = c.get('sheet_out')\n"
+                "if q: maps.append(q)\n"
+                "for d in ('/out', '/work'):\n"
+                "    maps += glob.glob(os.path.join(d, '*_mapping.xlsx'))\n"
+                "mp = next((x for x in maps if x and os.path.isfile(x)), '')\n"
+                "if mp:\n"
+                "    c['sheet_out'] = os.path.abspath(mp)\n"
+                "    print('mapping sheet', c['sheet_out'])\n"
+                "else:\n"
+                "    print('mapping sheet not next to the videos')\n"
+                "json.dump(c, open(p, 'w'), indent=1)\n"]
 
     @staticmethod
     def _clean_master_cmd():

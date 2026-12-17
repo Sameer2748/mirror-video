@@ -312,6 +312,87 @@ def test_cover_cpu_decisions_runs_claude_before_gap_cover(tmp_path, monkeypatch)
     assert dec.missing(w) == []
 
 
+def test_check_retry_rebuilds_mapping_when_it_is_not_in_r2(monkeypatch, tmp_path):
+    """BOD ep4: masters in R2, check failed 'mapping sheet: None'. Do not Process again."""
+    from dubstudio import episode_cpu, storage, envfile
+
+    monkeypatch.setattr(envfile, "skip_en_subs", lambda: True)
+    monkeypatch.setattr(storage, "head", lambda *a, **k: None)
+    monkeypatch.setattr(storage, "out_key", lambda show, ep, name: f"out/{name}")
+
+    class DB:
+        def q(self, sql, args):
+            return rows
+
+    class Runner:
+        db = DB()
+
+        def episode_context(self, eid):
+            return ({"code": "BODDEUS", "profile": {
+                        "labels": "DE,US", "dub_label": "DE",
+                        "file_prefix": "{SHOW}_EP{N}_{D}",
+                        "mapping_name": "{show}_ep{N}_{d}_{s}_mapping.xlsx"}},
+                    {"id": eid, "number": 4, "work_dir": str(tmp_path), "output_dir": str(tmp_path)},
+                    {"src_video": "/src.mp4"})
+
+        def _expand(self, cmd):
+            return list(cmd)
+
+        def _cmd_without_en_subs(self, step, cmd):
+            return list(cmd) + ["--expect-subs", "1"]
+
+    rows = [
+        {"id": 1, "episode_id": 5186, "run": 1, "step": "sheet", "status": "done",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "sheet", "--work", "{WORK}"]}},
+        {"id": 2, "episode_id": 5186, "run": 1, "step": "translate", "status": "done",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "translate"]}},
+        {"id": 3, "episode_id": 5186, "run": 1, "step": "render", "status": "done", "params": {}},
+        {"id": 4, "episode_id": 5186, "run": 1, "step": "check", "status": "waiting",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "check", "--work", "{WORK}"]}},
+    ]
+    named, covered, order = episode_cpu.commands(Runner(), rows[3])
+    assert [n for n, _ in named] == ["sheet", "check"]
+    assert covered == ["sheet", "check"]
+
+
+def test_check_retry_skips_sheet_when_mapping_is_already_in_r2(monkeypatch, tmp_path):
+    from dubstudio import episode_cpu, storage, envfile
+
+    monkeypatch.setattr(envfile, "skip_en_subs", lambda: False)
+    monkeypatch.setattr(storage, "head", lambda *a, **k: {"size": 12})
+    monkeypatch.setattr(storage, "out_key", lambda show, ep, name: f"out/{name}")
+
+    class DB:
+        def q(self, sql, args):
+            return rows
+
+    class Runner:
+        db = DB()
+
+        def episode_context(self, eid):
+            return ({"code": "BODDEUS", "profile": {
+                        "labels": "DE,US", "dub_label": "DE",
+                        "file_prefix": "{SHOW}_EP{N}_{D}",
+                        "mapping_name": "{show}_ep{N}_{d}_{s}_mapping.xlsx"}},
+                    {"id": eid, "number": 3, "work_dir": str(tmp_path), "output_dir": str(tmp_path)},
+                    {"src_video": "/src.mp4"})
+
+        def _expand(self, cmd):
+            return list(cmd)
+
+        def _cmd_without_en_subs(self, step, cmd):
+            raise AssertionError("en subs on")
+
+    rows = [
+        {"id": 1, "episode_id": 5185, "run": 1, "step": "sheet", "status": "done",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "sheet"]}},
+        {"id": 2, "episode_id": 5185, "run": 1, "step": "check", "status": "waiting",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "check"]}},
+    ]
+    named, covered, order = episode_cpu.commands(Runner(), rows[1])
+    assert [n for n, _ in named] == ["check"]
+
+
 def test_stall_override_uses_the_watch_clock():
     from dubstudio import cloud
     watch = {"in_progress_since": 1, "stall_s": 10}
