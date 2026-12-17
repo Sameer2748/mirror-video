@@ -831,9 +831,10 @@ def command_stall_seconds():
 def stall_watch_if_queued(watch, snap, started=None, kind="cpu"):
     """Deferred visits never call wait(), so IN_QUEUE next to idle boxes sat forever.
 
-    Health inQueue is often 0 even while GET /status is IN_QUEUE. Clock from first
-    waiting snapshot (or job start) so a ticket that has already sat for minutes
-    is resent on the next tick."""
+    Health inQueue is often 0 even while GET /status is IN_QUEUE. Clock from the
+    first waiting snapshot — not job start. One-CPU packing (Whisper) sets
+    started minutes before a ticket exists; using started cancelled those tickets
+    the moment they hit IN_QUEUE."""
     if not (snap or {}).get("waiting") or (snap or {}).get("on_machine"):
         if watch is not None:
             watch.pop("queued_since", None)
@@ -844,7 +845,7 @@ def stall_watch_if_queued(watch, snap, started=None, kind="cpu"):
         return "idle workers ignored the queue"
     stuck = max(0, int(envfile.number("DUBSTUDIO_QUEUE_STUCK_SECONDS", 45)))
     if watch.get("queued_since") is None:
-        watch["queued_since"] = float(started if started is not None else time.time())
+        watch["queued_since"] = time.time()
     if time.time() - float(watch["queued_since"]) >= stuck:
         return "idle workers ignored the queue"
     return None
@@ -3126,6 +3127,7 @@ def resubmit_command(watch, log=print):
     watch["tries"] = int(watch.get("tries") or 0) + 1
     watch["payload"] = {k: v for k, v in job.items() if k != "env"}
     watch["in_progress_since"] = time.time()
+    watch.pop("queued_since", None)
     return watch
 
 

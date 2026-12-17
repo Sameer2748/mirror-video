@@ -2368,12 +2368,12 @@ class Runner:
                 return
             tries = int(watch.get("tries") or 0)
             reason = list(snap["failed"].values())[0]
-            if watch.get("visit_name") == "episode_cpu":
-                prm = dict(j.get("params") or {})
-                prm.pop("cloud_watch", None)
-                self.db.update("jobs", j["id"], params=prm)
-                raise RuntimeError(reason)
-            if tries < 8 and (cloud._transient_cloud_error(reason) or "gone" in str(reason).lower()):
+            idle_ignored = "idle workers ignored the queue" in str(reason).lower()
+            # One-CPU used to raise here, so packing Whisper failed the episode
+            # instead of sending another ticket. Idle-ignore stays retryable with
+            # no try cap — keep sending until a box takes it, like run_command.
+            if idle_ignored or (
+                    tries < 8 and (cloud._transient_cloud_error(reason) or "gone" in str(reason).lower())):
                 watch = cloud.resubmit_command(watch)
                 self._save_cloud_watch(j, watch)
                 self._set(j, message="this step: waiting for a free machine")
