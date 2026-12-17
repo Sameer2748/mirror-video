@@ -73,6 +73,10 @@ ONE_MACHINE = {"render", "verify", "bookends", "trans_plan", "transitions", "sub
                "check", "dynsrt", "scene_sheet", "qc"}
 CHAIN = ("render", "verify", "bookends", "trans_plan", "transitions", "subs_dub", "subs_en")
 CHAIN_NAMES = {"all", "tail", "render", "render_tail"}
+# Website-only: never rent a box. Render already uploaded masters; notes/publish/cleanup
+# used to wait for PACK_AT_ONCE / cpu_slots and parked the next episode.
+WEBSITE_ONLY = {"fetch", "ingest", "story_beat", "merged", "decisions", "review",
+                "notes", "publish", "cleanup", "scene_sheet"}
 # Visit A: Whisper → matching, then preview, sharpness, translation. Decision pause stays on the website.
 # Lip scan stays parallel from ingest (8 CPUs). Stitch order is unchanged; these only share one rented box.
 # Visit B: sheet → library (face map is GPU, parallel after library). Then scene → fast trim on one CPU.
@@ -123,6 +127,8 @@ def farm_lane(step, resource=None):
 
     Without a split render pool, encode tails share the other-CPU episode cap.
     """
+    if step in WEBSITE_ONLY:
+        return None
     if step in GPU_STEPS or resource == "gpu" or kind_for(step) == "gpu":
         return "gpu"
     if kind_for(step) == "cpu_render":
@@ -203,6 +209,8 @@ def holds_cpu_machine(step):
 
     Lip is planned as resource `none` so it does not eat cpu_slots, but it still occupies RunPod.
     One episode must not also send Whisper/proxy/translate while that is happening."""
+    if step in WEBSITE_ONLY:
+        return False
     if step in ("lip_gpu", "lip_mesh", "lip_merge"):
         return True
     k = kind_for(step)
