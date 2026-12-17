@@ -1031,9 +1031,44 @@ class Runner:
             return "facemap: done in" in text
         return False
 
+    def _check_already_passed(self, j):
+        """True when check is still running but FINAL CHECK PASSED and the masters are already in R2.
+
+        BOD ep3 sat at 36/41 'on this episode's CPU' after CHAIN OK. The watchdog treated the
+        leftover check row as a dead thread and packed again instead of marking the episode done."""
+        if (j.get("step") or "") != "check":
+            return False
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?",
+                         (j["episode_id"], j["run"]))
+        if not self.final_check_result(jobs).get("passed"):
+            return False
+        try:
+            show, ep, _ = self.episode_context(j["episode_id"])
+        except Exception:
+            return False
+        return cloud.masters_already_up(show, ep)
+
+    def _skip_stale_one_cpu_fails(self, ep_id, run):
+        """A later successful tail leaves FAIL on the mksrt_dub sheet row. That must not block done."""
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
+        by = {row["step"]: row for row in jobs}
+        chk = by.get("check")
+        if not chk or chk.get("status") not in DONE:
+            return
+        for row in jobs:
+            if row.get("status") != "failed":
+                continue
+            msg = row.get("message") or ""
+            if not msg.startswith("FAIL "):
+                continue
+            self._set(row, status="skipped", progress=1, finished=now(),
+                      message="leftover FAIL on the one-CPU sheet row; later steps finished")
+
     def _step_already_finished(self, j):
         """True when restarting this running row would redo work the next step is waiting on."""
         if self._tail_already_finished(j):
+            return True
+        if self._check_already_passed(j):
             return True
         if self._log_says_step_finished(j):
             return True
@@ -1059,13 +1094,15 @@ class Runner:
     def _close_finished_orphan(self, j, release=True):
         """Mark a finished step done so the next waiting step can start (thread died after success)."""
         step = j.get("step") or ""
-        if release and step in ("render", "lip_gpu", "facemap"):
+        if release and step in ("render", "check", "lip_gpu", "facemap"):
             try:
                 cloud.release_previous(j.get("log_path"))
             except Exception:
                 pass
         if step == "render":
             msg = "render was already finished; leftover row after a restart"
+        elif step == "check":
+            msg = "final check already passed; leftover row after a restart"
         elif step == "lip_gpu":
             msg = "lip scan already finished; leftover row after a restart"
         elif step == "publish":
@@ -1097,6 +1134,8 @@ class Runner:
             prm = dict(j.get("params") or {})
             prm.pop("cloud_watch", None)
             self.db.update("jobs", j["id"], params=prm)
+        if step == "check":
+            self._skip_stale_one_cpu_fails(j["episode_id"], j["run"])
 
     # ---------- control ----------
     def cancel(self, job_id):
@@ -1658,6 +1697,7 @@ class Runner:
     def _episode_status(self):
         for e in self.db.q("SELECT id, status FROM episodes WHERE status IN ('processing','needs_input','review','failed','cancelled')"):
             run = self.latest_run(e["id"])
+            self._skip_stale_one_cpu_fails(e["id"], run)
             js = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?", (e["id"], run))
             st = [x["status"] for x in js]
             if not st:
@@ -2050,9 +2090,13 @@ class Runner:
         """A finished render can sit on 'on a machine' after QC exits. The three videos are already up."""
         import re
         from . import cloud
-        rows = self.db.q("SELECT * FROM jobs WHERE status='running' AND step='render' LIMIT 30")
+        rows = self.db.q(
+            "SELECT * FROM jobs WHERE status='running' AND step IN ('render','check') LIMIT 30")
         uuid_re = re.compile(r"job ([0-9a-f]{8}-[0-9a-f-]{20,})")
         for j in rows:
+            if j.get("step") == "check" and self._check_already_passed(j):
+                self._close_finished_orphan(j, release=True)
+                continue
             msg = j.get("message") or ""
             if "on a machine" not in msg and "waiting for a free" not in msg:
                 continue
