@@ -229,9 +229,10 @@ def _run_one(d, ep, *, allow_local=False, max_seconds=0, caption_style="auto"):
     d.update("cleanup_episodes", ep["id"], message="detecting masks", progress=0.2, updated=now())
     source_id = f"{ep.get('show_code') or 'SHOW'}-EP{ep['number']}-src"
     cleaned_id = f"{ep.get('show_code') or 'SHOW'}-EP{ep['number']}-clean"
+    bound = bool(gpu_pod.config().get("host") and gpu_pod.config().get("name", "").startswith(gpu_pod.ALLOWED_PREFIX))
     out = engine.run_episode(
         src, work, source_id=source_id, cleaned_id=cleaned_id,
-        srt_path=None, use_gpu=gpu_pod.attached() and not allow_local,
+        srt_path=None, use_gpu=(gpu_pod.attached() or bound) and not allow_local,
         allow_local=allow_local, max_seconds=max_seconds, caption_style=caption_style,
         job_id=f"{ep.get('show_code') or 'SHOW'}-ep{ep['number']}-c{ep['id']}".lower().replace(" ", "-"),
     )
