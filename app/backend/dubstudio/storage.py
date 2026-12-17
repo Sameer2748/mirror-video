@@ -1519,6 +1519,25 @@ def free_parked_media(db, keep_episode_ids=None, log=print):
     return {"freed": freed, "episodes": n}
 
 
+def disk_report(library):
+    """What this box actually has on the persistent disk: total, used, free."""
+    lib = Path(library)
+    try:
+        u = shutil.disk_usage(lib if lib.exists() else Path.cwd())
+    except OSError as ex:
+        return {"ok": False, "error": str(ex)[:200]}
+    return {
+        "ok": True,
+        "path": str(lib),
+        "total": int(u.total),
+        "used": int(u.used),
+        "free": int(u.free),
+        "total_gb": round(u.total / 1e9, 2),
+        "used_gb": round(u.used / 1e9, 2),
+        "free_gb": round(u.free / 1e9, 2),
+    }
+
+
 def maybe_daily_cleanup(db, library, now_ts=None, interval=CLEANUP_INTERVAL, min_age=DONE_AGE,
                         keep_episode_ids=None, force=False, log=print):
     """Run `daily_cleanup` at most once per day (or now if `force`)."""

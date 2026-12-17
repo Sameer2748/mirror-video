@@ -3275,7 +3275,28 @@ def storage_status():
         out["database"] = storage.db_status()
     except Exception as ex:
         out["database"] = {"configured": True, "error": str(ex)[:200]}
+    out["disk"] = storage.disk_report(cfg.library)
     return out
+
+
+@app.post("/api/storage/clean")
+def storage_clean():
+    """Drop leftover output, pack tars, and parked local copies on this box. Keep the episode that is running."""
+    busy = [r["episode_id"] for r in db().q("SELECT DISTINCT episode_id FROM jobs WHERE status='running'")]
+    busy += [r["id"] for r in db().q("SELECT id FROM episodes WHERE status='processing'")]
+    notes = []
+    daily = storage.maybe_daily_cleanup(db(), cfg.library, keep_episode_ids=busy, force=True,
+                                        log=lambda m: notes.append(str(m)))
+    parked = storage.free_parked_media(db(), keep_episode_ids=busy, log=lambda m: notes.append(str(m)))
+    disk = storage.disk_report(cfg.library)
+    return {
+        "ok": True,
+        "keep": sorted(set(busy)),
+        "daily": daily or {},
+        "parked": parked or {},
+        "disk": disk,
+        "notes": notes[:20],
+    }
 
 
 @app.get("/api/episodes/{eid}/uploads")
