@@ -158,7 +158,8 @@ def runner_py():
 
 
 def _tail(runner, j, by, work, show, ep):
-    named = list(runner._tail_commands(j, by, work))
+    named, _mark = runner._tail_commands(j, by, work)
+    named = list(named)
     tr = by.get("translate")
     if tr and tr["status"] not in ("done", "skipped") and runner._translate_needs_dynsrt(tr) and (tr["params"] or {}).get("cmd"):
         item = runner._translate_visit_cmd(tr, runner._expand(tr["params"]["cmd"]))
