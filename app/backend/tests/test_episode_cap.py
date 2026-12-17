@@ -635,3 +635,59 @@ def test_start_next_creates_at_most_one_from_scratch_run_per_call(tmp_path, monk
     assert made == [a]
     assert db.one("SELECT status FROM episodes WHERE id=?", (a,))["status"] == "processing"
     assert db.one("SELECT status FROM episodes WHERE id=?", (b,))["status"] == "queued"
+
+
+def test_other_cpu_packing_does_not_block_the_render_pool(tmp_path, monkeypatch):
+    """3 lip/sheet tars packing used to eat PACK_AT_ONCE so render sat waiting next to 12 idle encode boxes."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "holds_cpu_machine", lambda step: step in ("lip_gpu", "mksrt_src", "render"))
+    monkeypatch.setattr(cloud, "factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr(cloud, "chain_wanted", lambda: False)
+    monkeypatch.setattr(cloud, "stretch", lambda name: False)
+    monkeypatch.setattr(cloud, "cpu_pools_split", lambda: True)
+    monkeypatch.setattr(cloud, "kind_for", lambda step: "cpu_render" if step == "render" else "cpu")
+    monkeypatch.setattr(cloud, "pack_kind", lambda step: "render" if step == "render" else "other")
+    monkeypatch.setattr(cloud, "pack_limit", lambda kind: 3 if kind == "other" else 4)
+    monkeypatch.setattr(cloud, "allow_cpu_send", lambda *a, **k: True)
+    monkeypatch.setattr(cloud, "counts_against_cpu_slots", lambda step: step != "render")
+    monkeypatch.setattr(cloud, "cpu_send_weight", lambda step, message="": 0)
+    monkeypatch.setattr(cloud, "gpu_send_cap", lambda n: n)
+    monkeypatch.setattr("dubstudio.runner.cfg", type("C", (), {"cpu_slots": 40, "gpu_slots": 1})())
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n, "processing")
+        db.insert("jobs", episode_id=eid, run=1, step="mksrt_src", ord=1, status="running",
+                  needs=[], resource="cpu", message="starting")
+    render_ep = _ep(db, sid, tmp_path, 50, "processing")
+    render_job = db.insert("jobs", episode_id=render_ep, run=1, step="render", ord=1, status="waiting",
+                           needs=[], resource="cpu")
+    started = _farm_tick(db, monkeypatch, cpu_slots=40)
+    assert render_job in started
+
+
+def test_gpu_waiting_for_a_machine_does_not_block_other_face_maps(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "holds_cpu_machine", lambda step: False)
+    monkeypatch.setattr(cloud, "factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr(cloud, "chain_wanted", lambda: False)
+    monkeypatch.setattr(cloud, "stretch", lambda name: False)
+    monkeypatch.setattr(cloud, "pack_kind", lambda step: "gpu" if step == "facemap" else None)
+    monkeypatch.setattr(cloud, "pack_limit", lambda kind: 4)
+    monkeypatch.setattr(cloud, "gpu_send_cap", lambda n: 8)
+    monkeypatch.setattr(cloud, "waiting_on_rented_cpu",
+                        lambda message: "waiting for a free machine" in (message or "").lower()
+                        or "on a machine" in (message or "").lower())
+    monkeypatch.setattr("dubstudio.runner.cfg", type("C", (), {"cpu_slots": 40, "gpu_slots": 1})())
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    a = _ep(db, sid, tmp_path, 1, "processing")
+    db.insert("jobs", episode_id=a, run=1, step="facemap", ord=1, status="running",
+              needs=[], resource="gpu", message="this step: waiting for a free machine")
+    b = _ep(db, sid, tmp_path, 2, "processing")
+    b_job = db.insert("jobs", episode_id=b, run=1, step="facemap", ord=1, status="waiting",
+                      needs=[], resource="gpu")
+    started = _farm_tick(db, monkeypatch, cpu_slots=40)
+    assert b_job in started

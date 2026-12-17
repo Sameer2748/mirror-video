@@ -385,6 +385,59 @@ def counts_against_cpu_slots(step):
     return kind_for(step) != "cpu_render"
 
 
+def pack_kind(step):
+    """Which farm a new send packs against. Other / render / GPU must not share one PACK_AT_ONCE."""
+    if step in GPU_STEPS or kind_for(step) == "gpu":
+        return "gpu"
+    if kind_for(step) == "cpu_render" or step == "render":
+        return "render"
+    if holds_cpu_machine(step):
+        return "other"
+    return None
+
+
+def pack_limit(kind):
+    """How many new tars this website tick may pack onto that farm.
+
+    One shared 3 used to let lip/sheet packing block the 12-box render pool and the GPUs."""
+    if kind == "render":
+        return max(1, int(envfile.number("DUBSTUDIO_RENDER_PACK_AT_ONCE", 4)))
+    if kind == "gpu":
+        return max(1, int(envfile.number("DUBSTUDIO_GPU_PACK_AT_ONCE", 4)))
+    return max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
+
+
+def packing_now(jobs):
+    """Jobs whose work tar is still on this website, by pack_kind."""
+    out = {"other": 0, "render": 0, "gpu": 0}
+    for o in jobs or []:
+        if o.get("status") != "running":
+            continue
+        msg = o.get("message") or ""
+        if msg not in ("starting", "packing files") and "sending the files" not in msg:
+            continue
+        k = pack_kind(o.get("step"))
+        if k:
+            out[k] = out.get(k, 0) + 1
+    return out
+
+
+def gpu_send_cap(cfg_slots=1):
+    """Face maps may fill idle GPU workers, not only Settings gpu_slots (live default 1)."""
+    want = max(1, int(cfg_slots or 1))
+    try:
+        h = health_cached("gpu")
+    except Exception:
+        h = None
+    if not h:
+        return want
+    w = h.get("workers") or {}
+    boxes = int(w.get("running") or 0) + int(w.get("idle") or 0)
+    if boxes <= 0:
+        return want
+    return max(1, min(16, boxes))
+
+
 def farm_has_no_workers(snap):
     """True when RunPod health is present and no box is executing a job.
 
