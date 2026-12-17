@@ -1876,9 +1876,14 @@ class Runner:
                 pass
         try:
             dest = Path("/tmp") / f"one_cpu_{ep['id']}.txt"
-            storage.download(storage.work_key(show, ep, "one_cpu_status.txt"), dest)
+            status_key = storage.work_key(show, ep, "one_cpu_status.txt")
+            storage.download(status_key, dest)
             text = dest.read_text(encoding="utf-8")
         except Exception:
+            return
+        started = float(j.get("started") or 0)
+        status_at = self._object_mtime(status_key)
+        if started and status_at and status_at + 15 < started:
             return
         self._set(j, message=text.strip()[:180])
         by = self._jobs_by_step(j)
@@ -1889,15 +1894,124 @@ class Runner:
             self._set(sj, status="done", progress=1, finished=now(),
                       message="done on this episode's CPU")
         if "wait_facemap" in text:
-            fm = by.get("facemap")
+            return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
+
+    def _object_mtime(self, key):
+        try:
+            meta = storage.head(key)
+        except Exception:
+            return None
+        if not meta or not meta.get("modified"):
+            return None
+        from email.utils import parsedate_to_datetime
+        try:
+            return parsedate_to_datetime(meta["modified"]).timestamp()
+        except Exception:
+            return None
+
+    def _pull_facemap_handoff(self, show, ep):
+        """Unpack the lip and library files the CPU uploaded so the GPU face map can start."""
+        from . import episode_cpu
+        key = storage.work_key(show, ep, episode_cpu.HANDOFF_NAME)
+        try:
+            if not storage.head(key):
+                return False
+        except Exception:
+            return False
+        dest = Path("/tmp") / f"handoff_{ep['id']}.tar.gz"
+        try:
+            storage.download(key, dest)
+        except Exception:
+            return False
+        work = Path(ep["work_dir"])
+        work.mkdir(parents=True, exist_ok=True)
+        import tarfile
+        try:
+            tar = tarfile.open(dest)
+        except Exception:
+            return False
+        with tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 80 * 1024 * 1024:
+                    continue
+                name = member.name.replace("\\", "/").lstrip("./")
+                parts = Path(name).parts
+                if not name or name.startswith("/") or ".." in parts:
+                    continue
+                allowed = name == "sentences_src.json" or name == "broll_library/broll_library.json" or name.startswith("lips_nets/")
+                if not allowed or not name.endswith(".json"):
+                    continue
+                target = work / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if not src:
+                    continue
+                target.write_bytes(src.read())
+                try:
+                    storage.put_file(target, storage.work_key(show, ep, name))
+                except Exception:
+                    pass
+        return (work / "lips_nets" / "ranges.json").is_file() and (work / "broll_library" / "broll_library.json").is_file()
+
+    def _facemap_from_cpu(self, j, watch, show, ep, by, status_at):
+        """Start the GPU face map once the CPU's lip files are in R2.
+
+        A job packed before this upload never sends the files. After two minutes
+        on that wait, run the episode's CPU again so the new job uploads them.
+        """
+        work = Path(ep["work_dir"])
+        need = ("lips_nets/ranges.json", "broll_library/broll_library.json")
+        if not all((work / n).is_file() for n in need):
+            self._pull_facemap_handoff(show, ep)
+        fm = by.get("facemap")
+        if all((work / n).is_file() for n in need):
             if fm and fm["status"] == "waiting":
-                self._set(fm, message="face map on a GPU; this CPU is waiting for face_map.json")
+                self._set(fm, message="face map files are here; sending them to a GPU")
+            return None
+        waited = time.time() - status_at if status_at else 0
+        restarts = int((j.get("params") or {}).get("facemap_restarts") or 0)
+        if waited >= 120 and restarts < 1:
+            self._redo_cpu_for_facemap(j, watch)
+            return "restarted"
+        if fm and fm["status"] == "waiting":
+            self._set(fm, message="face map is waiting for the lip files from this CPU")
+        return None
+
+    def _redo_cpu_for_facemap(self, j, watch):
+        """The CPU is waiting for a face map it never handed the files for. Cancel it and run again."""
+        from . import cloud
+        kind = watch.get("kind") or "cpu"
+        ids = list(watch.get("ids") or [])
+        live = cloud.latest_running_job(j.get("log_path"), kind=kind)
+        if live and live not in ids:
+            ids.append(live)
+        for jid in ids:
+            try:
+                cloud.cancel(jid, kind=kind)
+            except Exception:
+                pass
+        rows = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))
+        for sj in rows:
+            if sj["id"] == j["id"]:
+                continue
+            if sj["status"] == "done" and "done on this episode's CPU" in (sj.get("message") or ""):
+                self._set(sj, status="waiting", progress=0, finished=None,
+                          message="running again so the face map can see the lip files")
+        restarts = int((j.get("params") or {}).get("facemap_restarts") or 0) + 1
+        self.retry(j["id"])
+        fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+        if fresh:
+            prm = dict(fresh.get("params") or {})
+            prm["facemap_restarts"] = restarts
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(fresh, message="lip files never reached the face map; running this episode's CPU again")
 
     def _reap_one_cloud(self, j, watch):
         show, ep, _ = self.episode_context(j["episode_id"])
         if watch.get("visit_name") == "episode_cpu":
             try:
-                self._note_episode_cpu(j, watch)
+                if self._note_episode_cpu(j, watch) == "restarted":
+                    return
             except Exception:
                 pass
         mode = watch.get("mode") or "command"
@@ -1932,7 +2046,10 @@ class Runner:
                        or cloud.stall_watch_if_silent(watch, snap, j.get("started")))
             self._save_cloud_watch(j, watch)
             if not stalled:
-                self._set(j, message=cloud.step_wait_message("this step", snap))
+                # The one-CPU job posts its own step (STEP lip_gpu, STEP wait_facemap).
+                # The generic "on a machine" line used to hide that.
+                if watch.get("visit_name") != "episode_cpu":
+                    self._set(j, message=cloud.step_wait_message("this step", snap))
                 return
             for jid in list(watch.get("ids") or []):
                 try:

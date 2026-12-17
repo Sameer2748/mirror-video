@@ -28,6 +28,45 @@ _WAIT = (
     "    time.sleep(20)\n"
     "raise SystemExit(1)\n"
 )
+# Face map runs on a GPU, which can only see files in R2. The lip scan and the library
+# just wrote those files on this CPU. Upload them before waiting, or the GPU never starts.
+_HANDOFF_WAIT = (
+    "import os, sys, time, tarfile, urllib.request\n"
+    "path, url, secs, put, work = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5]\n"
+    "buf = os.path.join(work, '_facemap_handoff.tar.gz')\n"
+    "try:\n"
+    "    with tarfile.open(buf, 'w:gz') as tar:\n"
+    "        for rel in ('lips_nets', 'broll_library/broll_library.json', 'sentences_src.json'):\n"
+    "            src = os.path.join(work, rel)\n"
+    "            if os.path.isdir(src):\n"
+    "                for root, dirs, names in os.walk(src):\n"
+    "                    for name in names:\n"
+    "                        if name.endswith('.json'):\n"
+    "                            fp = os.path.join(root, name)\n"
+    "                            tar.add(fp, arcname=os.path.relpath(fp, work))\n"
+    "            elif os.path.isfile(src):\n"
+    "                tar.add(src, arcname=rel)\n"
+    "    data = open(buf, 'rb').read()\n"
+    "    req = urllib.request.Request(put, data=data, method='PUT')\n"
+    "    urllib.request.urlopen(req, timeout=180).read()\n"
+    "    print('HANDOFF uploaded %s bytes' % len(data), flush=True)\n"
+    "except Exception as exc:\n"
+    "    print('HANDOFF ' + str(exc), flush=True)\n"
+    "end = time.time() + secs\n"
+    "print('WAITING ' + os.path.basename(path), flush=True)\n"
+    "while time.time() < end:\n"
+    "    if os.path.isfile(path) and os.path.getsize(path) > 2:\n"
+    "        raise SystemExit(0)\n"
+    "    try:\n"
+    "        urllib.request.urlretrieve(url, path)\n"
+    "    except Exception as exc:\n"
+    "        print('poll ' + str(exc), flush=True)\n"
+    "    if os.path.isfile(path) and os.path.getsize(path) > 2:\n"
+    "        raise SystemExit(0)\n"
+    "    time.sleep(20)\n"
+    "raise SystemExit(1)\n"
+)
+HANDOFF_NAME = "facemap_handoff.tar.gz"
 
 
 def one_cpu_on():
@@ -60,6 +99,11 @@ def wants(episode_id):
 
 def _wait(rel, url):
     return ["{py}", "-c", _WAIT, "{WORK}/" + rel, url, "10800"]
+
+
+def _wait_facemap(get_url, put_url):
+    return ["{py}", "-c", _HANDOFF_WAIT, "{WORK}/broll_library/face_map.json",
+            get_url, "10800", put_url, "{WORK}"]
 
 
 def commands(runner, j):
@@ -122,7 +166,8 @@ def commands(runner, j):
             continue
         if step == "facemap":
             url = storage.presign(storage.work_key(show, ep, "broll_library/face_map.json"), cloud.SIGN_S)
-            add("wait_facemap", _wait("broll_library/face_map.json", url))
+            put = storage.presign(storage.work_key(show, ep, HANDOFF_NAME), cloud.SIGN_S, method="PUT")
+            add("wait_facemap", _wait_facemap(url, put))
             continue
         if step == "scene_edit":
             script = cloud.stage_scene(work)
