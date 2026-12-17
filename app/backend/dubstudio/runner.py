@@ -1062,9 +1062,10 @@ class Runner:
                 continue
             rest = msg[5:].strip()
             skip = check_done
-            if not skip and rest.startswith("wait_"):
-                waited = by.get(rest[5:])
-                skip = bool(waited and waited.get("status") in DONE)
+            named = rest[5:] if rest.startswith("wait_") else rest
+            if not skip and named and named != (row.get("step") or ""):
+                other = by.get(named)
+                skip = bool(other and other.get("status") != "failed")
             if skip:
                 self._set(row, status="skipped", progress=1, finished=now(),
                           message="leftover FAIL on the one-CPU sheet row; later steps finished")
