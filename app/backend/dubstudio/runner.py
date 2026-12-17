@@ -2023,7 +2023,8 @@ class Runner:
     def _relabel_cpu_failures(self):
         """A finished CPU job used to leave the failure on the sheet row. Put it on the step that exited."""
         rows = self.db.q(
-            "SELECT * FROM jobs WHERE status='failed' AND message LIKE 'RuntimeError: episode_cpu%' LIMIT 20")
+            "SELECT * FROM jobs WHERE status='failed' AND message LIKE ? LIMIT 20",
+            ("RuntimeError: episode_cpu%",))
         for j in rows:
             try:
                 self._fail_one_cpu_step(j, {"order": [], "covered": []}, j.get("message") or "")
