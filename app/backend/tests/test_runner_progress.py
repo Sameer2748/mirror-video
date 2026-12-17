@@ -274,6 +274,38 @@ def test_retrying_transitions_rebuilds_the_video_first(tmp_path):
     assert names[names.index("subs_en") - 1] == "point_translation"
 
 
+def test_skip_en_subs_omits_the_english_burn_from_the_render_tail(tmp_path, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_SKIP_EN_SUBS", "1")
+    from dubstudio import cloud
+    from dubstudio.runner import Runner
+    r = Runner.__new__(Runner)
+    by = {s: {"id": i, "step": s, "status": "waiting",
+              "params": {"cmd": ["{py}", s, "--out", str(tmp_path / f"{s}_final_en_subs.mp4")]}}
+          for i, s in enumerate(cloud.CHAIN)}
+    by["qc"] = {"id": 90, "step": "qc", "status": "waiting",
+                "params": {"cmd": ["{py}", "qc", "--videos",
+                                   str(tmp_path / "clean.mp4"),
+                                   str(tmp_path / "TGS_EP34_DE_final_de_subs.mp4"),
+                                   str(tmp_path / "TGS_EP34_DE_final_en_subs.mp4")]}}
+    by["check"] = {"id": 91, "step": "check", "status": "waiting",
+                   "params": {"cmd": ["{py}", "check", "--work", str(tmp_path)]}}
+    named, _ = r._tail_commands({"id": 1, "step": "render"}, by, tmp_path)
+    names = [n for n, _ in named]
+    assert "subs_dub" in names
+    assert "subs_en" not in names
+    assert "point_translation" not in names
+    qc = dict(named).get("qc")
+    # qc rides the closing pack, not CHAIN
+    extra, _ = r._tail_closing({"code": "TGS"}, {"number": 34, "output_dir": str(tmp_path)}, by)
+    extra_names = [n for n, _ in extra]
+    assert "check" in extra_names
+    chk = dict(extra)["check"]
+    assert chk[chk.index("--expect-subs") + 1] == "1"
+    if "qc" in extra_names:
+        q = dict(extra)["qc"]
+        assert not any(str(c).endswith("_final_en_subs.mp4") for c in q)
+
+
 def test_run_notes_are_written_without_the_mac_scripts_folder(tmp_path, monkeypatch):
     """The notes are plain text. Only the optional cost table needs run_report.py, which lives in the
     Mac scripts folder. Missing that folder must not fail the step."""

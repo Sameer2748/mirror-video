@@ -1607,7 +1607,10 @@ def heal_config_masters(show, ep, W, O):
             parts = mapping.stem.split("_")
             if len(parts) >= 3:
                 dub_l = parts[-3]
-        subs = [O / f"{pre}_final_{dub_l}_subs.mp4", O / f"{pre}_final_en_subs.mp4"]
+        subs = [O / f"{pre}_final_{dub_l}_subs.mp4"]
+        en = O / f"{pre}_final_en_subs.mp4"
+        if en.is_file() or not envfile.skip_en_subs():
+            subs.append(en)
     data["clean_final"] = str(clean)
     meta = {}
     for p, old in (data.get("subs_outputs") or {}).items():

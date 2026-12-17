@@ -251,6 +251,24 @@ def test_scene_edit_steps_in_the_order_of_docs06():
     assert ctx["name_scene_sheet"] == "/o/tgs_ep34_scene_edit.xlsx"
 
 
+def test_skip_en_subs_drops_en_video_from_qc_and_check(monkeypatch):
+    """English SRT still ships; the English-subtitle mp4 is not burned, QCed, or required by check."""
+    monkeypatch.setenv("DUBSTUDIO_SKIP_EN_SUBS", "1")
+    from dubstudio.pipeline.steps import plan
+    from dubstudio import presets
+    show = {"code": "TGS", "profile": presets.preset("TGS")}
+    ep = {"number": 34, "work_dir": "/w", "output_dir": "/o"}
+    _, st = plan(show, ep, {"src_video": "/v.mp4", "dub_audio": "/a.mp3", "dub_script": "/s.docx"})
+    by = {s["step"]: s for s in st}
+    assert "subs_en" in by
+    q = by["qc"]["cmd"]
+    vids = q[q.index("--videos") + 1:q.index("--en-srt")]
+    assert vids == ["/o/TGS_EP34_DE_final_clean.mp4", "/o/TGS_EP34_DE_final_de_subs.mp4"]
+    assert "/o/TGS_EP34_DE_final_en_subs.mp4" not in q
+    chk = by["check"]["cmd"]
+    assert chk[chk.index("--expect-subs") + 1] == "1"
+
+
 def test_ai_gate_stops_on_no_gateway_and_on_a_used_up_budget(monkeypatch):
     """On the gateway the message says "turn the VPN on"; on OpenRouter it says to check the internet. Either way
     a used-up budget stops the step with the numbers in it, and a step never runs without Claude."""

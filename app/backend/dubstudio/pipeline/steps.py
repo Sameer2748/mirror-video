@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 from ..config import cfg
-from .. import presets, names as nm
+from .. import envfile, presets, names as nm
 
 
 def render_subs_mode(prof, work):
@@ -237,11 +237,17 @@ def plan(show, episode, assets):
     # the final QC (owner, 2026-10-30): B-roll used <= 3 times, shots >= 2 s, story sync (Claude reads every shot), no
     # black frames, 25 fps, only the speaker talks -> a PASS / WARN / FAIL sheet; a FAIL is reported, it does not stop
     ctx["name_qc"] = str(OUT / f"{code.lower()}_ep{N}_qc.xlsx")
-    add("qc", [py, str(PL / "qc_final.py"), "--work", str(W), "--library", str(LIB), "--videos", clean,
-               ctx["name_dub_subs"], ctx["name_en_subs"], "--en-srt", ctx["en_srt_burn"], "--app",
+    qc_videos = [clean, ctx["name_dub_subs"]]
+    if not envfile.skip_en_subs():
+        qc_videos.append(ctx["name_en_subs"])
+    add("qc", [py, str(PL / "qc_final.py"), "--work", str(W), "--library", str(LIB), "--videos", *qc_videos,
+               "--en-srt", ctx["en_srt_burn"], "--app",
                str(Path(__file__).resolve().parents[2]), "--out", ctx["name_qc"]], ["scene_sheet"], ai=True,
         label="Final QC (PASS / WARN / FAIL sheet)")
-    add("check", [py, T("dubstitch.py"), "check", "--work", str(W)], ["qc"], label="Final check")
+    check_cmd = [py, T("dubstitch.py"), "check", "--work", str(W)]
+    if envfile.skip_en_subs():
+        check_cmd += ["--expect-subs", "1"]
+    add("check", check_cmd, ["qc"], label="Final check")
     add("notes", fn="run_notes", needs=["check"], resource="none", label="Run notes (run_notes.md)")
     add("publish", fn="publish", needs=["notes"], resource="none", label="Send the finished files to the cloud")
     add("cleanup", fn="cleanup", needs=["publish"], resource="none", label="Free the machine for the next episode")

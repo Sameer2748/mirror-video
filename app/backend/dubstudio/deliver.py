@@ -84,12 +84,14 @@ def deliverables(show, ep, ctx):
     """The files an episode delivers, in order, with what is on disk now."""
     prof = show["profile"]; names = presets.names(show["code"], ep["number"], prof)
     out = Path(ep["output_dir"]); D = prof.get("dub_label") or prof["labels"].split(",")[0]
+    from . import envfile
     want = [("before", "Picture before B-roll and the fast trim", names["clean"].replace("_final_clean.mp4", "_before.mp4")),
             ("clean", f"{D} video, no subtitles", names["clean"]),
-            ("dub_subs", f"{D} video with {D} subtitles", names["dub_subs"]),
-            ("en_subs", f"{D} video with English subtitles", names["en_subs"]),
-            ("en_srt", "English subtitles (SRT)", names["en_srt"]),
-            ("mapping", "Mapping sheet", names["mapping"])]
+            ("dub_subs", f"{D} video with {D} subtitles", names["dub_subs"])]
+    if not envfile.skip_en_subs():
+        want.append(("en_subs", f"{D} video with English subtitles", names["en_subs"]))
+    want += [("en_srt", "English subtitles (SRT)", names["en_srt"]),
+             ("mapping", "Mapping sheet", names["mapping"])]
     files = []
     from . import storage
     for kind, label, name in want:
@@ -126,6 +128,13 @@ def deliverables(show, ep, ctx):
 
 
 # Download-all: the three videos and the English SRT. Sheets stay as individual cloud links.
+def zip_kinds():
+    from . import envfile
+    if envfile.skip_en_subs():
+        return ("clean", "dub_subs", "en_srt")
+    return ("clean", "dub_subs", "en_subs", "en_srt")
+
+
 ZIP_KINDS = ("clean", "dub_subs", "en_subs", "en_srt")
 
 
@@ -146,7 +155,7 @@ def editor_ahead_of_files(latest_v, rendered, draft, clean):
 
 
 def zip_members(files):
-    return [f for f in files if f.get("kind") in ZIP_KINDS]
+    return [f for f in files if f.get("kind") in zip_kinds()]
 
 
 def write_zip(files, dest, folder):
