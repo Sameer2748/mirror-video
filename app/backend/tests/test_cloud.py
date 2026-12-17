@@ -945,6 +945,8 @@ def test_sentences_job_ships_this_boxs_script_not_the_missing_image_path(tmp_pat
     # Library staging rebuilds _app. It must not delete the sentences script the earlier step just copied.
     cloud.stage_current_app(work)
     assert staged.is_file()
+    assert (work / "_app" / "dubstudio" / "pipeline" / "decisions.py").is_file()
+    assert (work / "_app" / "dubstudio" / "pipeline" / "apply_scene.py").is_file()
     assert not cloud.missing_work_python(["{py}", str(staged)], work)
     # spec.py is the decisions wait, not a script. A new episode does not have it yet.
     assert not cloud.missing_work_python(["{py}", "-c", "x", "{WORK}/spec.py"], work)
