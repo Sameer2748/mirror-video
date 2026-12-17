@@ -1322,7 +1322,38 @@ class Runner:
         self._cleanup_thread = threading.Thread(target=run, daemon=True, name="disk-cleanup")
         self._cleanup_thread.start()
 
+    def _kick_one_cpu(self):
+        """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
+        from . import episode_cpu
+        for eid in episode_cpu.episode_ids():
+            if self._one_cpu_watch(eid)[1]:
+                continue
+            ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
+            if not ep or ep["status"] != "processing":
+                continue
+            jobs = self._jobs_for_run(eid)
+            by = {row["step"]: row for row in jobs}
+            ingest = by.get("ingest")
+            if ingest and ingest["status"] not in DONE:
+                continue
+            head = next((row for row in jobs if row["status"] == "waiting"
+                         and row["step"] not in ("fetch", "ingest", "notes", "publish", "cleanup",
+                                                 "story_beat", "decisions", "review", "facemap")), None)
+            if not head:
+                continue
+            try:
+                named, covered, order = episode_cpu.commands(self, head)
+            except Exception as ex:
+                self._set(head, message=f"one CPU not started: {ex}"[:200])
+                print(f"one CPU: episode {eid} not started: {ex}", flush=True)
+                continue
+            if not named or head["step"] != (covered or [None])[0]:
+                continue
+            print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
+            self._start_episode_cpu(head, named, covered, order)
+
     def _tick(self):
+        self._kick_one_cpu()
         self._maybe_daily_cleanup()
         self._tick_link_imports()
         self._hold_openrouter_hour()
