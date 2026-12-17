@@ -634,6 +634,11 @@ def test_leftover_render_is_closed_when_r2_has_masters_after_chain_ok(tmp_path, 
                     work_dir=str(tmp_path), output_dir=str(tmp_path))
     log = tmp_path / "render.log"
     log.write_text("FINAL CHECK PASSED\nCHAIN OK\nworker uploaded output videos to the cloud\n")
+    t0 = 1_000.0
+    db.insert("renders", episode_id=eid, version=1, status="running", created=t0)
+    for kind, name in (("clean", "c.mp4"), ("dub_subs", "fr.mp4"), ("en_subs", "en.mp4")):
+        db.insert("uploads", episode_id=eid, kind=kind, name=name, status="done",
+                  created=t0 + 10, finished=t0 + 10, size=1, sent=1)
     rid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
                     needs=[], resource="cpu", log_path=str(log))
     db.insert("jobs", episode_id=eid, run=1, step="check", ord=2, status="waiting",
@@ -649,6 +654,53 @@ def test_leftover_render_is_closed_when_r2_has_masters_after_chain_ok(tmp_path, 
     r._run_cloud_tail(j)
     assert sent == []
     assert db.one("SELECT status FROM jobs WHERE id=?", (rid,))["status"] == "done"
+
+
+def test_editor_rerender_does_not_skip_when_r2_masters_are_from_auto_render(tmp_path, monkeypatch):
+    """IMTS-FR-Revised ep 95: first auto-render files on R2 + old CHAIN OK must not skip the editor Render."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="IMTS", code="IMTSFRREVISED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=95, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    log = tmp_path / "render.log"
+    log.write_text("FINAL CHECK PASSED\nCHAIN OK\nworker uploaded output videos to the cloud\n")
+    auto = 1_000.0
+    for kind, name in (("clean", "c.mp4"), ("dub_subs", "fr.mp4"), ("en_subs", "en.mp4")):
+        db.insert("uploads", episode_id=eid, kind=kind, name=name, status="done",
+                  created=auto, finished=auto, size=1, sent=1)
+    db.insert("renders", episode_id=eid, version=4, status="waiting", created=auto + 500)
+    rid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="running",
+                    needs=[], resource="cpu", log_path=str(log))
+    db.insert("jobs", episode_id=eid, run=1, step="check", ord=2, status="waiting",
+              needs=["render"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    j = db.one("SELECT * FROM jobs WHERE id=?", (rid,))
+    monkeypatch.setattr("dubstudio.storage.masters_missing_from_cloud", lambda show, ep: [])
+    assert r._tail_already_finished(j) is False
+    sent = []
+    monkeypatch.setattr("dubstudio.cloud.run_chain", lambda *a, **k: sent.append(True) or {"rc": 0, "pending": True,
+                                                                                          "watch": {}})
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    # _run_cloud_tail needs episode_context files; we only assert leftover skip did not fire.
+    assert r._masters_written_for_current_render(eid) is False
+
+
+def test_clear_render_visit_log_drops_previous_chain_ok(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="IMTS", code="IMTSFRREVISED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=95, status="done",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    log = tmp_path / "logs" / "run1_render.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("CHAIN OK\nFINAL CHECK PASSED\n")
+    db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="done",
+              needs=[], resource="cpu", log_path=str(log))
+    r = Runner(db)
+    r.clear_render_visit_log(eid)
+    assert log.read_text() == ""
 
 
 def test_leftover_render_is_closed_when_check_already_passed(tmp_path, monkeypatch):

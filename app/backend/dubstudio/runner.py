@@ -888,6 +888,41 @@ class Runner:
         r = self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))
         return r["r"] if r else None
 
+    def _masters_written_for_current_render(self, ep_id):
+        """True when the three masters on R2 were uploaded at/after this Render press.
+
+        Auto-render files still in the bucket must not close a later editor Render
+        (IMTS-FR-Revised ep 95: leftover skip left final_fr_subs on the first cut)."""
+        rend = self.db.one(
+            "SELECT created FROM renders WHERE episode_id=? ORDER BY id DESC LIMIT 1", (ep_id,))
+        if not rend or not rend.get("created"):
+            return True
+        from .storage import latest_uploads, uploads_of
+        latest = {u["kind"]: u for u in latest_uploads(uploads_of(self.db, ep_id) or [])}
+        times = []
+        for kind in ("clean", "dub_subs", "en_subs"):
+            u = latest.get(kind)
+            if not u:
+                return False
+            times.append(float(u.get("finished") or u.get("created") or 0))
+        if not times or min(times) <= 0:
+            return False
+        return min(times) >= float(rend["created"]) - 2.0
+
+    def clear_render_visit_log(self, ep_id):
+        """Drop the previous CHAIN OK so a new editor Render cannot look already finished."""
+        run = self.latest_run(ep_id)
+        if not run:
+            return
+        j = self.db.one(
+            "SELECT log_path FROM jobs WHERE episode_id=? AND run=? AND step='render'", (ep_id, run))
+        path = (j or {}).get("log_path")
+        if not path:
+            return
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+
     def _tail_already_finished(self, j):
         """True when check/publish already succeeded, so a leftover render row must not rent again."""
         if (j.get("step") or "") != "render":
@@ -895,20 +930,22 @@ class Runner:
         rows = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
                          (j["episode_id"], j["run"]))
         by = {x["step"]: x["status"] for x in rows}
-        if by.get("check") in DONE or by.get("publish") in DONE:
-            return True
-        try:
-            show, ep, _ = self.episode_context(j["episode_id"])
-        except Exception:
-            return False
-        text = ""
-        p = Path(j.get("log_path") or "")
-        if p.is_file():
+        finished_this_run = by.get("check") in DONE or by.get("publish") in DONE
+        if not finished_this_run:
             try:
-                text = p.read_text(encoding="utf-8", errors="replace")[-12000:]
+                show, ep, _ = self.episode_context(j["episode_id"])
             except Exception:
-                text = ""
-        return cloud.visit_can_close(show, ep, text)
+                return False
+            text = ""
+            p = Path(j.get("log_path") or "")
+            if p.is_file():
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")[-12000:]
+                except Exception:
+                    text = ""
+            if not cloud.visit_can_close(show, ep, text):
+                return False
+        return self._masters_written_for_current_render(j["episode_id"])
 
     def _log_says_step_finished(self, j):
         """True when the worker already logged success, then the website thread died before status=done."""
