@@ -360,7 +360,7 @@ class Runner:
         if not run:
             return []
         return self.db.q(
-            "SELECT step, status, message, resource, ord FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id",
+            "SELECT step, status, message, resource, ord, needs FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id",
             (ep_id, run))
 
     def _using_a_machine(self, jobs):
@@ -572,17 +572,34 @@ class Runner:
                 return False
         return True
 
-    def _lip_only_episode(self, ep_id):
-        """True when this episode has no running job and the live step is lip scan.
+    def _next_startable(self, jobs):
+        """First waiting job whose needs are done, in pipeline order.
 
-        Do not scan leftover waiting lip_gpu rows: those only need ingest, so a queued
-        sheet/Whisper episode used to look like a 4th lip and get skipped forever.
+        The UI live chip is the first waiting row (often sheet). Sheet needs lip_merge, so
+        the real next CPU work is lip scan. Using the chip parked 14 Odyssey stills in
+        Working and left the 40-CPU line idle.
+        """
+        by = {j.get("step"): j.get("status") for j in jobs or []}
+        for j in jobs or []:
+            if j.get("status") != "waiting":
+                continue
+            if not self._deps_ready(j, by):
+                continue
+            return j
+        return None
+
+    def _lip_only_episode(self, ep_id):
+        """True when this episode has no running job and the next startable CPU visit is lip scan.
+
+        Do not use leftover waiting lip_gpu when Whisper/sheet is actually next (ingest done
+        but sheet/match still first in ord with deps ready). Do use lip when the chip says
+        sheet but sheet is blocked on lip_merge.
         """
         jobs = self._jobs_for_run(ep_id)
         if any(j.get("status") == "running" for j in jobs):
             return False
-        from .visits import live_for_jobs
-        return live_for_jobs(jobs).get("step") == "lip_gpu"
+        nxt = self._next_startable(jobs)
+        return bool(nxt) and nxt.get("step") == "lip_gpu"
 
     def _yield_lip_waiters(self):
         """Park extra lip-only Working episodes so idle CPUs can take sheet/match from the line."""
