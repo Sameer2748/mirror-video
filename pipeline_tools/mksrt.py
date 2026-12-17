@@ -16,15 +16,22 @@ How:
 1. Whisper (faster-whisper "small", CPU, 60-s pieces, resumable, cached in W/asr = the cache `dubstitch.py words` uses)
    hears every word with its time. Invented credit lines ("Sottotitoli ... a cura di") are removed. Where the script
    has 2+ words Whisper skipped and the audio has room for them, that stretch is heard again with the script as a hint.
-2. Cleaning: the SRT-cleaning platform's method (srtclean.py = srt-cleaning-platform/pipeline.py, unchanged), run on a
-   one-word-per-row SRT so every word keeps its own time: the script decides spelling, names, punctuation, quotes.
-   Then small leftovers (1-3 words where voice and script still differ) take the script's words (--keep-heard: not).
+2. Cleaning: the SRT-cleaning tool (srtclean.py, the same comparison as srt-cleaning-platform), run on a
+   one-word-per-row SRT so every word keeps its own time. The script decides spelling, names, punctuation and quotes.
+   A "Word Count: N" header and a stage note such as "[ambience voice]" are removed before that comparison. A real
+   mismatch is left as heard. Nothing is pasted on afterwards.
 3. The cleaned words are grouped into the two SRTs above.
 `--engine mlx --model mlx-community/whisper-large-v3-turbo` uses the Apple GPU (better words without a script, less
 exact times).
 """
 import argparse, csv, difflib, json, os, re, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+# When this file is staged into an episode's work folder, Python looks there
+# first, so the srtclean.py staged beside it is the one that runs. dubstitch.py
+# stays in the worker's scripts folder, which is the process's working directory.
+_cwd = os.getcwd()
+if _cwd not in sys.path:
+    sys.path.append(_cwd)
 
 
 def ts(t):
@@ -37,8 +44,28 @@ def media_length(path):
     return float(r.stdout.strip())
 
 
+def media_has_audio(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                        "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return bool((r.stdout or "").strip())
+
+
+def refuse_empty_transcript(words, media):
+    """Whisper on a picture-only mp4 used to write a 0-row SRT and exit 0 (KOTU Black / BTR DE 18)."""
+    if words:
+        return
+    why = "no audio stream" if not media_has_audio(media) else "Whisper heard 0 words"
+    raise SystemExit(
+        f"mksrt: {why} in {os.path.basename(media)}; cannot make an SRT. "
+        "Upload a source video that includes the English soundtrack."
+    )
+
+
 def heard_words(a):
     """[(start, end, word)] for the whole media."""
+    a.lang = str(a.lang or "en").strip().lower().replace("_", "-").split("-")[0] or "en"
+    a.lang = {"us": "en", "uk": "en", "jp": "ja", "deu": "de", "fra": "fr", "ita": "it"}.get(a.lang, a.lang)
     if a.engine == "mlx":
         import dubstitch as D
         tag = re.sub(r"[^A-Za-z0-9.-]", "_", a.model)
@@ -136,14 +163,17 @@ def parse_blocks(path):
 def script_wins(srt_path, script_words, max_words=3):
     """After the cleaning: small leftovers where the heard words and the script still differ (Whisper heard a stray
     'a'/'la'/'che', or missed a short word such as 'il', 'testa', '«Ah,') are settled in favour of the SCRIPT, so every
-    word is spelled as written. Runs of more than max_words words stay as the cleaning left them (and stay flagged)."""
+    word is spelled as written. Runs of more than max_words words stay as the cleaning left them (and stay flagged).
+    A leftover that is only a header ("Word Count: 1369") or a stage note ("[ambience voice]") is not spoken, so it
+    is not pasted onto a line."""
+    import srtclean as P
     script_words = glue(" ".join(script_words).split())
     blocks = [[i, t, glue(x.split())] for i, t, x in parse_blocks(srt_path)]
     W = [(w, bi) for bi, b in enumerate(blocks) for w in b[2]]
     sm = difflib.SequenceMatcher(None, [_n(w) for w, _ in W], [_n(w) for w in script_words], autojunk=False)
     out, done = [], []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal" or max(i2 - i1, j2 - j1) > max_words:
+        if tag == "equal" or max(i2 - i1, j2 - j1) > max_words or P.unspoken_script_chunk(script_words[j1:j2]):
             out += W[i1:i2]; continue
         bi = W[i1][1] if i1 < len(W) else (W[-1][1] if W else 0)
         if i1 == i2 and i1 > 0: bi = W[i1 - 1][1]                  # missing words join the card of the word before them
@@ -287,7 +317,7 @@ def main():
     p.add_argument("--script", help="the script (.docx/.txt) of this language: cleans the SRT word by word (srtclean.py)")
     p.add_argument("--sensitivity", default="aggressive", choices=["conservative", "balanced", "aggressive"],
                    help="how freely the cleaner replaces heard words by the script (aggressive: tested best on TOLR ep24-26)")
-    p.add_argument("--keep-heard", action="store_true", help="keep small heard/script differences as heard (default: the script's words win)")
+    p.add_argument("--keep-heard", action="store_true", help="kept so older commands still run; the comparison is the cleaning tool either way")
     p.add_argument("--names", help="character list CSV: fixes the spelling of names (when there is no script)")
     p.add_argument("--names-cols", default="First Name (Original),Last Name (Original)")
     p.add_argument("--engine", default="faster", choices=["faster", "mlx"]); p.add_argument("--model", default="small")
@@ -298,9 +328,10 @@ def main():
     words = heard_words(a)
     words, gone = drop_hallucinations(words)
     if gone: print(f"dropped Whisper's invented credit line: {' '.join(gone)}")
+    refuse_empty_transcript(words, a.media)
     if a.script:
         import srtclean as P
-        words, redone = listen_again(a, words, P.extract_script_words(a.script, list(P.STAGE_TAG_RE_DEFAULT)))
+        words, redone = listen_again(a, words, P.fix_script_spacing(P.extract_script_words(a.script, list(P.STAGE_TAG_RE_DEFAULT))))
         if redone: print(f"listened again (Whisper had skipped script words there): {', '.join(redone)}")
     if a.names:
         words, fixed = fix_names(words, load_names(a.names, a.names_cols.split(",")))
@@ -317,16 +348,10 @@ def main():
         write_cards([[w] for w in words], str(per_word))
         res = P.clean_episode(0, a.script, str(per_word), tmp, tmp, sensitivity=a.sensitivity)
         rep = json.load(open(res["report_path"])); os.replace(res["report_path"], base + "_report.json")
-        if not a.keep_heard:
-            sw = P.extract_script_words(a.script, list(P.STAGE_TAG_RE_DEFAULT))
-            first = (P.docx.Document(a.script).paragraphs[0].text if a.script.lower().endswith(".docx")
-                     else open(a.script, encoding="utf-8", errors="replace").readline())
-            if re.match(r"\s*(episode|episodio|folge|ep)\.?\s*\d+", first or "", re.I):     # drop the title line
-                sw = " ".join(sw).split()[len(first.split()):]
-            done = script_wins(res["out_path"], sw)
-            if done: print(f"script spelling used for {len(done)} small leftovers: " + "; ".join(done))
+        # The cleaned file is the tool's comparison. A later pass used to paste leftovers of 1-3 script
+        # words back on (that is how "Word Count: 1369" reached the first line). The tool does not do that.
         final = read_word_blocks(res["out_path"])
-        flagged = [c for c in rep["checks"] if c["type"] not in ("corrected", "stage-direction-not-spoken")
+        flagged = [c for c in rep["checks"] if c["type"] not in ("corrected", "script-typo-split", "stage-direction-not-spoken")
                    and not (c["type"] == "script-only-not-inserted" and re.match(r"\s*(episode|episodio|folge|ep)\.?\s*\d+", c["script"], re.I))]
         print(f"cleaned with {os.path.basename(a.script)}: {rep['num_corrected']} corrections, {len(flagged)} places where voice and script differ")
     subs = make_subs(final, a.row_words, a.row_seconds); write_cards(subs, a.out, hold=0.5)

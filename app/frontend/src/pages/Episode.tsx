@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, Episode, reveal, Upload, useLive } from "../api";
+import { api, Episode, Upload, useLive } from "../api";
 import { base, Chip, ErrorBox, fmtDur, fmtSize, Picker, uploadEpisodeFile } from "../ui";
+import { acceptOf, isKindFile, KIND_EXTS } from "./bulkFiles";
 import Processing from "./Processing";
+import { liveLabel, humanFail, srcVideoSilent } from "../visits";
 import Matching from "./Matching";
 import { RenderRow } from "./Renders";
 
 const TABS = [["files", "Files"], ["processing", "Processing"], ["matching", "Check matching"], ["outputs", "Deliverables"]] as const;
 
-function defaultTab(status: string) {
-  if (status === "new") return "files";
-  if (status === "needs_input") return "matching";
-  if (status === "review") return "processing";
-  if (status === "done") return "outputs";
+function defaultTab(ep: { status: string; jobs?: { step: string; status: string }[] }) {
+  if (ep.status === "new") return "files";
+  if (ep.status === "needs_input") {
+    if ((ep.jobs || []).some((j) => j.step === "story_beat" && j.status === "needs_input")) return "processing";
+    return "matching";
+  }
+  if (ep.status === "review") return "processing";
+  if (ep.status === "done") return "outputs";
   return "processing";
 }
 
@@ -20,6 +25,7 @@ export default function EpisodePage() {
   const { eid, tab } = useParams(); const nav = useNavigate();
   const [ep, setEp] = useState<Episode | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState("");
   const timer = useRef<number | undefined>(undefined);
 
   const load = useCallback(() => api.get<Episode>(`/api/episodes/${eid}`).then(setEp).catch((e) => setErr(e.message)), [eid]);
@@ -37,28 +43,47 @@ export default function EpisodePage() {
   });
 
   if (!ep) return <div className="page"><ErrorBox error={err} /></div>;
-  const cur = tab || defaultTab(ep.status);
+  const cur = tab || defaultTab(ep);
   const go = (t: string) => nav(`/episodes/${eid}/${t}`);
   const canEdit = ep.jobs.some((j) => j.step === "groups" && j.status === "done");
   const prog = ep.jobs.length ? ep.jobs.reduce((a, j) => a + (["done", "skipped"].includes(j.status) ? 1 : j.progress || 0), 0) / ep.jobs.length : 0;
+  const failedMsg = humanFail(ep.jobs.find((j) => j.status === "failed")?.message);
+  const noAudio = srcVideoSilent(ep.assets) || /no audio/i.test(failedMsg);
 
   return (
     <div className="page">
-      <div className="crumbs"><Link to="/">Shows</Link> / <Link to={`/shows/${ep.show_id}`}>{ep.show.code}</Link> / EP {ep.number}</div>
+      <div className="crumbs"><Link to="/">Shows</Link> / <Link to={`/shows/${ep.show_id}`}>{ep.show.code}</Link>
+        {ep.batch_id ? <> / <Link to={`/shows/${ep.show_id}/bulk/${ep.batch_id}`}>Bulk run</Link></> : null}
+        {" / "}EP {ep.number}</div>
       <div className="page-head">
-        <h1>{ep.show.name} <span className="muted" style={{ fontWeight: 500 }}>Episode {ep.number}</span> <Chip status={ep.status} extra={ep.status === "processing" ? `${Math.round(prog * 100)}%` : undefined} /></h1>
+        <h1>{ep.show.name} <span className="muted" style={{ fontWeight: 500 }}>Episode {ep.number}</span> <Chip status={ep.display_status || ep.status} extra={(ep.display_status || ep.status) === "processing" ? `${Math.round(prog * 100)}%` : undefined} /></h1>
+        {ep.status === "processing" && liveLabel(ep.jobs) && (
+          <div className="muted small-text" style={{ marginTop: 6 }}>{liveLabel(ep.jobs)}</div>
+        )}
       </div>
+      {noAudio && (
+        <div className="warn" style={{ marginBottom: 16 }}>
+          <b>Source video has no audio.</b> English matching needs the soundtrack — re-upload this episode’s video with sound (same as the other TK02 files), then Process again.
+        </div>
+      )}
+      {ep.status === "failed" && !noAudio && failedMsg && (
+        <div className="warn" style={{ marginBottom: 16 }}><b>Failed.</b> {failedMsg}</div>
+      )}
       {ep.status === "queued" && (
         <div className="callout">
           <div className="grow"><b>In the queue{ep.queue_position && ep.queue_position > 1 ? ` · ${ep.queue_position - 1} episode(s) ahead` : " · next"}.</b>{" "}
             <span className="muted">The machine is working on another episode. This one starts by itself, nothing else to do.</span></div>
-          <Link to="/renders" className="button small">See the queue</Link>
         </div>
       )}
       {ep.status === "review" && (
         <div className="callout">
-          <div className="grow"><b>Ready for review.</b> <span className="muted">Every clip is on the timeline. Check it, fix what needs fixing, then press Render in the editor.</span></div>
-          <Link to={`/episodes/${eid}/editor`} className="button primary">Open editor →</Link>
+          <div className="grow"><b>Ready for review.</b> <span className="muted">Every clip is on the timeline. Render as-is if there is no gap, or open the editor to check first.</span></div>
+          <button className="primary" disabled={!!busy} onClick={() => {
+            if (!confirm(`Render episode ${ep.number} from its current timeline (no editor)?`)) return;
+            setBusy("render");
+            api.post(`/api/episodes/${eid}/timeline/render`).then(() => load()).catch((e: any) => setErr(e.message)).finally(() => setBusy(""));
+          }}>{busy === "render" ? "Starting…" : "Render"}</button>
+          <Link to={`/episodes/${eid}/editor`} className="button">Open editor →</Link>
         </div>
       )}
       <div className="tabs">
@@ -81,7 +106,7 @@ export default function EpisodePage() {
 
 // ---------------- Files ----------------
 const KINDS: { kind: string; label: (d: string, s: string) => string; need?: boolean; hint: string }[] = [
-  { kind: "src_video", label: (_, s) => `${s} source video`, need: true, hint: "the original episode video" },
+  { kind: "src_video", label: (_, s) => `${s} source video`, need: true, hint: "the original episode video (must include the English soundtrack)" },
   { kind: "dub_audio", label: (d) => `${d} dub audio`, need: true, hint: "the dubbed audio track" },
   { kind: "dub_srt", label: (d) => `${d} SRT`, hint: "optional: made by Whisper from the audio when missing" },
   { kind: "src_srt", label: (_, s) => `${s} SRT`, hint: "optional: made by Whisper from the video when missing" },
@@ -95,7 +120,8 @@ function describe(kind: string, info: any) {
   if (info.error) return info.error;
   if (kind === "src_video" || kind === "dub_audio") {
     const v = info.video ? ` · ${info.video.width}×${info.video.height} · ${info.video.fps} fps` : "";
-    return `${fmtDur(info.duration)}${v}`;
+    const silent = kind === "src_video" && info.video && !info.audio ? " · no audio" : "";
+    return `${fmtDur(info.duration)}${v}${silent}`;
   }
   if (kind.endsWith("_srt")) return `${info.cues} cues · ends ${fmtDur(info.last_end_s)}${info.language ? ` · looks ${info.language}` : ""}`;
   if (kind.endsWith("_script")) return `${info.chars} characters${info.language ? ` · looks ${info.language}` : ""}`;
@@ -109,6 +135,10 @@ function UploadRow({ ep, kind, label, hint, need, have, size, reload }:
   const [err, setErr] = useState<string | null>(null);
   async function pick(f: File | null) {
     if (!f) return;
+    if (!isKindFile(kind, f.name)) {
+      setErr(`${label} must be ${(KIND_EXTS[kind] || []).map((e) => "." + e).join(" / ")}, not ${f.name}`);
+      return;
+    }
     setErr(null); setPct(0);
     try { await uploadEpisodeFile(ep.id, kind, f, setPct); reload(); }
     catch (e: any) { setErr(e.message); } finally { setPct(-1); }
@@ -129,7 +159,8 @@ function UploadRow({ ep, kind, label, hint, need, have, size, reload }:
       <td className="small-text muted">{have ? <span className="good">✓ in cloud storage</span> : ""}</td>
       <td className="right">
         <label className="button small">{have ? "Replace…" : "Upload…"}
-          <input type="file" style={{ display: "none" }} disabled={pct >= 0} onChange={(e) => pick(e.target.files?.[0] || null)} />
+          <input type="file" accept={KIND_EXTS[kind] ? acceptOf(KIND_EXTS[kind]) : undefined}
+            style={{ display: "none" }} disabled={pct >= 0} onChange={(e) => pick(e.target.files?.[0] || null)} />
         </label>
         {have && <button className="small ghost" disabled={pct >= 0} onClick={clear}>Remove</button>}
       </td>
@@ -190,6 +221,10 @@ function Files({ ep, reload, onStarted }: { ep: Episode; reload: () => void; onS
 
   async function setAsset(kind: string, path: string | null) {
     setErr(null); setChecks(null);
+    if (path && !isKindFile(kind, path)) {
+      setErr(`${kind} must be ${(KIND_EXTS[kind] || []).map((e) => "." + e).join(" / ")}, not ${path.split("/").pop()}`);
+      return;
+    }
     try { await api.put(`/api/episodes/${ep.id}/assets`, { [kind]: path }); reload(); } catch (e: any) { setErr(e.message); }
   }
   async function check() {
@@ -271,6 +306,7 @@ function Files({ ep, reload, onStarted }: { ep: Episode; reload: () => void; onS
         {locked && <span className="muted">Processing — files are locked.</span>}
       </div>
       {picking && <Picker mode="file" start={have[picking] ? have[picking].split("/").slice(0, -1).join("/") : ep.show.folder}
+        accept={KIND_EXTS[picking]}
         onClose={() => setPicking(null)} onPick={(p) => { const k = picking; setPicking(null); setAsset(k, p); }} />}
     </div>
   );
@@ -288,47 +324,19 @@ function Outputs({ ep }: { ep: Episode }) {
   const [err, setErr] = useState<string | null>(null);
   const load = () => api.get<Deliv>(`/api/episodes/${ep.id}/deliverables`).then(setD).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, [ep.id, ep.status]); // eslint-disable-line
-  const open = (p: string) => reveal(p).catch((e) => setErr(e.message));
   if (!d) return <ErrorBox error={err} />;
   const r = d.render; const check = ep.jobs.find((j) => j.step === "check");
   const passed = r?.check_result?.passed ?? check?.check_passed;
-  const main = d.files.filter((f) => ["clean", "dub_subs", "en_subs", "en_srt", "mapping"].includes(f.kind));
-  const extra = d.files.filter((f) => !main.includes(f));
   const busy = r && (r.status === "running" || r.status === "waiting");
   return (
     <div>
       {busy && <div className="panel"><b>Rendering v{r!.version}</b> <span className="muted">· {r!.step || "waiting for a free slot"}</span>
         <div className="bar" style={{ marginTop: 8 }}><div className="bar-fill" style={{ width: `${Math.round((r!.progress || 0) * 100)}%` }} /></div></div>}
       {!busy && passed === true && <div className="ok-box">✓ FINAL CHECK PASSED{d.rendered_version ? ` · rendered from timeline version ${d.rendered_version}` : ""}{r?.finished ? ` · ${new Date(r.finished * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : ""}</div>}
-      {!busy && passed === false && <div className="error">The final check did not pass:<pre className="log">{(r?.check_result?.lines || check?.check_lines || []).join("\n")}</pre></div>}
+      {!busy && passed === false && <div className="error">The final check did not pass:<pre className="log">{(r?.check_result?.lines || check?.check_lines || []).join("\n") || "the check log is empty — open Processing and read the render step"}</pre></div>}
       {d.unrendered && <div className="warn">The editor has changes that are not in these files yet (timeline version {d.latest_version}{d.rendered_version ? `, rendered ${d.rendered_version}` : ""}). <Link to={`/episodes/${ep.id}/editor`}>Open the editor</Link> and press Render.</div>}
       {d.qc_open > 0 && <div className="warn">{d.qc_open} QC note{d.qc_open > 1 ? "s are" : " is"} still open in the editor.</div>}
-      <div className="panel-row">
-        <code>{d.output_dir}</code>
-        <button className="small" onClick={() => open(d.output_dir)}>Open in Finder</button>
-        <a className="button small ghost" href={`/api/episodes/${ep.id}/export/premiere`} title="The current timeline as Final Cut Pro 7 XML: in Premiere, File → Import">Export for Premiere</a>
-      </div>
       <ErrorBox error={err} />
-      <table className="table">
-        <tbody>
-          {main.map((f) => (
-            <tr key={f.kind} className={f.exists ? "" : "muted"}>
-              <td style={{ width: 30 }}>{f.exists ? (f.name.endsWith(".mp4") ? "🎬" : "📄") : "·"}</td>
-              <td><b>{f.label}</b><div className="small-text muted">{f.name}</div></td>
-              <td className="muted">{f.exists ? fmtSize(f.size) : "not made yet"}</td>
-              <td className="muted small-text">{f.mtime ? new Date(f.mtime * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""}</td>
-              <td className="right">{f.exists && <button className="small ghost" onClick={() => open(f.path)}>Show in Finder</button>}</td>
-            </tr>
-          ))}
-          {extra.map((f) => (
-            <tr key={f.kind}>
-              <td>📎</td><td>{f.label}<div className="small-text muted">{f.name}</div></td><td className="muted">{fmtSize(f.size)}</td>
-              <td className="muted small-text">{f.mtime ? new Date(f.mtime * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""}</td>
-              <td className="right"><button className="small ghost" onClick={() => open(f.path)}>Show in Finder</button></td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
       <Cloud ep={ep} />
       {d.final_check_image && <div className="panel">
         <div className="small-text muted" style={{ marginBottom: 8 }}>The final check: the same moment in every video (clean = no subtitles; the others show theirs).</div>
@@ -363,6 +371,7 @@ function Cloud({ ep }: { ep: Episode }) {
         <b>In the cloud</b>
         <span className="muted small-text">R2 · <code>{c.prefix}</code>{c.auto ? " · sent up by itself when the episode is done" : ""}</span>
         <span className="grow" />
+        <a className="button small" href={`/api/episodes/${ep.id}/deliverables.zip`} title="The three videos and the English SRT">Download all</a>
         <button className="small" disabled={!!busy} onClick={send}>{busy === "send" ? "Queueing…" : "Send the finished files up"}</button>
       </div>
       <ErrorBox error={err} />

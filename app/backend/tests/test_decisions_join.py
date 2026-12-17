@@ -14,6 +14,44 @@ def make_work(tmp_path):
     return w
 
 
+def test_pipeline_mkdec_accepts_spaced_kana(tmp_path):
+    import subprocess, sys
+    from pathlib import Path as P
+    w = tmp_path / "mk"; w.mkdir()
+    (w / "prep.json").write_text(json.dumps({
+        "dub": [{"text": "ゴーカのウィルソン家の邸宅は、幅広い光に包まれていた。"}],
+        "src": [{"text": "The luxurious Wilson estate was brightly lit."}],
+    }))
+    (w / "spec.py").write_text('A(0,"ゴ ー カ",0,"luxurious","x")\n')
+    mk = P(__file__).resolve().parents[3] / "pipeline_tools" / "mkdec.py"
+    r = subprocess.run([sys.executable, str(mk), str(w), str(w / "spec.py")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    d = json.loads((w / "decisions.json").read_text())
+    assert d["assign"]["0"]["dub_prefix"].startswith("ゴーカ")
+
+
+def test_cjk_keyword_matches_without_whisper_spaces(tmp_path):
+    """Japanese spec keywords are Whisper tokens with spaces; the sentence is unspaced. Latin stays strict."""
+    w = tmp_path / "jp"; w.mkdir()
+    (w / "prep.json").write_text(json.dumps({
+        "dub": [{"text": "ゴーカのウィルソン家の邸宅は、幅広い光に包まれていた。"}],
+        "src": [{"text": "The luxurious Wilson estate was brightly lit."}],
+        "auto": {},
+    }))
+    spec = 'A(0,"ゴ ー カ",0,"luxurious","x")\n'
+    dec.from_spec(w, spec)
+    d = json.loads((w / "decisions.json").read_text())
+    assert d["assign"]["0"]["dub_prefix"].startswith("ゴーカ")
+    assert d["assign"]["0"]["src_prefix"].startswith("The luxurious")
+    try:
+        dec.from_spec(w, 'A(0,"Nope",0,"Hello","x")\n')
+        raise AssertionError("latin mismatch must still fail")
+    except ValueError as ex:
+        assert "lacks 'Nope'" in str(ex)
+    assert dec._kw("ゴーカのウィルソン家の邸宅は") == "ゴーカ"
+    assert dec._kw("The luxurious Wilson estate") == "The luxurious Wilson"
+
+
 def test_to_spec_round_trip(tmp_path):
     w = make_work(tmp_path)
     spec = ('G([(0,"Uno"),(1,"Quattro")],[0,1],"One","one beat")\nA(4,"Undici",4,"Eleven","x")\n'
@@ -22,6 +60,145 @@ def test_to_spec_round_trip(tmp_path):
     p = json.loads((w / "prep.json").read_text())
     dec.from_spec(w, dec.to_spec(p, d1)); d2 = json.loads((w / "decisions.json").read_text())
     assert d1 == d2
+
+
+def test_refresh_spec_replaces_stale_japanese_keywords(tmp_path):
+    """Old spec keywords are Whisper tokens from a previous split; current row 1 is a different sentence."""
+    w = tmp_path / "jp"; w.mkdir()
+    (w / "prep.json").write_text(json.dumps({
+        "dub": [
+            {"text": "ゴーカのウィルソン家の邸宅は、幅広い光に包まれていた。"},
+            {"text": "今夜は一族の家長であるウィルソン夫人の70歳の誕生日を祝う宴席だ。"},
+        ],
+        "src": [{"text": "The luxurious Wilson estate was brightly lit."},
+                {"text": "Tonight is a banquet for Mrs Wilson's 70th birthday."}],
+        "auto": {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "DP match"}},
+    }))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [],
+        "assign": {"1": {"src": 1, "reason": "stale keyword"}},
+        "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {},
+    }))
+    (w / "spec.py").write_text('A(1,"孤 児 院",1,"Tonight","stale")\n')
+    spec = dec.refresh_spec(w)
+    assert "孤 児 院" not in spec
+    assert "今夜は" in spec
+    dec.from_spec(w, spec)
+    assert json.loads((w / "decisions.json").read_text())["assign"]["1"]["src"] == 1
+
+
+def test_resolve_joins_neighbours_and_marks_far_auto_as_repeat(tmp_path):
+    w = tmp_path / "ov"; w.mkdir()
+    dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(8)]
+    src = [{"text": f"S{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 900} for i in range(8)]
+    auto = {str(i): {"src": i, "kind": "DP match"} for i in range(8)}
+    auto["2"] = {"src": 1, "kind": "DP match"}   # neighbour of 1, same footage -> group
+    auto["6"] = {"src": 1, "kind": "DP match"}   # far, different text -> gap (R only if the dub text repeats)
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    r = dec.accept_auto(w)
+    assert r == {"confirmed": 0, "gaps": 0}
+    D = json.loads((w / "decisions.json").read_text())
+    assert any(g["members"] == [1, 2] for g in D["groups"])
+    assert "6" in D["gap"] and "6" not in D["repeat"]
+    assert dec.overlap_pairs(w) == []
+
+
+def test_from_spec_clips_full_read_span_to_three_lines(tmp_path):
+    w = tmp_path / "clip"
+    w.mkdir()
+    dub = [{"text": "Penniless now"}]
+    src = [{"text": f"Line {i} word"} for i in range(20)]
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": {}}))
+    dec.from_spec(w, 'A(0,"Penniless",[0, 9],"Line","AI full read")\n')
+    d = json.loads((w / "decisions.json").read_text())
+    assert d["assign"]["0"]["src"] == [0, 2]
+
+
+def test_clip_src_span_keeps_later_source_for_later_rows():
+    assert dec.clip_src_span(4) == 4
+    assert dec.clip_src_span([10, 12]) == [10, 12]
+    assert dec.clip_src_span([0, 9]) == [0, 2]
+    assert dec.clip_src_span([134, 160]) == [134, 136]
+    assert dec.clip_src_span([3, 3]) == 3
+
+
+def test_full_read_too_far_skips_penniless_row_jumping_to_the_password_scene():
+    assert dec.full_read_too_far((17, 17), [134, 160]) is True
+    assert dec.full_read_too_far((17, 17), [16, 18]) is False
+    assert dec.full_read_too_far((4, 4), 4) is False
+
+
+def test_too_many_gaps_does_not_block_cut_when_rows_are_gapped(tmp_path):
+    """Not-found rows are gaps for the editor; matching still sends the cut."""
+    w = tmp_path / "g"; w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(10)]
+    src = [{"text": f"S{i} word extra"} for i in range(10)]
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": {"0": {"src": 0, "kind": "DP match"}}}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {},
+        "gap": {str(i): "x" for i in range(1, 9)}, "unused_notes": {},
+    }))
+    assert dec.gap_counts(w) == (8, 10)
+    assert dec.too_many_gaps(w) is False
+    from dubstudio import cloud
+    cloud.prepare_cut_decisions(w, log=lambda m: None)
+
+
+def test_cover_flagged_keeps_groups_and_fills_leftover_case_a(tmp_path):
+    """AI matching can leave a Case A row and an unmatched row; do not wipe the group."""
+    w = tmp_path / "jp"; w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(4)]
+    src = [{"text": f"S{i} word extra"} for i in range(4)]
+    auto = {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "Case A reuse"}}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps({
+        "groups": [{"members": [0, 2], "src": 0, "reason": "AI group"}],
+        "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {},
+    }))
+    assert dec.missing(w) == [1, 3]
+    assert dec.cover_flagged(w) == [1, 3]
+    D = json.loads((w / "decisions.json").read_text())
+    assert D["groups"][0]["members"] == [0, 2]
+    assert "1" in D["confirm"] and "3" in D["gap"]
+    assert dec.missing(w) == []
+
+
+def test_prepare_cut_covers_leftover_case_a_before_sheet(tmp_path):
+    from dubstudio import cloud
+    w = tmp_path / "cut"; w.mkdir()
+    dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(3)]
+    src = [{"text": f"S{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 900} for i in range(3)]
+    auto = {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "Case A reuse"}}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps(
+        {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}))
+    notes = []
+    cloud.prepare_cut_decisions(w, log=notes.append)
+    D = json.loads((w / "decisions.json").read_text())
+    assert "1" in D["confirm"] and "2" in D["gap"]
+    assert notes and "covered 2 leftover" in notes[-1]
+
+
+def test_prepare_cut_rewrites_spec_after_old_r2_fetch(tmp_path):
+    """Retry used to fetch the old spec.py from R2 after resolve; mkdec then rebuilt groups 0."""
+    from dubstudio import cloud
+    w = tmp_path / "cut"; w.mkdir()
+    dub = [{"text": f"D{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 800} for i in range(4)]
+    src = [{"text": f"S{i} word extra", "start_ms": i * 2000, "end_ms": i * 2000 + 900} for i in range(4)]
+    auto = {str(i): {"src": i, "kind": "DP match"} for i in range(4)}
+    auto["2"] = {"src": 1, "kind": "DP match"}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps(
+        {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}))
+    (w / "spec.py").write_text("# stale spec from R2\n")
+    notes = []
+    cloud.prepare_cut_decisions(w, log=notes.append)
+    spec = (w / "spec.py").read_text()
+    assert "stale spec from R2" not in spec
+    assert "G([" in spec
+    D = json.loads((w / "decisions.json").read_text())
+    assert any(g["members"] == [1, 2] for g in D["groups"])
+    assert notes and "joined" in notes[-1]
 
 
 def test_join_neighbours_and_leave_far_pairs(tmp_path):

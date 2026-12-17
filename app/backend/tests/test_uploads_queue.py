@@ -79,6 +79,21 @@ def test_episode_files_are_uploaded_and_land_in_r2(r2):
     assert upload(c, ep["id"], "nonsense", "x.bin").status_code == 400
 
 
+def test_upload_rejects_the_wrong_file_type_for_the_slot(r2):
+    """An mp4 in the audio slot, a wav in the video slot, a video as the script."""
+    c = r2["client"]
+    s = cloud_show(c)
+    ep = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json()
+    eid = ep["id"]
+    assert upload(c, eid, "dub_audio", "11.mp4", b"v").status_code == 400
+    assert upload(c, eid, "src_video", "11.mp3", b"a").status_code == 400
+    assert upload(c, eid, "dub_script", "11.mp4", b"v").status_code == 400
+    assert upload(c, eid, "dub_script", "11.docx", b"d").status_code == 200
+    start = c.post(f"/api/episodes/{eid}/files/dub_audio/start", json={"filename": "ep.mp4", "size": 10})
+    assert start.status_code == 400
+    assert upload(c, eid, "dub_audio", "11.wav", b"a").status_code == 200
+
+
 def test_a_file_can_be_removed_again(r2):
     c = r2["client"]
     s = cloud_show(c)
@@ -134,6 +149,25 @@ def test_fetch_brings_a_deleted_file_back_from_r2(r2):
                            if j["step"] == "fetch" and j["status"] == "done"), None), 30)
     assert Path(video["path"]).read_bytes() == real_media(r2)[0]
     assert "brought down" in next(j for j in c.get(f"/api/episodes/{ep['id']}").json()["jobs"] if j["step"] == "fetch")["message"]
+
+
+def test_fetch_leaves_masters_in_r2_when_the_factory_is_on(r2, monkeypatch):
+    """Night flow: the website does not download the episode video. Workers GET the signed R2 object."""
+    monkeypatch.setattr("dubstudio.runner.cloud.available", lambda kind="cpu": True)
+    c = r2["client"]
+    s = cloud_show(c)
+    ep = episode_with_files(c, s, env=r2)
+    video = [a for a in ep["assets"] if a["kind"] == "src_video"][0]
+    Path(video["path"]).unlink()
+    c.post(f"/api/episodes/{ep['id']}/process")
+    fetch = wait_for(lambda: next((j for j in c.get(f"/api/episodes/{ep['id']}").json()["jobs"]
+                                   if j["step"] == "fetch" and j["status"] == "done"), None), 30)
+    assert not Path(video["path"]).exists()
+    assert "R2" in (fetch["message"] or "") or "workers" in (fetch["message"] or "")
+    ingest = wait_for(lambda: next((j for j in c.get(f"/api/episodes/{ep['id']}").json()["jobs"]
+                                    if j["step"] == "ingest" and j["status"] in ("done", "failed")), None), 30)
+    assert ingest["status"] == "done", ingest.get("message")
+    assert not Path(video["path"]).exists()
 
 
 def test_publish_and_cleanup_at_the_end_of_a_run(r2):
@@ -288,7 +322,7 @@ def test_the_lip_scan_can_run_on_the_cloud_in_pieces(r2, monkeypatch, tmp_path):
     assert cloud.enabled_for("lip_gpu") and cloud.pieces() == 4
 
     sent = []
-    def fake_call(path, body=None, timeout=60):
+    def fake_call(path, body=None, timeout=60, kind="cpu"):
         if path == "/run":
             sent.append(body["input"])
             # the "worker": make the range file this piece would produce and PUT it to the signed link

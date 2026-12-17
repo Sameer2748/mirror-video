@@ -1,31 +1,113 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, Episode, Show, useLive } from "../api";
-import { Chip, ErrorBox, fmtWhen, Picker } from "../ui";
+import { api, Batch, Episode, Show, SUB_STYLE_LABEL, useLive } from "../api";
+import { Chip, ErrorBox, fmtWhen, Picker, uploadFile } from "../ui";
+import { humanFail } from "../visits";
 
 export default function ShowPage() {
   const { sid } = useParams(); const nav = useNavigate();
   const [show, setShow] = useState<Show | null>(null);
   const [eps, setEps] = useState<Episode[] | null>(null);
+  const [batches, setBatches] = useState<Batch[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState("");
+  const [renderNote, setRenderNote] = useState<string | null>(null);
+  const [sheetNote, setSheetNote] = useState<string | null>(null);
+  const [imports, setImports] = useState<Record<string, LinkImport>>({});
+  const sheetRef = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(() => {
+  const loadShow = useCallback(() => {
     api.get<Show>(`/api/shows/${sid}`).then(setShow).catch((e) => setErr(e.message));
+  }, [sid]);
+  const loadEps = useCallback(() => {
     api.get<Episode[]>(`/api/shows/${sid}/episodes`).then(setEps).catch((e) => setErr(e.message));
   }, [sid]);
+  const loadBatches = useCallback(() => {
+    api.get<Batch[]>(`/api/shows/${sid}/batches`).then((rows) => setBatches(Array.isArray(rows) ? rows : [])).catch(() => setBatches([]));
+  }, [sid]);
+  const loadImports = useCallback(() => {
+    api.get<LinkImport[]>(`/api/shows/${sid}/link-imports`).then((rows) => {
+      const byNumber: Record<string, LinkImport> = {};
+      for (const row of [...rows].reverse()) byNumber[String(row.number)] = row;
+      setImports(byNumber);
+    }).catch(() => setImports({}));
+  }, [sid]);
+  const load = useCallback(() => {
+    loadShow(); loadEps(); loadBatches(); loadImports();
+  }, [loadShow, loadEps, loadBatches, loadImports]);
   useEffect(load, [load]);
-  // progress changes arrive as events; reload the table at most every 2 s
+  // progress changes arrive as events; reload the episode table at most every 2 s (not show/batches/imports).
+  // A sheet download does not emit those events, so imports also refresh while one is in progress.
   const [tick, setTick] = useState(0);
-  useLive((e) => { if (e.kind === "job" || e.kind === "episode_status" || e.kind === "run_created") setTick((t) => t + 1); });
-  useEffect(() => { if (!tick) return; const t = setTimeout(load, 2000); return () => clearTimeout(t); }, [tick, load]);
+  useLive((e) => { if (e.kind === "episode_status" || e.kind === "run_created") setTick((t) => t + 1); });
+  useEffect(() => { if (!tick) return; const t = setTimeout(loadEps, 2000); return () => clearTimeout(t); }, [tick, loadEps]);
+  const bringing = Object.values(imports).some((r) => r.status === "waiting" || r.status === "running");
+  useEffect(() => {
+    if (!bringing) return;
+    const t = setInterval(loadImports, 2000);
+    return () => clearInterval(t);
+  }, [bringing, loadImports]);
+
+  // One click: zip of the existing subtitle-video CSV plus a second CSV of final-clean links.
+  async function exportCsv() {
+    setBusy("export"); setErr(null);
+    try {
+      const r = await fetch(`/api/shows/${sid}/export-csv`, { credentials: "same-origin" });
+      if (!r.ok) {
+        const j = await r.json().catch(() => null);
+        throw new Error(j?.detail || `Export failed (${r.status})`);
+      }
+      const url = URL.createObjectURL(await r.blob());
+      const a = document.createElement("a");
+      a.href = url; a.download = `${show?.code || "show"}_export.zip`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
+  }
 
   async function remove() {
-    if (!show || !confirm(`Remove the show ${show.code} from Dub Studio? Files on disk are not touched.`)) return;
+    if (!show || !confirm(`Remove the show ${show.code} from Mirror Video? Files on disk are not touched.`)) return;
     await api.del(`/api/shows/${sid}`); nav("/");
   }
 
-  if (!show) return <div className="page"><ErrorBox error={err} /></div>;
-  const p = show.profile;
+  if (!show) return (
+    <div className="page">
+      {err ? (
+        <div className="empty">
+          <p>{err}</p>
+          <div className="row" style={{ justifyContent: "center", marginTop: 12 }}>
+            <Link to="/" className="button">Back to shows</Link>
+          </div>
+        </div>
+      ) : <div className="muted">Loading…</div>}
+    </div>
+  );
+  const p = show.profile || {};
+  const inReview = (eps || []).filter((e) => e.status === "review").length;
+
+  async function renderReview(eid?: number, number?: number | string) {
+    const one = eid != null;
+    if (one && !confirm(`Render EP ${number} from its current timeline (no editor)?`)) return;
+    if (!one && !confirm(`Render ${inReview} episode${inReview === 1 ? "" : "s"} waiting in review?\n\nEpisodes still processing are left alone. Only a black gap is skipped. Flags stay on the timeline so an editor can fix them later and render again.`)) return;
+    setBusy(one ? `render-${eid}` : "render"); setErr(null); setRenderNote(null);
+    try {
+      if (one) {
+        await api.post(`/api/episodes/${eid}/timeline/render`);
+        setRenderNote(`Rendering EP ${number}.`);
+      } else {
+        const r = await api.post<{ results: { number: number; ok: boolean; error?: string }[] }>(`/api/shows/${sid}/render-review`);
+        const rows = r.results || [];
+        const ok = rows.filter((x) => x.ok);
+        const bad = rows.filter((x) => !x.ok);
+        if (!rows.length) setRenderNote("Nothing in review to render — processing episodes were left alone.");
+        else setRenderNote([
+          ok.length ? `Rendering EP ${ok.map((x) => x.number).join(", ")}` : "",
+          bad.length ? `Skipped EP ${bad.map((x) => `${x.number} (${x.error})`).join("; EP ")}` : "",
+        ].filter(Boolean).join(". ") + ".");
+      }
+      load();
+    } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
+  }
+
   return (
     <div className="page">
       <div className="crumbs"><Link to="/">Shows</Link> / {show.code}</div>
@@ -35,36 +117,114 @@ export default function ShowPage() {
           <div className="muted small-text"><code>{show.folder}</code></div>
           <div className="muted small-text">
             {p.dub_lang} dub vs {p.src_lang} source · Whisper SRTs + script · whole sentences · lip scan · groups 7 · max drift 0.5 s
-            {p.transitions ? " · automatic transitions" : " · manual transitions"} · {p.sub_style} subs (7 words / 4 s) · ending stops before a fade
+            {p.transitions ? " · automatic transitions" : " · manual transitions"} · {SUB_STYLE_LABEL[p.sub_style] || p.sub_style} (7 words / 4 s) · ending stops before a fade
             {p.episode_offset ? ` · source episode = dub + ${p.episode_offset}` : ""}
           </div>
         </div>
         <div className="row">
+          {inReview > 0 && (
+            <button className="primary" disabled={!!busy} onClick={() => renderReview()}>
+              {busy === "render" ? "Starting…" : `Render ${inReview} in review`}
+            </button>
+          )}
           <Link to={`/shows/${sid}/new-episode`} className="button primary">+ New episode</Link>
+          <Link to={`/shows/${sid}/bulk`} className="button">Bulk generation</Link>
+          <button className="button" disabled={!!busy} onClick={() => sheetRef.current?.click()}
+            title="Episode number, source video, audio, script. .xlsx keeps Drive hyperlinks under the filename; .csv needs the URL as the cell text.">
+            {busy === "sheet" ? "Reading the sheet…" : "Sheet upload"}
+          </button>
+          <button className="button" disabled={busy === "export"} onClick={exportCsv}
+            title="Download two CSVs: subtitle videos (same headers as before) and final-clean links for each finished episode">
+            {busy === "export" ? "Exporting…" : "Export CSV"}
+          </button>
+          <input ref={sheetRef} type="file" accept=".csv,.xlsx,.xlsm" hidden onChange={async (ev) => {
+            const f = ev.target.files?.[0]; ev.target.value = "";
+            if (!f) return;
+            setBusy("sheet"); setErr(null); setSheetNote(null);
+            try {
+              const r = await uploadFile<{ queued: { number: number }[]; skipped: { number: number; reason: string }[] }>(
+                `/api/shows/${sid}/link-sheet`, f);
+              const q = (r.queued || []).map((x) => x.number);
+              const s = (r.skipped || []).map((x) => x.reason);
+              setSheetNote([
+                q.length ? `Queued EP ${q.join(", ")}. The files download one episode at a time, then each one joins the normal line.` : "Nothing new was queued.",
+                s.length ? `Skipped: ${s.join("; ")}` : "",
+              ].filter(Boolean).join(" "));
+              load();
+            } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
+          }} />
         </div>
       </div>
+      {renderNote && <div className="ok-box">{renderNote}</div>}
+      {sheetNote && <div className="ok-box">{sheetNote}</div>}
       <ErrorBox error={err} />
-      {eps && !eps.length && <div className="empty"><p>No episodes yet.</p><Link to={`/shows/${sid}/new-episode`} className="button primary">Add the first episode</Link></div>}
+      {eps && !eps.length && (
+        <div className="empty">
+          <p>No episodes yet.</p>
+          <div className="row" style={{ justifyContent: "center", marginTop: 12 }}>
+            <Link to={`/shows/${sid}/new-episode`} className="button primary">Add one episode</Link>
+            <Link to={`/shows/${sid}/bulk`} className="button">Bulk generation</Link>
+          </div>
+        </div>
+      )}
+      {!!batches.length && (
+        <div className="panel" style={{ marginBottom: 16 }}>
+          <div className="panel-row"><b>Bulk runs</b><span className="muted small-text">Click a run to watch every episode's steps.</span></div>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {batches.map((b) => (
+              <Link key={b.id} to={`/shows/${sid}/bulk/${b.id}`} className="button small">
+                EP {b.start_num}–{b.end_num} · {b.status}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
       {eps && !!eps.length && (
         <table className="table">
-          <thead><tr><th>Episode</th><th>Status</th><th>Progress</th><th>Last change</th><th>Output folder</th><th></th></tr></thead>
+          <thead><tr><th>Episode</th><th>Status</th><th>Now</th><th>Progress</th><th>Last change</th><th></th></tr></thead>
           <tbody>
-            {eps.map((e) => (
+            {eps.map((e) => {
+              const imp = imports[String(e.number)];
+              const downloading = imp && (imp.status === "waiting" || imp.status === "running" || (imp.status === "failed" && e.status === "new"));
+              return (
               <tr key={e.id} className="clickable" onClick={() => nav(`/episodes/${e.id}`)}>
                 <td><b>EP {e.number}</b></td>
-                <td><Chip status={e.status} extra={e.status === "processing" && e.progress != null ? `${Math.round(e.progress * 100)}%` : undefined} /></td>
-                <td style={{ width: 160 }}>{e.progress != null && <div className="bar"><div className="bar-fill" style={{ width: `${Math.round(e.progress * 100)}%` }} /></div>}</td>
+                <td>{downloading
+                  ? <Chip status={imp.status} map={DOWNLOAD_STATUS} />
+                  : <Chip status={e.display_status || e.status} extra={(e.display_status || e.status) === "processing" && e.progress != null ? `${Math.round(e.progress * 100)}%` : undefined} />}</td>
+                <td className="muted small-text" style={{ maxWidth: 340 }}>
+                  {downloading ? (imp.message || "downloading")
+                    : (e.step_label || "") + (humanFail(e.step_message) ? ` — ${humanFail(e.step_message)}` : "")}
+                </td>
+                <td style={{ width: 160 }}>{downloading
+                  ? null
+                  : e.progress != null && <div className="bar"><div className="bar-fill" style={{ width: `${Math.round(e.progress * 100)}%` }} /></div>}</td>
                 <td className="muted">{fmtWhen(e.updated)}</td>
-                <td className="muted small-text">{e.output_dir.replace(show.folder + "/", "")}</td>
                 <td className="right" onClick={(ev) => ev.stopPropagation()}>
-                  {["review", "done"].includes(e.status) && <Link to={`/episodes/${e.id}/editor`} className={`button small ${e.status === "review" ? "primary" : ""}`}>Open editor</Link>}
+                  {e.status === "review" && (
+                    <button className="small primary" disabled={!!busy}
+                      onClick={() => renderReview(e.id, e.number)}>
+                      {busy === `render-${e.id}` ? "Starting…" : "Render"}
+                    </button>
+                  )}
+                  {["review", "done"].includes(e.status) && <Link to={`/episodes/${e.id}/editor`} className="button small">Open editor</Link>}
+                  <button className="small ghost danger" disabled={!!busy}
+                    onClick={() => {
+                      if (!confirm(`Delete EP ${e.number} from this list?\n\nYou can then add this episode again in a new bulk. If it is processing, it will stop.`)) return;
+                      setBusy(`del-${e.id}`); setErr(null);
+                      api.del(`/api/episodes/${e.id}`).then(load).catch((err: any) => setErr(err.message)).finally(() => setBusy(""));
+                    }}>
+                    {busy === `del-${e.id}` ? "Deleting…" : "Delete"}
+                  </button>
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       )}
       <TransitionMode show={show} onSaved={setShow} />
+      <SourceSubsMode show={show} onSaved={setShow} />
       <NamesSheet show={show} />
       <FlagLimits show={show} onSaved={setShow} />
       <div className="footer-actions"><button className="ghost danger" onClick={remove}>Remove show</button></div>
@@ -83,8 +243,16 @@ const LIMITS: { key: string; label: string; hint: string; unit?: string }[] = [
   { key: "blur", label: "Soft picture: yellow under (share of usual)", hint: "default 0.25" },
 ];
 
+type LinkImport = { id: number; episode_id?: number; number: number | string; status: string; message?: string | null };
+
+const DOWNLOAD_STATUS: Record<string, [string, string]> = {
+  waiting: ["Waiting", "grey"],
+  running: ["Downloading", "blue"],
+  failed: ["Download failed", "red"],
+};
+
 function FlagLimits({ show, onSaved }: { show: Show; onSaved: (s: Show) => void }) {
-  const cur = (show.profile.flags || {}) as Record<string, number>;
+  const cur = ((show.profile || {}).flags || {}) as Record<string, number>;
   const [v, setV] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<{ text: string; err?: boolean } | null>(null);
   useEffect(() => { setV(Object.fromEntries(LIMITS.map((l) => [l.key, cur[l.key] != null ? String(cur[l.key]) : ""]))); }, [show.id]); // eslint-disable-line
@@ -127,7 +295,7 @@ function NamesSheet({ show }: { show: Show }) {
   const load = () => api.get<Names>(`/api/shows/${show.id}/names`).then(setN).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, [show.id]); // eslint-disable-line
   const choose = (path: string | null) => api.put<Names>(`/api/shows/${show.id}/names`, { path }).then((x) => { setN(x); setErr(null); }).catch((e) => setErr(e.message));
-  const [src, tgt] = (show.profile.labels || "SRC,DUB").split(",").reverse();
+  const [src, tgt] = ((show.profile || {}).labels || "SRC,DUB").split(",").reverse();
   return (
     <div className="card" style={{ marginTop: 22 }}>
       <h3 style={{ marginTop: 0 }}>Localisation sheet</h3>
@@ -156,10 +324,27 @@ function NamesSheet({ show }: { show: Show }) {
   );
 }
 
+// Burned-in captions on the source picture: Render zooms every episode of this show until they fall off the bottom.
+export function SourceSubsMode({ show, onSaved }: { show: Show; onSaved: (s: Show) => void }) {
+  const [err, setErr] = useState<string | null>(null);
+  const on = !!(show.profile || {}).hide_source_subs;
+  const set = (v: boolean) => api.patch<Show>(`/api/shows/${show.id}`, { profile: { hide_source_subs: v } }).then(onSaved).catch((e) => setErr(e.message));
+  return (
+    <div className="card" style={{ marginTop: 22 }}>
+      <h3 style={{ marginTop: 0 }}>Source subtitles</h3>
+      <ErrorBox error={err} />
+      <label className="radio-row"><input type="radio" checked={on} onChange={() => set(true)} />
+        <span><b>Source videos have burned-in subtitles</b><br /><span className="muted small-text">Every episode of this show, including a bulk sheet, is measured at Render. The picture zooms from the top just enough that those captions fall off the bottom. A taller caption on one episode zooms more than a short one on another. The framing does not jump inside an episode.</span></span></label>
+      <label className="radio-row"><input type="radio" checked={!on} onChange={() => set(false)} />
+        <span><b>Leave the source picture as it is</b><br /><span className="muted small-text">Render does not zoom. An editor can still turn Source subs: auto zoom on for one episode.</span></span></label>
+    </div>
+  );
+}
+
 // How cuts get transitions in this show: automatically at Render, or only where the editor adds one.
 export function TransitionMode({ show, onSaved }: { show: Show; onSaved: (s: Show) => void }) {
   const [err, setErr] = useState<string | null>(null);
-  const auto = !!show.profile.transitions;
+  const auto = !!(show.profile || {}).transitions;
   const set = (v: boolean) => api.patch<Show>(`/api/shows/${show.id}`, { profile: { transitions: v } }).then(onSaved).catch((e) => setErr(e.message));
   return (
     <div className="card" style={{ marginTop: 22 }}>

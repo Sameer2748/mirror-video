@@ -67,9 +67,12 @@ def yunet_dets(frames, idx, model_path, conf=0.7, scale=0.5):
 
 def mesh_pass(frames, win=5):
     """Face Mesh exactly as lipdetect.mouth_series, but also returns per-frame face boxes from the landmarks."""
+    n = len(frames)
+    if n == 0:
+        return np.zeros(0), np.zeros(0), {}
     import mediapipe as mp
     fm = mp.solutions.face_mesh.FaceMesh(static_image_mode=False, max_num_faces=3, min_detection_confidence=0.5)
-    n = len(frames); faces = []; boxes = {}
+    faces = []; boxes = {}
     H, W = frames[0].shape[:2]
     for k, f in enumerate(frames):
         r = fm.process(np.ascontiguousarray(f)); boxes[k] = []
@@ -104,6 +107,9 @@ def run_range(t0, t1, video, nets, det_kind, every, batch, size, yunet_path, yco
                           f"fps={FPS},scale={size}:{size}:force_original_aspect_ratio=decrease,pad={size}:{size}:(ow-iw)/2:(oh-ih)/2",
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
     frames = np.frombuffer(raw, np.uint8).reshape(-1, size, size, 3)
+    want = max(1, int(round(dur * FPS)))
+    if len(frames) > want:
+        frames = frames[:want]
     au = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video, "-vn", "-ac", "1", "-ar", "16000",
                          "-f", "s16le", "-"], capture_output=True).stdout
     audio = np.frombuffer(au, np.int16); n = len(frames)

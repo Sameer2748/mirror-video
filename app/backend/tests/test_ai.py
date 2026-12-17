@@ -12,6 +12,49 @@ def test_extract_json_skips_prose():
     assert extract_json('```json\n{"a": 1}\n```') == {"a": 1}
 
 
+def test_json_cache_keeps_finished_keys_from_a_truncated_file(tmp_path):
+    """Scene-edit Retry died on json.load of a half-written par_cache (kill / disk full mid-dump). Keep the
+    stretches that made it, rewrite the file, so Retry only re-asks the rest."""
+    from dubstudio import ai
+    p = tmp_path / "scene_manifest.par_cache.json"
+    good = {
+        "par|0.00-12.00|a0": {"edl": [{"t0": 0, "t1": 2, "shot": 1, "from": 0.0, "to": 2.0}], "notes": "ok"},
+        "par|12.00-30.00|a0": {"edl": [{"t0": 12, "t1": 14, "shot": 2, "from": 3.0, "to": 5.0}], "notes": "also fine"},
+    }
+    raw = json.dumps(good, indent=1, ensure_ascii=False)
+    p.write_text(raw[: raw.rfind("also fine")] + "al")          # cut mid-string, same class of error as EP16
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(p.read_text())
+    got = ai.load_json_cache(p)
+    assert got["par|0.00-12.00|a0"]["edl"][0]["shot"] == 1
+    assert got["par|12.00-30.00|a0"]["edl"][0]["shot"] == 2     # finished EDL kept; cut-off notes dropped
+    assert json.loads(p.read_text()) == got                     # file is valid again for the next Retry
+
+
+def test_json_cache_roundtrip_is_atomic(tmp_path):
+    from dubstudio import ai
+    p = tmp_path / "scene_manifest.par_cache.json"
+    ai.save_json_cache(p, {"par|0.00-1.00|a0": {"edl": [{"shot": 7}]}})
+    assert (p.parent / (p.name + ".tmp")).exists() is False
+    assert ai.load_json_cache(p)["par|0.00-1.00|a0"]["edl"][0]["shot"] == 7
+    assert ai.load_json_cache(tmp_path / "missing.json") == {}
+
+
+def test_extract_json_closes_a_truncated_locations_map():
+    """Shot library: Claude hit max_tokens mid-key ('Night forest, then Albe). Keep the finished pairs."""
+    from dubstudio.ai import extract_json
+    text = (
+        '{"locations": {\n'
+        '"Albert\'s study": "study",\n'
+        '"Alexandre\'s bedroom": "bedchamber",\n'
+        '"Night forest, then Albe'
+    )
+    got = extract_json(text, "locations")
+    assert got["locations"]["Albert's study"] == "study"
+    assert got["locations"]["Alexandre's bedroom"] == "bedchamber"
+    assert "Night forest" not in json.dumps(got)
+
+
 def test_ai_matching_endpoint_with_fake_gateway(env, monkeypatch):
     from dubstudio import ai
     monkeypatch.setattr(ai, "available", lambda: True)
@@ -76,8 +119,9 @@ def test_a_chat_call_is_shaped_for_each_provider(monkeypatch, tmp_path):
         return {"choices": [{"message": {"content": "ok"}}], "usage": {"cost": 0.001}}
     monkeypatch.setattr(ai, "_req", fake)
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test"); monkeypatch.delenv("AI_PROVIDER", raising=False)
-    ai.chat("hello", model="claude-sonnet-5-5")
+    ai.chat("hello", model="claude-sonnet-5-5", reasoning={"effort": "low"})
     assert seen["body"]["model"] == "anthropic/claude-sonnet-5.5" and "metadata" not in seen["body"]
+    assert seen["body"]["reasoning"] == {"effort": "low"}
     monkeypatch.setenv("AI_PROVIDER", "gateway")
     monkeypatch.setenv("AI_BASE", "https://gw.example"); monkeypatch.setenv("AI_KEY", "k"); monkeypatch.setenv("AI_EMAIL", "a@b.c")
     ai.chat("hello", model="claude-sonnet-5-5")
@@ -90,8 +134,32 @@ def test_openrouter_budget_is_read_from_the_key(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test"); monkeypatch.delenv("AI_PROVIDER", raising=False)
     monkeypatch.setattr(ai, "_req", lambda url, body=None, timeout=120: {"data": {"usage": 3.5, "limit": 250,
                                                                                   "limit_reset": "monthly"}})
+    ai._key_info_memo = (0.0, None)
     info = ai.key_info()
     assert info["spend"] == 3.5 and info["max_budget"] == 250
+
+
+def test_openrouter_budget_is_this_key_all_time_not_the_daily_cap(monkeypatch, tmp_path):
+    """The badge is this key's lifetime spend. A daily limit is ignored; remaining credits is when money ends."""
+    import dubstudio.ai as ai
+    monkeypatch.setattr(ai, "ROOT", tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test"); monkeypatch.delenv("AI_PROVIDER", raising=False)
+
+    def fake(url, body=None, timeout=120):
+        if str(url).endswith("/credits"):
+            return {"data": {"total_usage": 3604.4, "total_credits": 3610}}
+        return {"data": {
+            "usage": 1403.7, "limit": 1500, "usage_daily": 512.7, "limit_reset": "daily",
+            "effective_budget": {"spend_usd": 512.7, "limit_usd": 1500, "resets_at": "2026-11-25T00:00:00.000Z"},
+        }}
+
+    monkeypatch.setattr(ai, "_req", fake)
+    ai._key_info_memo = (0.0, None)
+    info = ai.key_info()
+    assert info["spend"] == 1403.7
+    assert info["max_budget"] == 3610
+    assert info["credits_left"] == pytest.approx(5.6)
+    assert info.get("resets") is None
 
 
 def test_the_repeated_part_of_a_prompt_is_marked_for_caching(monkeypatch):

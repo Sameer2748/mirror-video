@@ -15,6 +15,7 @@ from pathlib import Path
 PIPELINE_COPY = "manifest_groups.pipeline.json"
 REVIEW_OK = "review_ok.json"
 QUOTES = re.compile(r"[«»“”\"„]|^\s*[—–-]")
+HAIRLINE_MS = 40        # one frame at 25 fps; float leftovers under this are not a black gap
 
 
 def _load(p, default=None):
@@ -25,8 +26,13 @@ def _load(p, default=None):
 
 
 def pipeline_manifest(work):
-    """The pipeline's own edit list: manifest_groups.json, unless the editor wrote that file (then the saved copy)."""
+    """The pipeline's own edit list: manifest_groups.json, unless the editor wrote that file (then the saved copy).
+
+    WBT 75–82: groups ran on the website, cleanup dropped the file, and R2 only kept the cut visit's
+    `manifest.json`. That list is enough to open the editor."""
     w = Path(work); cur = _load(w / "manifest_groups.json")
+    if cur is None:
+        cur = _load(w / "manifest.json")
     if cur is None:
         return None
     if cur.get("dub_studio"):
@@ -40,8 +46,74 @@ def base_id(manifest):
     return hashlib.sha1(json.dumps(segs).encode()).hexdigest()[:12]
 
 
+def _speed(c):
+    return (c["s1"] - c["s0"]) / max(c["t1"] - c["t0"], 1)
+
+
+def same_picture_take(a, b, src_eps=40, speed_eps=0.02):
+    """True when a→b is one continuous source play (no picture cut in the finished video)."""
+    if abs(a["t1"] - b["t0"]) > 1:
+        return False
+    if abs(a["s1"] - b["s0"]) > src_eps:
+        return False
+    if bool(a.get("broll")) != bool(b.get("broll")):
+        return False
+    if a.get("media") != b.get("media"):
+        return False
+    if bool(a.get("zoom")) != bool(b.get("zoom")):
+        return False
+    if (a.get("pan_x"), a.get("pan_y")) != (b.get("pan_x"), b.get("pan_y")):
+        return False
+    if abs(_speed(a) - _speed(b)) > speed_eps:
+        return False
+    if bool(a.get("black")) != bool(b.get("black")):
+        return False
+    return True
+
+
+def _join_text(a, b):
+    a, b = (a or "").strip(), (b or "").strip()
+    if not b:
+        return a
+    if not a or b in a:
+        return a or b
+    return a + "\n" + b
+
+
+def merge_render_takes(clips):
+    """One editor clip per picture take: grouping span + unused middle stay one block; B-roll / speed /
+    source jumps stay cuts (what render actually shows)."""
+    if not clips:
+        return clips
+    out, cur = [], dict(clips[0])
+    rows = [cur["row"]] if cur.get("row") is not None else []
+    for c in clips[1:]:
+        if same_picture_take(cur, c):
+            cur["t1"], cur["s1"] = c["t1"], c["s1"]
+            cur["dub_text"] = _join_text(cur.get("dub_text"), c.get("dub_text"))
+            cur["src_text"] = _join_text(cur.get("src_text"), c.get("src_text"))
+            if c.get("row") is not None and c["row"] not in rows:
+                rows.append(c["row"])
+            note = (cur.get("note") or "") + " " + (c.get("note") or "")
+            if "lip group" in note or "unused middle" in note:
+                cur["note"] = "one take (grouping): first source start to last source end, unused middle kept"
+            continue
+        if len(rows) > 1:
+            cur["rows"] = rows
+        cur["orig"] = dict(t0=cur["t0"], t1=cur["t1"], s0=cur["s0"], s1=cur["s1"])
+        out.append(cur)
+        cur, rows = dict(c), ([c["row"]] if c.get("row") is not None else [])
+    if len(rows) > 1:
+        cur["rows"] = rows
+    cur["orig"] = dict(t0=cur["t0"], t1=cur["t1"], s0=cur["s0"], s1=cur["s1"])
+    out.append(cur)
+    for k, c in enumerate(out):
+        c["id"] = f"c{k}"
+    return out
+
+
 def build_v1(work):
-    """Timeline version 1 = the pipeline's edit list, one clip per segment."""
+    """Timeline version 1 = the pipeline's edit list, one clip per picture take (grouping / scene edit)."""
     m = pipeline_manifest(work)
     if m is None:
         return None
@@ -52,22 +124,46 @@ def build_v1(work):
         c = dict(id=f"c{k}", row=s.get("it_idx"), t0=round(s["it_start_ms"], 3), t1=round(s["it_end_ms"], 3),
                  s0=round(s["us_start_ms"], 3), s1=round(s["us_end_ms"], 3), dub_text=s.get("it_text") or "",
                  src_text=s.get("us_text") or "", note=s.get("note") or "")
-        for k2 in ("broll", "zoom"):                  # scene edit: a B-roll piece, a repeat shown zoomed in
-            if s.get(k2):
+        for k2 in ("broll", "zoom", "pan_x", "pan_y"):  # scene edit zoom; inspector Motion pan
+            if s.get(k2) is not None and s.get(k2) is not False:
                 c[k2] = s[k2]
+        if s.get("black"):
+            c["black"] = True
         c["orig"] = dict(t0=c["t0"], t1=c["t1"], s0=c["s0"], s1=c["s1"])
         clips.append(c)
-    if is_scene_edit(work):                           # the scene edit already placed every not-matched line (gap plan)
-        holes = []
-    else:
-        clips, holes = _cut_holes(clips, _matching_notes(Path(work))["not_found"])
+    # Story-beat missing half stays a black clip (render that matching part).
+    # Middle not-found rows stay holes for the editor even after scene-edit.
+    notes = _matching_notes(Path(work))["not_found"]
+    story = set()
+    try:
+        from .pipeline.story_beat import unmatched_indices
+        story = unmatched_indices(work)
+    except Exception:
+        pass
+    middle = [g for g in notes if int(g.get("row", -1)) not in story]
+    clips, holes = _cut_holes(clips, middle)
+    clips = merge_render_takes(clips)
     return dict(base=base_id(m), total_ms=m["total_ms"], clips=clips, v2=[], approved=[], version=0, holes=holes)
 
 
 def holes(work):
-    """The rows no footage was found for: [{row, t0, t1, text}] (they start as gaps on V1)."""
+    """Middle not-found rows (editor must fill). Story-beat missing half is not listed here."""
+    story = set()
+    try:
+        from .pipeline.story_beat import unmatched_indices
+        story = unmatched_indices(work)
+    except Exception:
+        pass
     return [dict(row=g["row"], t0=float(g["t0"]), t1=float(g["t1"]), text=g.get("text", ""))
-            for g in _matching_notes(Path(work))["not_found"] if g["t1"] - g["t0"] >= 34]
+            for g in _matching_notes(Path(work))["not_found"]
+            if g["t1"] - g["t0"] >= 34 and int(g.get("row", -1)) not in story]
+
+
+def needs_editor_fill(tl):
+    """True when start and end of the story are in this source but a middle not-found hole is empty.
+
+    Missing start or missing end (EP199b) is not listed in holes: that half stays black and we render."""
+    return bool(tl.get("holes"))
 
 
 def is_scene_edit(work):
@@ -80,9 +176,12 @@ def auto_edit(work):
     m = _load(Path(work) / "manifest_groups.auto.json")
     if not m:
         return None
-    return [dict(t0=round(s["it_start_ms"], 3), t1=round(s["it_end_ms"], 3), s0=round(s["us_start_ms"], 3),
-                 s1=round(s["us_end_ms"], 3), row=s.get("it_idx"), note=s.get("note") or "")
-            for s in sorted(m["segments"], key=lambda s: s["it_start_ms"])]
+    clips = [dict(t0=round(s["it_start_ms"], 3), t1=round(s["it_end_ms"], 3), s0=round(s["us_start_ms"], 3),
+                  s1=round(s["us_end_ms"], 3), row=s.get("it_idx"), note=s.get("note") or "",
+                  dub_text=s.get("it_text") or "", src_text=s.get("us_text") or "",
+                  broll=s.get("broll"), zoom=s.get("zoom"), media=s.get("video"))
+             for s in sorted(m["segments"], key=lambda s: s["it_start_ms"])]
+    return merge_render_takes(clips)
 
 
 def _cut_holes(clips, not_found):
@@ -210,11 +309,12 @@ def flatten(tl):
         out.append(dict(t0=a, t1=b, s0=_src_at(c, a), s1=_src_at(c, b), id=c["id"], track=2 if c in v2 else 1,
                         row=c.get("row"), dub_text=c.get("dub_text", ""), src_text=c.get("src_text", ""),
                         note=c.get("note") or "", tin=c.get("tin") if abs(a - c["t0"]) < 1 else None,
-                        media=c.get("media"), broll=c.get("broll"), zoom=c.get("zoom")))
+                        media=c.get("media"), broll=c.get("broll"), zoom=c.get("zoom"),
+                        pan_x=c.get("pan_x"), pan_y=c.get("pan_y"), black=bool(c.get("black"))))
     return out
 
 
-def gaps(tl, min_ms=34):
+def gaps(tl, min_ms=HAIRLINE_MS):
     return [p for p in flatten(tl) if p.get("gap") and p["t1"] - p["t0"] >= min_ms]
 
 
@@ -238,9 +338,17 @@ def flags(tl, ctx, limits, markers=None):
             out[c["id"]] = [dict(kind="hidden", sev="info", msg="covered by a V2 clip: not seen")]
             continue
         edited = any(abs(c[k] - c["orig"][k]) > 1 for k in ("t0", "t1", "s0", "s1")) if c.get("orig") else True
+        if c.get("black"):
+            f.append(dict(kind="story_black", sev="info",
+                          msg="no source in this video (matching part); stays black"))
+            out[c["id"]] = f
+            continue
         if src <= 0:
             f.append(dict(kind="gap", sev="red", msg="no footage in this slot"))
         else:
+            # Scene edit keeps pieces in 0.8–1.25x. Flag yellow/red start at 0.67 / 1.5, so a clip that
+            # already sits in that range is not flagged; leftovers (matching-fill, a hole Claude left)
+            # still show for the later editor pass and do not block a list render.
             sp = src / max(slot, 1)
             if sp < L["slow_red"]:
                 f.append(dict(kind="slow", sev="red", msg=f"plays ×{sp:.2f} (very slow motion)"))
@@ -260,9 +368,11 @@ def flags(tl, ctx, limits, markers=None):
             continue
         # same footage twice. A B-roll piece is *meant* to show a shot again (zoomed, at most 3 times, 8 s apart --
         # sceneedit.py's own rules, checked again by the Final QC), so that is a note, not something to fix.
+        # A matching-clip fill (scene edit left a hole; we reused the matched neighbour) is the same: planned.
+        matching = lambda x: str(x.get("note") or "").startswith("matching clip")
         for j, d in enumerate(clips):
             if j != i and not d.get("media") and src > 0 and shown.get(d["id"], 0) >= 34 and _overlap(c["s0"], c["s1"], d["s0"], d["s1"]) > 300:
-                planned = c.get("broll") or d.get("broll")
+                planned = c.get("broll") or d.get("broll") or matching(c) or matching(d)
                 f.append(dict(kind="repeat", sev="yellow" if planned else "red",
                               msg=(f"B-roll: the same shot as {label(d)} at {fmt(d['t0'])}" if planned
                                    else f"same footage as {label(d)} at {fmt(d['t0'])}")))
@@ -277,7 +387,7 @@ def flags(tl, ctx, limits, markers=None):
             if _overlap(c["t0"], c["t1"], g["t0"], g["t1"]) > min(300, (g["t1"] - g["t0"]) / 2):
                 if edited:
                     f.append(dict(kind="not_found", sev="info", msg=f"IT#{g['row']} had no matching footage; changed in the editor"))
-                elif c.get("broll"):             # the scene edit's gap plan chose this footage for that line on purpose
+                elif c.get("broll") or str(c.get("note") or "").startswith("matching clip"):
                     f.append(dict(kind="not_found", sev="info",
                                   msg=f"IT#{g['row']} had no footage of its own; the scene edit placed this shot here"))
                 else:
@@ -356,6 +466,29 @@ def open_counts(fl):
     return dict(red=red, yellow=yellow)
 
 
+def fit_episode(tl, src_duration_ms=None, media_ms=None):
+    """Trim any clip that starts before 0 or ends after the dub (and any source span past the
+    video). Keeps the same speed. Scene edit often writes the last t1 1–10 ms past total_ms
+    because Claude answers in hundredths of a second."""
+    total = tl.get("total_ms")
+    for c in all_clips(tl):
+        t0, t1 = c["t0"], c["t1"]
+        span = t1 - t0
+        if span > 0 and total is not None:
+            nt0, nt1 = max(t0, 0.0), min(t1, float(total))
+            if nt1 > nt0 and (nt0 != t0 or nt1 != t1):
+                c["s0"] = _src_at(c, nt0)
+                c["s1"] = _src_at(c, nt1)
+                c["t0"], c["t1"] = nt0, nt1
+        dur = (media_ms or {}).get(c["media"], -1) if c.get("media") else src_duration_ms
+        if dur and dur > 0:
+            if c["s0"] < 0:
+                c["s0"] = 0
+            if c["s1"] > dur:
+                c["s1"] = dur
+    return tl
+
+
 def label(c):
     return f"IT#{c.get('row')}" if c.get("row") is not None else f"clip {fmt(c['s0'])}"
 
@@ -368,7 +501,8 @@ def fmt(ms):
 # ---------------- transitions per cut ----------------
 # the pipeline's styles (dubstitch.TRANSITION_HALF: seconds on each side of the cut at length 1.0)
 TRANSITIONS = {"light_leak": ("Light leak", 0.30), "blur_dissolve": ("Blur dissolve", 0.30),
-               "zoom_blur": ("Zoom blur", 0.25), "glow": ("Glow", 0.25)}
+               "zoom_blur": ("Zoom blur", 0.25), "glow": ("Glow", 0.25),
+               "fade_black": ("Black", 0.40), "fade_white": ("White", 0.40)}
 TPLAN = "transitions_plan.json"
 
 
@@ -400,12 +534,25 @@ def apply_editor_transitions(work):
     return len(picks)
 
 
+def _editor_transition_picks(tl):
+    """Styles the editor set on clips. Any clip after the start of the episode can have one — not only source jumps —
+    so a pick in the inspector is kept even when the footage continues from the clip before."""
+    out = {}
+    for c in all_clips(tl):
+        tin = c.get("tin")
+        if not tin or (tin not in TRANSITIONS and tin not in ("auto", "none")):
+            continue
+        if float(c.get("t0") or 0) <= 1:
+            continue
+        out[str(round(c["t0"]))] = tin
+    return out
+
+
 def write_transition_plan(work, tl, default):
     """The editor's choices for the pipeline's `transitions --plan`: {"default", "cuts": {dub ms of the cut: style}}.
     No choices on a show without transitions = no file (and no transitions step)."""
-    ok = set(cuts(tl)); f = Path(work) / TPLAN
-    chosen = {str(round(c["t0"])): c["tin"] for c in all_clips(tl) if c["id"] in ok and c.get("tin")
-              and (c["tin"] in TRANSITIONS or c["tin"] in ("auto", "none"))}
+    f = Path(work) / TPLAN
+    chosen = _editor_transition_picks(tl)
     if is_scene_edit(work):
         # a scene-edited episode: the `trans_plan` step makes the plan (scene_transitions.py, as run_episode.sh) and then
         # puts the editor's OWN picks on top -- they are kept here for it
@@ -440,6 +587,85 @@ def transition_use(bodies, configs):
     return n
 
 
+# ---------------- scene edit: fall back to matching when Claude leaves a hole ----------------
+_MIN_FILL_MS = 50       # smaller than this is rounding, not a real hole
+_MIN_FOOTAGE_MS = 34    # one frame at 30 fps — a piece with no source is a placeholder
+
+
+def _slice_matching(seg, t0, t1):
+    """One matching/automatic clip cropped to dub range [t0, t1]. None if nothing usable is left."""
+    a0, a1 = float(seg.get("it_start_ms") or 0), float(seg.get("it_end_ms") or 0)
+    o0, o1 = max(a0, t0), min(a1, t1)
+    span = a1 - a0
+    if span <= 0 or o1 - o0 < _MIN_FILL_MS:
+        return None
+    u0, u1 = float(seg.get("us_start_ms") or 0), float(seg.get("us_end_ms") or 0)
+    nu0 = u0 + (u1 - u0) * (o0 - a0) / span
+    nu1 = u0 + (u1 - u0) * (o1 - a0) / span
+    if nu1 - nu0 < _MIN_FOOTAGE_MS:
+        return None
+    out = dict(seg)
+    out["it_start_ms"] = round(o0, 3)
+    out["it_end_ms"] = round(o1, 3)
+    out["us_start_ms"] = round(nu0, 3)
+    out["us_end_ms"] = round(nu1, 3)
+    out["stretch_factor"] = round((o1 - o0) / max(nu1 - nu0, 1), 3)
+    out["note"] = "matching clip (scene edit left a hole)"
+    out.pop("broll", None)
+    out.pop("zoom", None)
+    out.pop("pan_x", None)
+    out.pop("pan_y", None)
+    return out
+
+
+def fill_scene_from_matching(scene_segs, auto_segs, total_ms, min_ms=_MIN_FILL_MS):
+    """If the scene edit left a hole (or a placeholder with no source footage) and matching already had a clip
+    there, use that matching clip. Never leave black screen when matching had picture.
+
+    Matching-not-found stays a hole (the editor banner is then correct). Tiny leftover at the end (Claude writing
+    hundredths of a second) is left for `use_scene` to stretch/trim."""
+    kept = []
+    for s in scene_segs or []:
+        if float(s.get("it_end_ms") or 0) - float(s.get("it_start_ms") or 0) < min_ms:
+            continue
+        if float(s.get("us_end_ms") or 0) - float(s.get("us_start_ms") or 0) < _MIN_FOOTAGE_MS:
+            continue
+        kept.append(dict(s))
+    kept.sort(key=lambda s: s["it_start_ms"])
+    auto = sorted([a for a in (auto_segs or []) if not a.get("video")],
+                  key=lambda s: s.get("it_start_ms") or 0)
+    out = []
+    t = 0.0
+    total = float(total_ms or 0)
+
+    def splice(t0, t1):
+        for a in auto:
+            piece = _slice_matching(a, t0, t1)
+            if piece:
+                out.append(piece)
+
+    for s in kept:
+        t0, t1 = float(s["it_start_ms"]), float(s["it_end_ms"])
+        if t0 > t + min_ms:
+            splice(t, t0)
+        if t1 <= t:
+            continue
+        if t0 < t:
+            span = t1 - t0
+            if span <= 0:
+                continue
+            u0, u1 = float(s.get("us_start_ms") or 0), float(s.get("us_end_ms") or 0)
+            s = dict(s)
+            s["us_start_ms"] = u0 + (u1 - u0) * (t - t0) / span
+            s["it_start_ms"] = t
+            t0 = t
+        out.append(s)
+        t = max(t, t1)
+    if total - t > min_ms:
+        splice(t, total)
+    return out
+
+
 # ---------------- checks and writing ----------------
 def validate(tl, src_duration_ms=None, media_ms=None):
     """Problems that would break the render or the sync: [] when the timeline is good. V1 and V2 each must not
@@ -452,6 +678,8 @@ def validate(tl, src_duration_ms=None, media_ms=None):
             if a["t1"] - b["t0"] > 1:
                 probs.append(f"{name}: {label(a)} and {label(b)} overlap at {fmt(b['t0'])}")
     for c in all_clips(tl):
+        if c.get("black"):
+            continue
         if c["t1"] - c["t0"] < 34:
             probs.append(f"{label(c)} at {fmt(c['t0'])} is shorter than one frame")
         if c["s1"] - c["s0"] < 34:
@@ -459,7 +687,9 @@ def validate(tl, src_duration_ms=None, media_ms=None):
         dur = (media_ms or {}).get(c["media"], -1) if c.get("media") else src_duration_ms
         if dur == -1:
             probs.append(f"{label(c)} at {fmt(c['t0'])}: its imported clip is missing")
-        elif c["s0"] < 0 or (dur and c["s1"] > dur + 1):
+        elif c["s0"] < 0 or (dur and c["s1"] > dur + 40):
+            # 40 ms = one frame at 25 fps. Scene-edit rounding can sit 1–2 ms past ffprobe's duration
+            # (TGS ep32 last fade: 779.113 s vs 779.112 s) and that is not a real overshoot.
             probs.append(f"{label(c)} at {fmt(c['t0'])} points outside the source video")
         if c["t0"] < -1 or c["t1"] > tl["total_ms"] + 1:
             probs.append(f"{label(c)} runs outside the episode")
@@ -467,7 +697,10 @@ def validate(tl, src_duration_ms=None, media_ms=None):
         probs.append("V1 is hidden (the eye on V1): show it again before rendering")
     else:
         holes = tl.get("holes") or []
+        black_spans = [(c["t0"], c["t1"]) for c in tl["clips"] if c.get("black")]
         for g in gaps(tl):
+            if any(_overlap(g["t0"], g["t1"], a, b) > 0 for a, b in black_spans):
+                continue
             h = next((h for h in holes if _overlap(h["t0"], h["t1"], g["t0"], g["t1"]) > 0), None)
             why = f" (IT#{h['row']}: no footage was found for it)" if h else ""
             probs.append(f"gap (black screen) at {fmt(g['t0'])}–{fmt(g['t1'])}{why}: fill it with a clip")
@@ -480,17 +713,23 @@ def to_manifest(tl, work, version):
     segs = []
     flat = flatten(tl)
     for k, c in enumerate(flat):                       # what plays: V2 over V1 (a hair-thin gap goes to the clip before)
+        if c.get("black"):
+            segs.append(dict(kind="clip", black=True, it_idx=-1,
+                             it_start_ms=round(c["t0"], 3), it_end_ms=round(c["t1"], 3),
+                             us_start_ms=0, us_end_ms=0, it_text="", us_text="", stretch_factor=0,
+                             orig=[c["t0"], c["t1"], 0, 0], note="story beat: no source in this video"))
+            continue
         if c.get("gap"):
             continue
-        if k + 1 < len(flat) and flat[k + 1].get("gap") and flat[k + 1]["t1"] - flat[k + 1]["t0"] < 34:
+        if k + 1 < len(flat) and flat[k + 1].get("gap") and flat[k + 1]["t1"] - flat[k + 1]["t0"] < HAIRLINE_MS:
             g = flat[k + 1]; c = dict(c, t1=g["t1"], s1=c["s1"] + (g["t1"] - c["t1"]) * (c["s1"] - c["s0"]) / max(c["t1"] - c["t0"], 1))
         slot = c["t1"] - c["t0"]; src = c["s1"] - c["s0"]
         segs.append(dict(kind="clip", it_idx=c.get("row"), it_start_ms=round(c["t0"], 3), it_end_ms=round(c["t1"], 3),
                          us_start_ms=round(c["s0"], 3), us_end_ms=round(c["s1"], 3), it_text=c.get("dub_text", ""),
                          us_text=c.get("src_text", ""), stretch_factor=round(slot / max(src, 1), 3),
                          note=c.get("note") or ""))
-        for k2 in ("broll", "zoom"):                     # the scene edit's marks: transitions plan + the render's zoom
-            if c.get(k2):
+        for k2 in ("broll", "zoom", "pan_x", "pan_y"):   # scene edit zoom + inspector Motion (pan 0 is a real value)
+            if c.get(k2) is not None and c.get(k2) is not False:
                 segs[-1][k2] = c[k2]
         if c.get("media"):                              # an imported clip: the pipeline renders it from its own file
             from . import imports
@@ -634,10 +873,15 @@ def dub_preview(work, audio, log=None):
         if r.returncode:
             tmp.unlink(missing_ok=True)
             raise RuntimeError("dub preview copy failed: " + r.stderr[-300:])
-        tmp.replace(out); key.write_text(json.dumps(want))
+        tmp.replace(out); record_dub_preview(work, str(audio), st.st_size, st.st_mtime)
         if log:
             log(f"dub preview copy: {out.name}")
         return out
+
+
+def record_dub_preview(work, src, size=None, mtime=None):
+    """Remember which audio the preview was made from. Size/mtime may come from R2 when the file is not here."""
+    (Path(work) / "dub_preview.json").write_text(json.dumps({"src": src, "size": size, "mtime": mtime}))
 
 
 def proxy_path(work):
@@ -645,12 +889,78 @@ def proxy_path(work):
     return p if p.exists() else None
 
 
-def proxy_state(work):
-    if proxy_path(work):
-        return dict(ready=True, progress=1.0)
+def clear_thumb_fails(work):
+    """Drop remembered filmstrip misses so they are cut again after the 540p copy is replaced."""
+    d = Path(work) / "thumbs"
+    if not d.is_dir():
+        return
+    for p in d.glob("*.fail"):
+        p.unlink(missing_ok=True)
+
+
+def _probe_duration_s(path):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, timeout=20)
+        return float(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+    except (ValueError, subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _last_video_s(path):
+    """Last video packet time. Format duration can still say 9:48 when the packets stop at 7:30 (TAB EP22)."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, timeout=45)
+        last = None
+        for line in r.stdout.splitlines():
+            line = line.strip().split(",")[-1]
+            if not line:
+                continue
+            try:
+                last = float(line)
+            except ValueError:
+                continue
+        return last
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def proxy_covers(work, duration_s=None):
+    """True when the 540p copy reaches the end of the source (TAB EP22/27 were truncated around 7 min)."""
+    p = proxy_path(work)
+    if not p:
+        return False
+    if not duration_s or duration_s < 2:
+        return True
+    meta = Path(work) / "proxy_ok.json"
+    rec = {"size": p.stat().st_size, "mtime": int(p.stat().st_mtime), "need": round(float(duration_s), 1), "v": 2}
+    try:
+        old = json.loads(meta.read_text()) if meta.exists() else None
+        if old and old.get("v") == 2 and old.get("size") == rec["size"] and old.get("mtime") == rec["mtime"] and old.get("need") == rec["need"]:
+            return bool(old.get("ok"))
+    except (ValueError, OSError):
+        pass
+    last = _last_video_s(p)
+    ok = bool(last is not None and last >= float(duration_s) - 1.5)
+    rec["ok"] = ok
+    try:
+        meta.write_text(json.dumps(rec))
+    except OSError:
+        pass
+    return ok
+
+
+def proxy_state(work, duration_s=None):
     j = _proxy_jobs.get(str(Path(work)))
-    return dict(ready=False, running=bool(j and j.get("running")), progress=(j or {}).get("progress", 0.0),
-                error=(j or {}).get("error"))
+    running = bool(j and j.get("running"))
+    p = proxy_path(work)
+    rev = p.stat().st_size if p else 0
+    if p and proxy_covers(work, duration_s):
+        return dict(ready=True, progress=1.0, running=running, rev=rev)
+    return dict(ready=False, running=running, progress=(j or {}).get("progress", 0.0),
+                error=(j or {}).get("error"), rev=rev)
 
 
 def make_proxy(work, video, duration_s=None, on_progress=None, log=None):
@@ -660,11 +970,17 @@ def make_proxy(work, video, duration_s=None, on_progress=None, log=None):
     with _proxy_lock:
         st = _proxy_jobs.setdefault(key, dict(running=False, progress=0.0, lock=threading.Lock()))
     with st["lock"]:
-        if out.exists():
+        if out.exists() and proxy_covers(work, duration_s):
             return out
+        if out.exists():
+            out.unlink()
+            (w / "proxy_ok.json").unlink(missing_ok=True)
+            clear_thumb_fails(work)
         st.update(running=True, progress=0.0, error=None)
         tmp = w / (PROXY + ".part.mp4")
-        cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-map", "0:v:0", "-map", "0:a:0?",
+        cmd = ["ffmpeg", "-v", "error", "-y", "-fflags", "+genpts+igndts+discardcorrupt",
+               "-err_detect", "ignore_err", "-analyzeduration", "100M", "-probesize", "100M",
+               "-i", str(video), "-map", "0:v:0", "-map", "0:a:0?",
                "-vf", "scale=-2:'min(540,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
                "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*0.5)", "-c:a", "aac", "-b:a", "96k",
                "-ac", "2", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(tmp)]
@@ -691,15 +1007,26 @@ def make_proxy(work, video, duration_s=None, on_progress=None, log=None):
             st["running"] = False
 
 
-def make_proxy_bg(work, video, duration_s=None):
+def make_proxy_bg(work, video, duration_s=None, after=None, replace=False):
     """Start the proxy in a background thread (episodes processed before the proxy step existed)."""
-    if proxy_path(work) or (_proxy_jobs.get(str(Path(work))) or {}).get("running"):
+    if (not replace and proxy_path(work) and proxy_covers(work, duration_s)) or (_proxy_jobs.get(str(Path(work))) or {}).get("running"):
         return
     def go():
+        key = str(Path(work))
         try:
+            if replace:
+                p = proxy_path(work)
+                if p:
+                    p.unlink()
+                (Path(work) / "proxy_ok.json").unlink(missing_ok=True)
+                clear_thumb_fails(work)
             make_proxy(work, video, duration_s)
-        except Exception:
-            pass
+            if after:
+                after()
+        except Exception as ex:
+            st = _proxy_jobs.get(key)
+            if st is not None:
+                st["error"] = str(ex)
     threading.Thread(target=go, daemon=True).start()
 
 
@@ -729,19 +1056,63 @@ def waveform(work, audio, per_s=50):
 
 
 _thumb_sem = threading.Semaphore(4)
+THUMB_SLOTS = 4
 
 
-def thumb(work, video, ms, height=120):
-    """One small frame of the source video at `ms` (rounded to 0.1 s), cached as a jpg."""
+class ThumbBusy(Exception):
+    """ffmpeg slots are full; the editor should retry (HTTP 429). Cached jpgs never hit this."""
+
+
+def thumb(work, video, ms, height=120, wait=True):
+    """One small frame of the source video at `ms` (rounded to 0.1 s), cached as a jpg.
+
+    Only a real local file is used. A signed URL / missing file used to launch ffmpeg on every
+    filmstrip tile (TAB EP22: hundreds of 404s, then the website 502'd). A failed tile is
+    remembered so the next request does not run ffmpeg again."""
     ms = int(round(ms / 100.0) * 100)
-    d = Path(work) / "thumbs"; d.mkdir(exist_ok=True)
+    d = Path(work) / "thumbs"
+    d.mkdir(parents=True, exist_ok=True)
     p = d / f"{ms:08d}_{height}.jpg"
-    if not p.exists():
-        with _thumb_sem:
-            if not p.exists():
-                tmp = p.with_suffix(".part.jpg")
-                subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{ms / 1000:.3f}", "-i", video, "-frames:v", "1",
-                                "-vf", f"scale=-2:{height}", "-q:v", "5", str(tmp)], capture_output=True)
-                if tmp.exists():
-                    tmp.replace(p)
-    return p if p.exists() else None
+    if p.exists():
+        return p
+    fail = d / f"{ms:08d}_{height}.fail"
+    if fail.exists():
+        # TAB EP22: a truncated copy wrote these, then the full 540p file was on disk and
+        # R2, but the remembered miss kept the timeline blank. Retry once the miss is stale.
+        try:
+            age = time.time() - fail.stat().st_mtime
+        except OSError:
+            age = 1e9
+        if age < 90:
+            return None
+        fail.unlink(missing_ok=True)
+    src = Path(str(video)) if video and not str(video).startswith(("http://", "https://")) else None
+    if not src or not src.is_file():
+        fail.write_text("no local video")
+        return None
+    if not _thumb_sem.acquire(blocking=wait):
+        raise ThumbBusy()
+    try:
+        if p.exists():
+            return p
+        if fail.exists():
+            return None
+        tmp = p.with_suffix(".part.jpg")
+        try:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{ms / 1000:.3f}", "-i", str(src),
+                                "-frames:v", "1", "-vf", f"scale=-2:{height}", "-q:v", "5", str(tmp)],
+                               capture_output=True, timeout=8)
+        except subprocess.TimeoutExpired:
+            tmp.unlink(missing_ok=True)
+            fail.write_text("timeout")
+            return None
+        if tmp.exists() and r.returncode == 0:
+            tmp.replace(p)
+            return p
+        tmp.unlink(missing_ok=True)
+        if r.returncode != 0 and b"No space left" in (r.stderr or b""):
+            raise OSError(28, "No space left on device")
+        fail.write_text((r.stderr or b"")[-200:].decode("utf-8", "replace"))
+        return None
+    finally:
+        _thumb_sem.release()

@@ -1,5 +1,5 @@
 """API pieces the screens use (milestone 1.4): own output folder, rows for Check matching, final check, the UI."""
-import time
+import json, time
 from pathlib import Path
 from conftest import wait_for, press_render
 from test_m1 import make_show
@@ -39,3 +39,21 @@ def test_output_folder_rows_and_final_check(env):
 def test_spa_head_and_reveal_missing(env):
     c = env["client"]
     assert c.post("/api/reveal", json={"path": "/no/such/file"}).status_code == 404
+
+
+def test_check_matching_reloads_prep_from_the_cloud_after_cleanup(env, monkeypatch):
+    """God Seed 34a: cleanup wiped this box's prep.json; Check matching said matching never ran."""
+    c = env["client"]; s = make_show(c, env["show"])
+    e = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 17}).json()
+    prep = {"dub": [{"text": "Ciao", "start_ms": 0, "end_ms": 1000}],
+            "src": [{"text": "Hi", "start_ms": 0, "end_ms": 1000}],
+            "auto": {"0": {"src": 0, "score": 0.9, "kind": "exact"}}}
+    def fake(show, ep, **kw):
+        w = Path(ep["work_dir"]); w.mkdir(parents=True, exist_ok=True)
+        (w / "prep.json").write_text(json.dumps(prep))
+        return 1
+    monkeypatch.setattr("dubstudio.main.storage.fetch_work_files", fake)
+    st = c.get(f"/api/episodes/{e['id']}/decisions").json()
+    assert st["ready"] is True
+    rows = c.get(f"/api/episodes/{e['id']}/rows").json()
+    assert rows["dub"][0]["text"] == "Ciao"

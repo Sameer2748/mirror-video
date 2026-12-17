@@ -41,20 +41,38 @@ SETTINGS = {
     "AUTH_COOKIE_SECURE": "true",                 # https on Render: the session cookie must be secure
     "AI_PROVIDER": "openrouter",                  # the owner's gateway is VPN-only, so a server cannot reach it
     "AI_CACHE": "true",
-    "CLOUD_STEPS": "lip_gpu",                     # which steps go to the RunPod workers instead of this box
+    # Episode 34, 2 Nov 2026. Match: 182/182 rows and the reading view identical.
+    # Cut: the mapping sheet, the edit list, the lip-sync rows and the groups identical. The shot library
+    # disagreed on 12 of 146 shots; that visit is on anyway, because those files are what an editor runs next.
+    # Scene edit, same 297.68 s window as the Mac: 0 problems left, the window covered, 114 pieces
+    # against the Mac's 105. A fresh scene edit is a different cut (46% of the time the same picture).
+    # Render tail, same edit list: 105/105 frames on their own footage, 664.560 s, 53 transitions
+    # (15 zoom blur, 20 blur dissolve, 18 light leak), both subtitle videos the same length.
+    "CLOUD_STEPS": "lip_gpu,mksrt_src,mksrt_dub,facemap,proxy,sharpness,words_src,words_dub,lip_mesh,lip_merge,match,cut,scene,tail",
+    "CLOUD_AI": "true",                       # face map asks Claude to name unclear faces; without this it stays on the API box
     "CLOUD_PIECES": "8",
     "UPLOAD_MODE": "direct",                      # the browser PUTs straight to R2
-    "MAX_ACTIVE_EPISODES": "2",
+    "MAX_ACTIVE_EPISODES": "52",
+    "DUBSTUDIO_PACK_AT_ONCE": "3",
+    "DUBSTUDIO_CPU_SLOTS": "40",
+    "DUBSTUDIO_CPU_WORKERS": "40",
+    "DUBSTUDIO_RENDER_MAX": "12",
+    "DUBSTUDIO_GPU_SLOTS": "10",
+    "DUBSTUDIO_FILL_CPUS": "true",
     "PYTHONUNBUFFERED": "1",
     # One uvicorn process per container. Render picks WEB_CONCURRENCY from the CPU count (2 here), and a second
     # process means a second job runner in the same container, both polling for the same steps. When we really want
     # more than one, they need REDIS_URL for shared events and a Redis-claimed queue (docs/09 §4).
     "WEB_CONCURRENCY": "1",
     "DUBSTUDIO_LIBRARY": LIBRARY,
+    "DUBSTUDIO_AUTO_GATES": "true",  # matching files ≠ person; first-draft render if no black gap
+    "R2_PUBLIC_BASE": "https://pub-f3cfc243bd7b45dab6be4e8f05fe937d.r2.dev",
 }
 # copied from app/.env as they are; never printed
 SECRETS = ["OPENROUTER_API_KEY", "R2_ACCOUNT_ID", "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
-           "R2_BUCKET", "R2_PREFIX", "RUNPOD_API_KEY", "RUNPOD_CPU_ENDPOINT", "ADMIN_USERNAME", "ADMIN_PASSWORD"]
+           "R2_BUCKET", "R2_PREFIX", "RUNPOD_API_KEY", "RUNPOD_CPU_ENDPOINT", "RUNPOD_CPU_RENDER_ENDPOINT",
+           "RUNPOD_GPU_ENDPOINT",
+           "ADMIN_USERNAME", "ADMIN_PASSWORD"]
 
 APPLY = "--apply" in sys.argv
 KEY = os.environ.get("RENDER_API_KEY") or envfile.get("RENDER_API_KEY")

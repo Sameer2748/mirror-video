@@ -1,7 +1,7 @@
 // Settings: the AI gateway (Claude for matching and translation), paths and performance, and a health check of
 // everything Dub Studio needs on this Mac. The AI key is written to app/.env and never shown again.
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isManas, User } from "../api";
 import { ErrorBox, fmtSize } from "../ui";
 
 type Storage = {
@@ -17,6 +17,39 @@ type S = {
   storage: Storage;
   accounts: { required: boolean; ttl_seconds: number; me: any; users: number };
 };
+function ProcessingSettings() {
+  const [paused, setPaused] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const load = () => api.get<{ hour_cap?: { paused?: boolean; message?: string | null } }>("/api/ai/status")
+    .then((s) => { setPaused(!!s.hour_cap?.paused); setMsg(s.hour_cap?.paused ? (s.hour_cap.message || null) : null); })
+    .catch(() => {});
+  useEffect(() => { load(); }, []);
+  async function setOn(next: boolean) {
+    setBusy(true);
+    try {
+      const r = await api.post<{ paused: boolean; message?: string | null }>("/api/queue/pause", { paused: next });
+      setPaused(!!r.paused);
+      setMsg(r.paused ? (r.message || null) : null);
+    } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
+  }
+  return (
+    <>
+      <h3>Processing queue</h3>
+      <div className="muted small-text" style={{ marginBottom: 10 }}>
+        Turn this off when OpenRouter credits are low. People can still add shows and episodes from a sheet; those wait in the queue until Sameer turns processing on. Jobs are parked, not failed.
+      </div>
+      <div className="panel">
+        {paused ? <div className="error">{msg || "Processing is off."}</div> : <div className="ok-box">Processing is on.</div>}
+        <div className="row" style={{ gap: 8, marginTop: 12 }}>
+          <button className="primary" disabled={!!busy || paused === false} onClick={() => setOn(false)}>Turn processing on</button>
+          <button disabled={!!busy || paused === true} onClick={() => setOn(true)}>Turn processing off</button>
+        </div>
+      </div>
+    </>
+  );
+}
+
 const APP_FIELDS: [string, string, string][] = [
   ["tools_dir", "Pipeline folder (adaptation-tool)", "the folder with scripts/dubstitch.py"],
   ["pipeline_python", "Pipeline Python", "app/pipeline_env/bin/python (made by scripts/setup_pipeline.sh)"],
@@ -25,11 +58,12 @@ const APP_FIELDS: [string, string, string][] = [
   ["library", "Library (database + work files)", "app/library"],
   ["font", "Subtitle font file", "Poppins-Bold.ttf"],
   ["cpu_slots", "Heavy steps at the same time", "2 (raise on a big Mac, lower if it gets hot)"],
+  ["gpu_slots", "GPU steps at the same time (face map, lip scan; one rented GPU each)", "1 (raise up to the number of idle GPU workers)"],
   ["step_max_seconds", "Max seconds per step run (0 = no limit)", "0"],
   ["port", "Port", "8765"],
 ];
 
-export default function Settings() {
+export default function Settings({ me }: { me?: User | null }) {
   const [s, setS] = useState<S | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [ai, setAi] = useState({ base: "", email: "", key: "", model: "", model_fast: "" });
@@ -87,7 +121,7 @@ export default function Settings() {
     } catch (e: any) { say(e.message, true); } finally { setBusy(""); }
   }
   async function restart() {
-    if (!confirm("Restart Dub Studio now? Nothing is lost; the page reconnects in a few seconds.")) return;
+    if (!confirm("Restart Mirror Video now? Nothing is lost; the page reconnects in a few seconds.")) return;
     try { await api.post("/api/restart"); say("Restarting…"); setTimeout(() => location.reload(), 4000); } catch (e: any) { say(e.message, true); }
   }
 
@@ -98,8 +132,10 @@ export default function Settings() {
       <h1>Settings</h1>
       {msg && <div className={msg.err ? "error" : "ok-box"}>{msg.text}</div>}
 
+      {isManas(me) && <ProcessingSettings />}
+
       <h3>Health</h3>
-      <div className={bad.length ? "warn" : "ok-box"}>{bad.length ? `${bad.length} thing${bad.length > 1 ? "s" : ""} to look at` : "Everything Dub Studio needs is in place."}</div>
+      <div className={bad.length ? "warn" : "ok-box"}>{bad.length ? `${bad.length} thing${bad.length > 1 ? "s" : ""} to look at` : "Everything Mirror Video needs is in place."}</div>
       <table className="table"><tbody>
         {s.health.map((h) => <tr key={h.name}><td style={{ width: 24 }}>{h.ok ? <span className="good">✓</span> : <span className="bad">✗</span>}</td><td><b>{h.name}</b></td><td className="muted small-text">{h.detail}</td></tr>)}
       </tbody></table>
@@ -121,7 +157,7 @@ export default function Settings() {
           <span className="muted small-text">{s.ai.key_set ? "Key saved in app/.env (never shown)." : "No key saved."}</span>
         </div>
         {test && (test.ok
-          ? <div className="ok-box small-text">✓ Connected. Spent ${Number(test.spend || 0).toFixed(2)}{test.max_budget ? ` of $${test.max_budget}` : ""}. Models: {(test.models || []).join(", ")}</div>
+          ? <div className="ok-box small-text">✓ Connected. This key ${Number(test.spend || 0).toFixed(2)} all time{test.credits_left != null ? ` · $${Number(test.credits_left).toFixed(2)} of $${Number(test.credits_total || 0).toFixed(0)} credits left` : test.max_budget ? ` of $${test.max_budget}` : ""}. Models: {(test.models || []).join(", ")}</div>
           : <div className="error small-text">Not connected: {test.error}</div>)}
       </div>
 
@@ -179,14 +215,14 @@ export default function Settings() {
       </div>
 
       <h3>Paths and performance</h3>
-      <div className="muted small-text" style={{ marginBottom: 10 }}>Saved in app/config.json. Used after a restart{s.supervised ? "" : " (stop Dub Studio and start it again)"}.{s.app.from_env.length ? ` Set by the environment (wins over this page): ${s.app.from_env.join(", ")}.` : ""}</div>
+      <div className="muted small-text" style={{ marginBottom: 10 }}>Saved in app/config.json. Used after a restart{s.supervised ? "" : " (stop Mirror Video and start it again)"}.{s.app.from_env.length ? ` Set by the environment (wins over this page): ${s.app.from_env.join(", ")}.` : ""}</div>
       <div className="panel">
         <div className="kv" style={{ gridTemplateColumns: "1fr" }}>
           {APP_FIELDS.map(([k, label, hint]) => <label key={k}>{label}<input value={appV[k] ?? ""} placeholder={hint} onChange={(e) => setAppV({ ...appV, [k]: e.target.value })} /></label>)}
         </div>
         <div className="row" style={{ gap: 8, marginTop: 12 }}>
           <button className="primary" disabled={!!busy} onClick={saveApp}>Save</button>
-          {s.supervised && <button onClick={restart}>Restart Dub Studio</button>}
+          {s.supervised && <button onClick={restart}>Restart Mirror Video</button>}
         </div>
       </div>
     </div>

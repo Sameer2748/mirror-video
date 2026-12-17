@@ -3,9 +3,16 @@ import json,sys
 W=sys.argv[1]; spec=sys.argv[2]
 p=json.load(open(W+'/prep.json')); dub=p['dub']; src=p['src']
 D={"groups":[],"assign":{},"confirm":{},"repeat":{},"gap":{},"unused_notes":{}}
+def _cjk(s):
+    return any('\u3040'<=c<='\u30ff' or '\u3400'<=c<='\u9fff' or '\uac00'<=c<='\ud7af' or '\u0900'<=c<='\u097f' for c in s)
+def _in(kw,t):
+    if kw.lower() in t.lower():
+        return True
+    # Whisper/spec first-words insert spaces between kana; the sentence text does not (HIH-JP-US EP1).
+    return _cjk(kw+t) and ''.join(kw.split()).lower() in ''.join(t.split()).lower()
 def chk(lst,i,kw,lab):
     t=lst[i]['text']
-    assert kw.lower() in t.lower(), f"{lab}{i} '{t}' lacks '{kw}'"
+    assert _in(kw,t), f"{lab}{i} '{t}' lacks '{kw}'"
     return t[:30].strip()
 def s0(s): return s[0] if isinstance(s,list) else s
 def G(members,s,skw,why):

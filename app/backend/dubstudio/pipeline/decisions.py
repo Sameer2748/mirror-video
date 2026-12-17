@@ -1,7 +1,67 @@
 """Step 2 inputs without the editor UI (milestone 1): import a decisions.json or a spec.py (the skill's mkdec
 format), or accept the automatic matches (Case A rows confirmed, unmatched rows marked as gaps)."""
-import json
+import json, re
 from pathlib import Path
+
+# One dub row may cover a short merged beat (two source lines, maybe one unused of the same beat).
+# HIH-JP-US EP1: AI full-read assigned S0–S9 to D0; overlap-gap then dropped the rest of the episode.
+MAX_SRC_SPAN = 3
+# Not-found rows stay gaps for the editor (review), they do not park Check matching.
+MAX_GAP_SHARE = 0.35
+
+
+def src_lo_hi(s):
+    """Inclusive first/last source index, or (None, None)."""
+    if isinstance(s, int):
+        return s, s
+    if isinstance(s, (list, tuple)) and len(s) >= 2:
+        try:
+            a, b = int(s[0]), int(s[-1])
+        except (TypeError, ValueError):
+            return None, None
+        return (a, b) if a <= b else (b, a)
+    return None, None
+
+
+def clip_src_span(s, max_span=MAX_SRC_SPAN):
+    """Keep a source span to at most max_span lines (HIH D18 S134–S160)."""
+    a, b = src_lo_hi(s)
+    if a is None:
+        return s
+    if b - a + 1 > max_span:
+        b = a + max_span - 1
+    return a if a == b else [a, b]
+
+
+def full_read_too_far(cur, new_src, max_jump=3):
+    """True when a full-read assign jumps more than max_jump source lines from the current match."""
+    if not cur:
+        return False
+    n0, n1 = src_lo_hi(clip_src_span(new_src))
+    if n0 is None:
+        return False
+    c0, c1 = cur[0], cur[1]
+    return n0 > c1 + max_jump or n1 < c0 - max_jump
+
+
+def gap_counts(work):
+    w = Path(work)
+    if not (w / "prep.json").is_file() or not (w / "decisions.json").is_file():
+        return 0, 0
+    p = json.loads((w / "prep.json").read_text())
+    D = json.loads((w / "decisions.json").read_text())
+    n = len(p.get("dub") or [])
+    g = len(D.get("gap") or {})
+    return g, n
+
+
+def too_many_gaps(work, max_frac=MAX_GAP_SHARE):
+    """Do not stop the run here.
+
+    Missing-source half (Make the matching part): keep going and render that slice; the rest stays black.
+    Rows not found in the middle: keep going, leave gaps, editor fills them, then Render.
+    """
+    return False
 
 
 def flagged_rows(work):
@@ -9,7 +69,7 @@ def flagged_rows(work):
     p = json.loads((Path(work) / "prep.json").read_text())
     auto = {int(k): v for k, v in p["auto"].items()}
     unmatched = [i for i in range(len(p["dub"])) if i not in auto]
-    case_a = [i for i, v in auto.items() if v.get("kind") == "Case A reuse"]
+    case_a = [i for i, v in auto.items() if "Case A" in str(v.get("kind") or "")]
     return p, unmatched, sorted(case_a)
 
 
@@ -19,8 +79,43 @@ def accept_auto(work):
                                                  for i in case_a},
          "repeat": {}, "gap": {str(i): "no automatic match (accepted automatically in Dub Studio)" for i in unmatched},
          "unused_notes": {}}
+    from .story_beat import stamp_story_gaps
+    stamp_story_gaps(work, d)
     (Path(work) / "decisions.json").write_text(json.dumps(d, indent=1, ensure_ascii=False))
+    resolve_overlaps(work)
     return {"confirmed": len(case_a), "gaps": len(unmatched)}
+
+
+def cover_flagged(work):
+    """Put leftover Case A rows in confirm and leftover unmatched rows in gap. Keep existing groups/assigns.
+
+    AI matching only rewrites flagged rows and can miss a few (HIH-JP-US EP1 DUB#170/178/193).
+    `accept_auto` would wipe those groups; this only fills what `sheet` still refuses."""
+    w = Path(work)
+    if not (w / "prep.json").is_file():
+        return []
+    empty = {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}
+    if not (w / "decisions.json").is_file():
+        (w / "decisions.json").write_text(json.dumps(empty, indent=1, ensure_ascii=False))
+    miss = missing(w)
+    if not miss:
+        return []
+    p, unmatched, case_a = flagged_rows(w)
+    D = json.loads((w / "decisions.json").read_text())
+    unmatched_set = set(unmatched)
+    case_a_set = set(case_a)
+    for i in miss:
+        if i in case_a_set:
+            D.setdefault("confirm", {})[str(i)] = (
+                "accepted automatically in Dub Studio (not read by meaning)")
+        elif i in unmatched_set:
+            D.setdefault("gap", {})[str(i)] = (
+                "no automatic match (accepted automatically in Dub Studio)")
+    from .story_beat import stamp_story_gaps
+    stamp_story_gaps(w, D)
+    spec = to_spec(p, D, "# Step 2 decisions (flagged leftovers covered)")
+    from_spec(w, spec)
+    return miss
 
 
 def from_spec(work, spec_text):
@@ -30,15 +125,17 @@ def from_spec(work, spec_text):
 
     def chk(lst, i, kw, lab):
         t = lst[i]["text"]
-        if kw.lower() not in t.lower():
+        if not keyword_in_row(kw, t):
             raise ValueError(f"{lab}{i} '{t}' lacks '{kw}'")
         return t[:30].strip()
 
     s0 = lambda s: s[0] if isinstance(s, list) else s
     def G(members, s, skw, why):
+        s = clip_src_span(s)
         D["groups"].append({"members": [m for m, _ in members], "dub_prefixes": [chk(dub, m, k, "DUB#") for m, k in members],
                             "src": s, "src_prefix": chk(src, s0(s), skw, "SRC#"), "reason": why})
     def A(i, kw, s, skw, why):
+        s = clip_src_span(s)
         D["assign"][str(i)] = {"dub_prefix": chk(dub, i, kw, "DUB#"), "src": s, "src_prefix": chk(src, s0(s), skw, "SRC#"),
                                "reason": why}
     def C(i, why): D["confirm"][str(i)] = why
@@ -63,27 +160,9 @@ def missing(work):
     return sorted(i for i in unmatched + case_a if i not in done)
 
 
-def check_spec(work, spec_text, python, scripts, labels, timeout=180):
-    """Dry run: the spec's decisions go through the pipeline's own `sheet` integrity check in a scratch copy of the
-    work folder (top-level .json/.srt files only; nothing in the real work folder changes).
-    -> {"ok": bool, "problems": [str], "overlaps": [[row, row, ms]], "counts": {...}, "log": [str]}"""
-    import ast, re, shutil, subprocess, tempfile
-    w = Path(work)
-    with tempfile.TemporaryDirectory(prefix="dubstudio_check_") as tmp:
-        t = Path(tmp)
-        for f in w.iterdir():
-            if f.is_file() and f.suffix in (".json", ".srt"):
-                shutil.copy2(f, t / f.name)
-        for f in ("decisions.json", "spec.py"):
-            (t / f).unlink(missing_ok=True)
-        try:
-            counts = from_spec(t, spec_text)
-        except Exception as ex:
-            return {"ok": False, "problems": [f"the decisions file does not read: {ex}"], "overlaps": [], "counts": {}, "log": []}
-        p = subprocess.run([str(python), str(Path(scripts) / "dubstitch.py"), "sheet", "--work", str(t), "--out",
-                            str(t / "check.xlsx"), "--labels", labels], capture_output=True, text=True, timeout=timeout,
-                           cwd=str(scripts))
-        out = (p.stdout + "\n" + p.stderr).splitlines()
+def _parse_sheet_log(out, returncode, counts):
+    """The lines `dubstitch.py sheet` prints. The same reading on this machine and on a rented one."""
+    import ast, re
     overlaps, problems = [], []
     for ln in out:
         m = re.search(r"row pairs sharing footage.*?:\s*(\[.*\])", ln)
@@ -94,16 +173,136 @@ def check_spec(work, spec_text, python, scripts, labels, timeout=180):
                 pass
         if re.match(r"\s+DUB#\d+", ln) or "integrity check failed" in ln or "0ms rows: [" in ln and ln.strip() != "0ms rows: []":
             problems.append(ln.strip())
-    if p.returncode != 0 and not problems and not overlaps:
-        problems.append((out[-1] if out else f"sheet exit code {p.returncode}").strip())
+    if returncode != 0 and not problems and not overlaps:
+        problems.append((out[-1] if out else f"sheet exit code {returncode}").strip())
     for a, b, ms in overlaps:
         problems.append(f"rows {a} and {b} show the same source footage ({ms} ms overlap)")
-    return {"ok": p.returncode == 0, "problems": problems, "overlaps": overlaps, "counts": counts, "log": out[-30:]}
+    return {"ok": returncode == 0 and not problems, "problems": problems, "overlaps": overlaps,
+            "counts": counts, "log": out[-30:]}
+
+
+def _scratch_for_check(work, spec_text):
+    """A copy of the matching files with this spec applied. The real episode folder is not written.
+    -> (scratch, counts) or (None, error result)."""
+    import shutil, tempfile
+    w = Path(work)
+    tmp = Path(tempfile.mkdtemp(prefix="dubstudio_check_"))
+    try:
+        prep = w / "prep.json"
+        if prep.is_file():
+            shutil.copy2(prep, tmp / "prep.json")
+        try:
+            counts = from_spec(tmp, spec_text)
+        except Exception as ex:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None, {"ok": False, "problems": [f"the decisions file does not read: {ex}"],
+                          "overlaps": [], "counts": {}, "log": []}
+        (tmp / "config.json").write_text(json.dumps({"labels": ""}), encoding="utf-8")
+        (tmp / "out").mkdir()
+        return tmp, counts
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _check_on_worker(work, spec_text, labels, counts_and_scratch=None, database=None, show=None, episode=None):
+    """`dubstitch.py sheet` on a rented machine. The website has no pipeline scripts, so Claude's decisions
+    were refused here and the 42 rows waited for a person."""
+    import shutil
+    from .. import cloud
+    from ..config import cfg
+    scratch, counts = counts_and_scratch if counts_and_scratch else _scratch_for_check(work, spec_text)
+    if scratch is None:
+        return counts
+    try:
+        if episode is None:
+            from ..main import db as get_db
+            database = get_db()
+            ep = database.one("SELECT * FROM episodes WHERE work_dir=?", (str(Path(work)),))
+            if not ep:
+                return {"ok": False, "problems": ["this episode is not in the library, so the check cannot be sent"],
+                        "overlaps": [], "counts": counts, "log": []}
+            show = database.one("SELECT * FROM shows WHERE id=?", (ep["show_id"],))
+        ep = dict(episode or ep)
+        ep["work_dir"] = str(scratch)
+        ep["output_dir"] = str(scratch / "out")
+        holder = scratch / "_sheet_check.py"
+        holder.write_text(
+            "import subprocess, sys\n"
+            "p = subprocess.run(sys.argv[1:], capture_output=True, text=True)\n"
+            "sys.stdout.write((p.stdout or '') + (p.stderr or ''))\n"
+            "print('SHEET_RC', p.returncode)\n",
+            encoding="utf-8")
+        res = cloud.run_command(
+            database, show, ep, "decision_check",
+            [str(cfg.pipeline_python), str(holder), str(cfg.pipeline_python), str(cfg.scripts / "dubstitch.py"),
+             "sheet", "--work", str(scratch), "--out", str(scratch / "check.xlsx"), "--labels", labels],
+            cfg, log=lambda m: None, timeout=600)
+        log = (res.get("log") or "").splitlines()
+    except Exception as ex:
+        return {"ok": False, "problems": [f"the check could not run: {ex}"], "overlaps": [], "counts": counts, "log": []}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    rc = 1
+    kept = []
+    for ln in log:
+        if ln.startswith("SHEET_RC "):
+            try:
+                rc = int(ln.split()[1])
+            except Exception:
+                rc = 1
+        else:
+            kept.append(ln)
+    return _parse_sheet_log(kept, rc, counts)
+
+
+def check_spec(work, spec_text, python, scripts, labels, timeout=180):
+    """Dry run: the spec's decisions go through the pipeline's own `sheet` integrity check in a scratch copy of the
+    work folder (top-level prep only; nothing in the real work folder changes).
+    On the website the pipeline scripts are not installed, so the same command runs on a rented machine.
+    -> {"ok": bool, "problems": [str], "overlaps": [[row, row, ms]], "counts": {...}, "log": [str]}"""
+    import subprocess
+    script = Path(scripts) / "dubstitch.py"
+    scratch, counts = _scratch_for_check(work, spec_text)
+    if scratch is None:
+        return counts
+    if not script.is_file():
+        return _check_on_worker(work, spec_text, labels, (scratch, counts))
+    try:
+        p = subprocess.run([str(python), str(script), "sheet", "--work", str(scratch), "--out",
+                            str(scratch / "check.xlsx"), "--labels", labels], capture_output=True, text=True,
+                           timeout=timeout, cwd=str(scripts))
+        out = (p.stdout + "\n" + p.stderr).splitlines()
+        return _parse_sheet_log(out, p.returncode, counts)
+    finally:
+        import shutil
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _is_cjk(text):
+    return any("\u3040" <= c <= "\u30ff" or "\u3400" <= c <= "\u9fff"
+               or "\uac00" <= c <= "\ud7af" or "\u0900" <= c <= "\u097f" for c in (text or ""))
+
+
+def keyword_in_row(kw, text):
+    """True when the spec keyword appears in the row. Latin is a substring; CJK also matches with spaces stripped.
+
+    HIH-JP-US EP1: spec had 'ゴ ー カ' (Whisper tokens) against 'ゴーカのウィルソン…'."""
+    kw, text = kw or "", text or ""
+    if kw.lower() in text.lower():
+        return True
+    if _is_cjk(kw) or _is_cjk(text):
+        return "".join(kw.split()).lower() in "".join(text.split()).lower()
+    return False
 
 
 def _kw(text, n=3):
-    w = text.split()
-    return " ".join(w[:n]) if w else text
+    t = text or ""
+    if _is_cjk(t):
+        compact = "".join(t.split())
+        return compact[:n] if compact else t
+    w = t.split()
+    return " ".join(w[:n]) if w else t
 
 
 def to_spec(p, D, header="# Step 2 decisions (Dub Studio)"):
@@ -196,6 +395,171 @@ def join_shared(work, spec_text, overlaps, max_span=3):
                            "reason": f"joined in Dub Studio: rows {lo}-{hi} share source footage. " + " | ".join(reasons)[:400]})
     D["groups"] = sorted(keep_groups + new_groups, key=lambda g: g["members"][0])
     return to_spec(p, D), [[g["members"][0], g["members"][-1]] for g in new_groups], left
+
+
+def _nrm(t):
+    return re.sub(r"\s+", " ", re.sub(r"[^\w ]", "", (t or "").lower())).strip()
+
+
+def _span_ms(p, D, i, seen=None):
+    """Source start/end ms this dub row would play, after decisions (and automatic matches).
+
+    Groups split the source window by dub duration, same as `dubstitch.py sheet`."""
+    seen = seen or set()
+    if i in seen:
+        return None
+    seen.add(i)
+    src = p.get("src") or []
+    dub = p.get("dub") or []
+    auto = p.get("auto") or {}
+
+    def window(a, b):
+        if a is None or b is None or a < 0 or b >= len(src):
+            return None
+        return int(src[a]["start_ms"]), int(src[b]["end_ms"])
+
+    span = lambda s: (s, s) if isinstance(s, int) else (int(s[0]), int(s[1]))
+    if str(i) in (D.get("gap") or {}):
+        return None
+    if str(i) in (D.get("repeat") or {}):
+        return _span_ms(p, D, int(D["repeat"][str(i)]), seen)
+    for g in D.get("groups") or []:
+        if i not in g["members"]:
+            continue
+        mem = g["members"]
+        a0, b0 = span(g["src"])
+        win = window(a0, b0)
+        if not win:
+            return None
+        durs = [max(1, int(dub[m]["end_ms"]) - int(dub[m]["start_ms"])) for m in mem]
+        tot = max(sum(durs), 1)
+        cur = float(win[0])
+        width = win[1] - win[0]
+        for m, du in zip(mem, durs):
+            s = cur
+            cur += width * du / tot
+            if m == i:
+                end = win[1] if m == mem[-1] else cur
+                return int(s), int(end)
+        return win
+    if str(i) in (D.get("assign") or {}):
+        a, b = span(D["assign"][str(i)]["src"])
+        return window(a, b)
+    if str(i) in auto and auto[str(i)].get("src") is not None:
+        a, b = span(auto[str(i)]["src"])
+        return window(a, b)
+    return None
+
+
+def overlap_pairs(work):
+    """Same test as `dubstitch.py sheet`: two dub rows playing overlapping source, outside documented repeats."""
+    w = Path(work)
+    p = json.loads((w / "prep.json").read_text())
+    D = json.loads((w / "decisions.json").read_text()) if (w / "decisions.json").is_file() else {
+        "groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}
+    wins = []
+    for i in range(len(p.get("dub") or [])):
+        wdw = _span_ms(p, D, i)
+        if wdw and wdw[1] > wdw[0]:
+            wins.append((i, wdw[0], wdw[1]))
+    allowed = {frozenset((int(a), int(b))) for a, b in (D.get("repeat") or {}).items()}
+    ov = []
+    for x in range(len(wins)):
+        for y in range(x + 1, len(wins)):
+            i, a0, a1 = wins[x]
+            j, b0, b1 = wins[y]
+            o = min(a1, b1) - max(a0, b0)
+            if o > 1 and frozenset((i, j)) not in allowed:
+                ov.append([i, j, o])
+    return ov
+
+
+def refresh_spec(work):
+    """Rebuild spec.py keywords from the current sentence texts.
+
+    After Japanese sentences_dub, prep.json has new rows but spec.py still has Whisper tokens
+    from the old split (HIH-JP-US EP1: DUB#1 is a birthday line, spec still said 孤 児 院)."""
+    w = Path(work)
+    p = json.loads((w / "prep.json").read_text())
+    if not (w / "decisions.json").is_file():
+        return ""
+    D = json.loads((w / "decisions.json").read_text())
+    nd, ns = len(p.get("dub") or []), len(p.get("src") or [])
+
+    def src_ok(s):
+        if isinstance(s, int):
+            return 0 <= s < ns
+        return isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) and 0 <= x < ns for x in s)
+
+    D["assign"] = {k: v for k, v in (D.get("assign") or {}).items()
+                   if k.isdigit() and 0 <= int(k) < nd and src_ok(v.get("src"))}
+    D["confirm"] = {k: v for k, v in (D.get("confirm") or {}).items() if k.isdigit() and 0 <= int(k) < nd}
+    D["gap"] = {k: v for k, v in (D.get("gap") or {}).items() if k.isdigit() and 0 <= int(k) < nd}
+    D["repeat"] = {k: v for k, v in (D.get("repeat") or {}).items()
+                   if k.isdigit() and 0 <= int(k) < nd and isinstance(v, int) and 0 <= v < nd}
+    groups = []
+    for g in D.get("groups") or []:
+        mem = [m for m in (g.get("members") or []) if isinstance(m, int) and 0 <= m < nd]
+        if len(mem) >= 2 and src_ok(g.get("src")):
+            groups.append(dict(g, members=mem))
+    D["groups"] = groups
+    spec = to_spec(p, D, "# Step 2 decisions (keywords from current sentences)")
+    (w / "spec.py").write_text(spec)
+    return spec
+
+
+def resolve_overlaps(work, spec=None, max_span=3):
+    """Join neighbouring shared-footage rows; far pairs become documented dub repeats so sheet can run.
+
+    AI matching only rewrites flagged rows. Automatic DP matches can still overlap (GODSEEDDEUS 114/118)."""
+    w = Path(work)
+    p = json.loads((w / "prep.json").read_text())
+    if spec is None:
+        spec = refresh_spec(w) if (w / "decisions.json").is_file() else ""
+        if not spec:
+            return "", [], []
+    from_spec(w, spec)
+    joined, repeats = [], []
+    for _ in range(20):
+        ov = overlap_pairs(w)
+        if not ov:
+            break
+        near = [x for x in ov if abs(x[1] - x[0]) <= max_span]
+        far = [x for x in ov if abs(x[1] - x[0]) > max_span]
+        if near:
+            spec, jn, _ = join_shared(w, spec, near, max_span=max_span)
+            joined.extend(jn)
+            from_spec(w, spec)
+            continue
+        D = json.loads((w / "decisions.json").read_text())
+        added = False
+        for a, b, _ms in far:
+            later, earlier = max(a, b), min(a, b)
+            if str(later) in (D.get("gap") or {}):
+                continue
+            same = _nrm(p["dub"][later]["text"]) in _nrm(p["dub"][earlier]["text"])
+            if same and str(later) not in (D.get("repeat") or {}):
+                D["repeat"][str(later)] = earlier
+                repeats.append([later, earlier])
+                added = True
+            elif not same:
+                D["assign"].pop(str(later), None)
+                D["confirm"].pop(str(later), None)
+                for g in D.get("groups") or []:
+                    if later in g["members"]:
+                        g["members"] = [m for m in g["members"] if m != later]
+                D["groups"] = [g for g in D["groups"] if len(g.get("members") or []) >= 2]
+                D["gap"][str(later)] = (
+                    f"not found: its footage is also used by row {earlier} "
+                    "(too far to group; not a dub repeat)")
+                repeats.append([later, earlier])
+                added = True
+        if not added:
+            break
+        spec = to_spec(p, D, "# Step 2 decisions (shared footage joined, repeated, or gapped)")
+        from_spec(w, spec)
+    (w / "spec.py").write_text(spec)
+    return spec, joined, repeats
 
 
 def alternatives(prep, n=5, rows=None):

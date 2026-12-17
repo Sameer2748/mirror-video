@@ -6,11 +6,13 @@
 // the 540-px preview copy once it exists. Render writes the timeline as the pipeline's edit list and runs render → check.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api } from "../api";
+import { api, SUB_STYLE_LABEL, useLive } from "../api";
 import GenPanel, { GenClip } from "./GenPanel";
 import { BrandMark } from "../App";
+import ClipThumb from "../ClipThumb";
+import { thumbTileCount } from "../thumbLoad";
 
-type Clip = { id: string; row: number | null; t0: number; t1: number; s0: number; s1: number; dub_text: string; src_text: string; note?: string; locked?: boolean; tin?: string; media?: string; broll?: boolean; zoom?: number; orig?: { t0: number; t1: number; s0: number; s1: number } };
+type Clip = { id: string; row: number | null; rows?: number[]; t0: number; t1: number; s0: number; s1: number; dub_text: string; src_text: string; note?: string; locked?: boolean; tin?: string; media?: string; broll?: boolean; zoom?: number; pan_x?: number; pan_y?: number; orig?: { t0: number; t1: number; s0: number; s1: number } };
 // the project bin: clips imported for this episode + the episode's own files
 type Imp = { id: string; name: string; duration_ms: number; width: number; height: number; size: number; preview: string };
 type BinFile = { kind: string; label: string; name: string; size: number };
@@ -34,8 +36,8 @@ function parseSrt(text: string): Cue[] {
   return out.sort((a, b) => a.t0 - b.t0);
 }
 type TransInfo = { default: string; styles: { id: string; label: string; half_s: number; uses: number }[] };
-const TLABEL: Record<string, string> = { auto: "Automatic", none: "Hard cut", light_leak: "Light leak", blur_dissolve: "Blur dissolve", zoom_blur: "Zoom blur", glow: "Glow" };
-type Proxy = { ready: boolean; running?: boolean; progress: number; error?: string | null };
+const TLABEL: Record<string, string> = { auto: "Automatic", none: "Hard cut", light_leak: "Light leak", blur_dissolve: "Blur dissolve", zoom_blur: "Zoom blur", glow: "Glow", fade_black: "Black", fade_white: "White" };
+type Proxy = { ready: boolean; running?: boolean; progress: number; error?: string | null; rev?: number };
 type Cue = { t0: number; t1: number; text: string };
 type Sentence = { idx: number; text: string; start_ms: number; end_ms: number };
 type Tracks = { v1?: { hidden?: boolean; locked?: boolean }; v2?: { hidden?: boolean; locked?: boolean }; src?: { hidden?: boolean } };
@@ -62,7 +64,8 @@ type Data = {
   timeline: Timeline; flags: Record<string, Flag[]>; counts: { red: number; yellow: number }; problems: string[];
   versions: Version[]; src_sentences: Sentence[]; dub_starts: number[]; lip_rows: number[]; subs: Subs; subs_edited: Record<Lang, boolean>;
   markers: Marker[]; proxy: Proxy; labels: string[]; sub_style: string; sub_styles: Partial<Record<Lang, SubStyle>>;
-  transitions: TransInfo;
+  transitions: TransInfo; hide_source_subs?: boolean; episode_hide_source_subs?: boolean;
+  source_sub_zoom?: { found: boolean; zoom: number; band_top: number | null; height: number } | null;
   src_duration_ms: number | null; state: Record<string, string>; show: { id: number; code: string }; episode: { id: number; number: number; status: string };
 };
 type Snap = { clips: Clip[]; approved: string[]; subs: Subs; v2: Clip[] };
@@ -75,8 +78,66 @@ const fmt = (ms: number, dec = 1) => {
   return `${neg ? "-" : ""}${String(m).padStart(2, "0")}:${(s % 60).toFixed(dec).padStart(dec ? 3 + dec : 2, "0")}`;
 };
 const speedOf = (c: Clip) => (c.s1 - c.s0) / Math.max(c.t1 - c.t0, 1);
-const label = (c: Clip) => (c.row != null ? `IT#${c.row}` : c.media ? `${(c.src_text || "imported").slice(0, 18)}` : `clip ${fmt(c.s0)}`);
+const clipRows = (c: Clip) => (c.rows && c.rows.length ? c.rows : c.row != null ? [c.row] : []);
+const label = (c: Clip) => {
+  const rows = clipRows(c);
+  if (rows.length > 1) return `IT#${rows[0]}–${rows[rows.length - 1]}`;
+  if (rows.length === 1) return `IT#${rows[0]}`;
+  return c.media ? `${(c.src_text || "imported").slice(0, 18)}` : `clip ${fmt(c.s0)}`;
+};
 const clamp = (x: number, a: number, b: number) => Math.min(Math.max(x, a), b);
+const MOTION_Z_MAX = 4;
+function applyMotion(c: Clip, zoom: number, pan_x: number, pan_y: number): Clip {
+  const z = Math.round(clamp(zoom, 1, MOTION_Z_MAX) * 100) / 100;
+  const out: Clip = { ...c };
+  if (z <= 1.001) { delete out.zoom; delete out.pan_x; delete out.pan_y; return out; }
+  out.zoom = z;
+  out.pan_x = Math.round(clamp(pan_x, -1, 1) * 100) / 100;
+  out.pan_y = Math.round(clamp(pan_y, -1, 1) * 100) / 100;
+  return out;
+}
+function clearHideBox(el: HTMLVideoElement) {
+  el.style.inset = "";
+  el.style.width = "";
+  el.style.height = "";
+  el.style.left = "";
+  el.style.right = "";
+  el.style.top = "";
+  el.style.bottom = "";
+  el.style.objectFit = "";
+  el.style.zIndex = "";
+}
+function paintMotion(el: HTMLVideoElement | null, clip: Clip | undefined, extra = 1, hideZoom = 1) {
+  if (!el) return;
+  const z = Math.max(1, Math.min(Number(clip?.zoom) || 1, 8));
+  // Auto zoom hides burned-in source subs inside the program frame only.
+  // The video is drawn larger than that 1:1 box, anchored at the top, so the
+  // caption falls outside it. The box itself, the transport controls and the
+  // DE/EN line stay the same size and sit on top of the picture.
+  if (hideZoom > 1.001) {
+    const scale = Math.max(z, hideZoom) * extra;
+    el.style.transform = "none";
+    el.style.transformOrigin = "";
+    el.style.objectFit = "cover";
+    el.style.zIndex = "0";
+    el.style.inset = "auto";
+    el.style.top = "0";
+    el.style.bottom = "auto";
+    el.style.right = "auto";
+    el.style.height = `${scale * 100}%`;
+    el.style.width = `${scale * 100}%`;
+    el.style.left = `${(1 - scale) * 50}%`;
+    return;
+  }
+  clearHideBox(el);
+  const scale = z * extra;
+  if (scale <= 1.001) { el.style.transform = ""; el.style.transformOrigin = ""; return; }
+  const hasPan = clip?.pan_x != null || clip?.pan_y != null;
+  const px = clamp(Number(clip?.pan_x) || 0, -1, 1);
+  const py = clamp(Number(clip?.pan_y) || 0, -1, 1);
+  el.style.transformOrigin = hasPan ? `${50 + px * 50}% ${50 + py * 50}%` : "50% 100%";
+  el.style.transform = `scale(${scale})`;
+}
 const uid = () => "e" + Math.random().toString(36).slice(2, 8);
 const worst = (fl?: Flag[]) => {
   if (!fl) return "";
@@ -183,7 +244,7 @@ function srcTextFor(s0: number, s1: number, sents: Sentence[]) {
 
 const STEPNAME: Record<string, string> = { lip_gpu: "Lip scan", lip_mesh: "Lip scan", mksrt_dub: "Whisper", mksrt_src: "Whisper",
   words_src: "Whisper", words_dub: "Whisper", analyze: "Matching", render: "Render", transitions: "Transitions", subs_dub: "Subtitles",
-  subs_en: "Subtitles", proxy: "Preview copy", bookends: "Opening + ending", verify: "Sync check", check: "Final check" };
+  subs_en: "Subtitles", proxy: "Preview copy", bookends: "Opening", verify: "Sync check", check: "Final check" };
 const modKey = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl+";
 // "1:02.5", "62.5", "01:02:03.4" -> ms (null when empty or unreadable)
 function parseTime(x: string): number | null {
@@ -215,6 +276,7 @@ export default function Editor() {
   const [flags, setFlags] = useState<Record<string, Flag[]>>({});
   const [counts, setCounts] = useState({ red: 0, yellow: 0 });
   const [problems, setProblems] = useState<string[]>([]);
+  const [hideProblems, setHideProblems] = useState(false);
   const [sel, setSel] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>("select");
   const [zoom, setZoom] = useState(36);                 // px per second
@@ -225,6 +287,10 @@ export default function Editor() {
   const [tShow, setTShow] = useState(0);                 // the playhead for text displays (~10 fps)
   const [markIn, setMarkIn] = useState<number | null>(null);
   const [markOut, setMarkOut] = useState<number | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [hideSubs, setHideSubs] = useState<"off" | "zoom">("off");
+  const [hideZoom, setHideZoom] = useState(1);
+  const [hideBusy, setHideBusy] = useState(false);
   const [srcT, setSrcT] = useState(0);
   const [version, setVersion] = useState(0);
   const [saveState, setSaveState] = useState<"saved" | "editing" | "draft" | "saving">("saved");
@@ -241,7 +307,8 @@ export default function Editor() {
   const [proxy, setProxy] = useState<Proxy>({ ready: false, progress: 0 });
   const [trackDlg, setTrackDlg] = useState<Lang | null>(null);
   const [monH, setMonH] = useState(400);
-  const [clipboard, setClipboard] = useState<{ s0: number; s1: number; src_text: string; from: string; speed: number; media?: string; fromSource?: boolean } | null>(null);
+  const [srcAR, setSrcAR] = useState(16 / 9);            // final-video aspect: the program frame stays this size when you zoom
+  const [clipboard, setClipboard] = useState<{ s0: number; s1: number; src_text: string; from: string; speed: number; media?: string; fromSource?: boolean; fromId?: string } | null>(null);
   const lastPane = useRef<"src" | "tl">("tl");             // where the editor last clicked: ⌘C copies from there
   const [bin, setBin] = useState<{ imports: Imp[]; files: BinFile[] }>({ imports: [], files: [] });
   const [srcMedia, setSrcMedia] = useState<string | null>(null);   // what the source monitor shows: null = the source video
@@ -290,12 +357,52 @@ export default function Editor() {
       if (v) tl = await api.get<Timeline>(`/api/episodes/${eid}/timeline/versions/${v}`);
       setData(d); setClips(tl.clips); setV2(tl.v2 || []); setTracks(tl.tracks || {}); setApproved(tl.approved || []); setFlags(d.flags); setCounts(d.counts);
       setSubs(d.subs); savedSubs.current = d.subs; setSubsEdited(d.subs_edited); setMarkers(d.markers); setProxy(d.proxy);
-      setProblems(d.problems); setVersion(tl.version || 0); setSaveState(tl.draft ? "draft" : "saved");
+      setProblems(d.problems); setHideProblems(false); setVersion(tl.version || 0); setSaveState(tl.draft ? "draft" : "saved");
       hist.current = { undo: [], redo: [] };
       if (v) dirtyN.current++;
     } catch (e: any) { setErr(e.message); }
   }, [eid]);
   useEffect(() => { load(); }, [load]);
+
+  // A show ticked at creation, or this episode's own switch, starts the preview on the saved zoom.
+  useEffect(() => {
+    if (!data) return;
+    const showOn = !!data.hide_source_subs;
+    const epOn = !!data.episode_hide_source_subs;
+    const key = `${eid}:${showOn ? 1 : 0}:${epOn ? 1 : 0}`;
+    if (hideInit.current === key) return;
+    hideInit.current = key;
+    if (!showOn && !epOn) { setHideSubs("off"); setHideZoom(1); setHideBusy(false); return; }
+    const cached = data.source_sub_zoom;
+    if (cached && cached.zoom != null) {
+      setHideSubs("zoom");
+      setHideZoom(cached.found && cached.zoom > 1.01 ? cached.zoom : 1);
+      setHideBusy(false);
+      return;
+    }
+    const req = ++hideReq.current;
+    setHideSubs("zoom"); setHideBusy(true);
+    api.get<{ found: boolean; zoom: number; band_top: number | null; height: number }>(`/api/episodes/${eid}/source-sub-zoom`)
+      .then((r) => {
+        if (req !== hideReq.current) return;
+        setHideBusy(false);
+        if (!r.found || r.zoom <= 1.01) {
+          setHideZoom(1);
+          say(showOn
+            ? "This show zooms at Render. The preview could not measure a caption on this machine."
+            : "Auto zoom is on for this episode. Render measures the full source.");
+          return;
+        }
+        setHideZoom(r.zoom);
+      })
+      .catch(() => {
+        if (req !== hideReq.current) return;
+        setHideBusy(false); setHideZoom(1);
+        say(showOn
+          ? "This show zooms every episode at Render. The picture is not on this machine, so the preview stays as it is."
+          : "Auto zoom is saved for this episode. Render measures the full source.");
+      });
+  }, [data, eid]); // eslint-disable-line
 
   // ---- edits with undo ----
   const snap = (): Snap => ({ clips, approved, subs, v2 });
@@ -417,6 +524,17 @@ export default function Editor() {
     flat.forEach((q, k) => { const pr = flat[k - 1]; if (k && !q.gap && pr && !pr.gap && Math.abs(q.s0! - pr.s1!) > 50 && Math.abs((byId.get(q.id!)?.t0 ?? -1) - q.t0) < 1) out.add(q.id!); });
     return out;
   }, [flat, byId]);
+  // any clip after the first piece can take a transition from the inspector (Automatic still lets you pick a style)
+  const transInto = useMemo(() => {
+    const out = new Set<string>();
+    let seen = false;
+    for (const q of flat) {
+      if (q.gap || !q.id) continue;
+      if (seen) out.add(q.id);
+      seen = true;
+    }
+    return out;
+  }, [flat]);
   const selIdx = useMemo(() => clips.findIndex((c) => c.id === sel), [clips, sel]);
   const selV2 = useMemo(() => v2.findIndex((c) => c.id === sel), [v2, sel]);
   const selClip = selIdx >= 0 ? clips[selIdx] : selV2 >= 0 ? v2[selV2] : null;
@@ -445,13 +563,26 @@ export default function Editor() {
   const [held, setHeld] = useState(false);
   // processing elsewhere (a lip scan, Whisper, a render) slows the preview: say so while it runs
   const [busyNow, setBusyNow] = useState<{ step: string; episode: string }[]>([]);
+  // One GET to seed the banner; job websocket events refresh it. No 5s poll (that 502'd the site).
   useEffect(() => {
-    const get = () => api.get<{ running: { step: string; episode: string }[] }>("/api/busy").then((r) => setBusyNow(r.running)).catch(() => {});
-    get(); const iv = window.setInterval(get, 5000); return () => clearInterval(iv);
+    let alive = true;
+    api.get<{ running: { step: string; episode: string }[] }>("/api/busy")
+      .then((r) => { if (alive) setBusyNow(r.running || []); }).catch(() => {});
+    return () => { alive = false; };
   }, []);
+  const busyTimer = useRef<number | undefined>(undefined);
+  useLive((e) => {
+    if (e.kind !== "job" || !e.data?.status) return;
+    window.clearTimeout(busyTimer.current);
+    busyTimer.current = window.setTimeout(() => {
+      api.get<{ running: { step: string; episode: string }[] }>("/api/busy")
+        .then((r) => setBusyNow(r.running || [])).catch(() => {});
+    }, 400);
+  });
   const act = useRef(0);                 // which player is visible
   const vClip = useRef<string[]>(["", ""]);   // clip id each player is parked on
   const lastFix = useRef(0);
+  const swapAt = useRef(0);              // last clip change: seeking here is normal, do not pause the voice
   const playheadEl = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const clipsRef = useRef(clips); clipsRef.current = clips;
@@ -459,7 +590,10 @@ export default function Editor() {
   const byIdRef = useRef(byId); byIdRef.current = byId;
   const transRef = useRef<TransInfo | null>(null); transRef.current = data?.transitions || null;
   const fxRef = useRef<HTMLDivElement>(null);
+  const hideReq = useRef(0);
+  const hideInit = useRef("");
   const zoomRef = useRef(zoom); zoomRef.current = zoom;
+  const hideZoomRef = useRef(1); hideZoomRef.current = hideZoom;
 
   const placePlayhead = (t: number) => {
     if (playheadEl.current) playheadEl.current.style.transform = `translateX(${(t / 1000) * zoomRef.current}px)`;
@@ -477,31 +611,40 @@ export default function Editor() {
       const url = `/api/episodes/${eid}/imports/${c.media}/media`;
       if (I.dataset.m !== c.media) { I.dataset.m = c.media; I.src = url; return; }   // onLoadedData shows the frame
       I.classList.remove("hidden");
-      const sp = (c.s1! - c.s0!) / Math.max(c.t1 - c.t0, 1); const want = (c.s0! + (t - c.t0) * sp) / 1000 + (play ? leadOf(I) : 0);
+      paintMotion(I, byIdRef.current.get(c.id!));
+      const sp = (c.s1! - c.s0!) / Math.max(c.t1 - c.t0, 1);
+      const clipLo = (c.s0! || 0) / 1000, clipHi = Math.max(clipLo, (c.s1! || 0) / 1000 - 1 / 30);
+      const want = clamp((c.s0! + (t - c.t0) * sp) / 1000 + (play ? leadOf(I) : 0), clipLo, clipHi);
       const base = clamp(sp, 0.0625, 16); let rate = base;
       if (play) {
         if (I.paused) I.play().catch(() => {});
         const err = I.currentTime - want, now = performance.now();
-        if (Math.abs(err) > 0.25 && now - lastFix.current > 250 && !I.seeking) { I.currentTime = want; lastFix.current = now; }
+        if (Math.abs(err) > 0.8 && now - lastFix.current > 500 && !I.seeking) { I.currentTime = want; lastFix.current = now; }
         else if (Math.abs(err) > 0.015) rate = clamp(base * (1 - clamp(err * 2, -0.25, 0.25)), 0.0625, 16);
       } else { if (!I.paused) I.pause(); if (Math.abs(I.currentTime - want) > 0.02) I.currentTime = want; }
       if (Math.abs(I.playbackRate - rate) > 0.001) I.playbackRate = rate;
-      lag.current = { s: want - I.currentTime, stalled: I.seeking || I.readyState < 3 };
-      if (nextReal) { const k = `${nextReal.id}@${Math.round(nextReal.t0)}`; if (vClip.current[a] !== k) { vClip.current[a] = k; A.currentTime = nextReal.s0! / 1000; } }
+      // HAVE_CURRENT_DATA (2) is enough to show a frame; R2 often sits here while playing
+      lag.current = { s: want - I.currentTime, stalled: I.seeking || I.readyState < 2 };
+      if (nextReal && !I.seeking) { const k = `${nextReal.id}@${Math.round(nextReal.t0)}`; if (vClip.current[a] !== k) { vClip.current[a] = k; A.currentTime = nextReal.s0! / 1000; } }
       return;
     }
     if (c.gap) {                                       // nothing on V1 or V2 here: black (it would render black)
       lag.current = { s: 0, stalled: false };
+      paintMotion(A, undefined); paintMotion(B, undefined);
       A.classList.add("hidden"); B.classList.add("hidden"); if (!A.paused) A.pause(); if (!B.paused) B.pause();
       if (fxRef.current) fxRef.current.style.opacity = "0";
       if (nextReal) { const k = `${nextReal.id}@${Math.round(nextReal.t0)}`; if (vClip.current[a] !== k) { vClip.current[a] = k; A.currentTime = nextReal.s0! / 1000; } }
       return;
     }
     const key = `${c.id}@${Math.round(c.t0)}`; const sp = (c.s1! - c.s0!) / Math.max(c.t1 - c.t0, 1);
-    const want = (c.s0! + (t - c.t0) * sp) / 1000 + (play ? leadOf(vids[act.current].current!) : 0);
+    const clipLo = (c.s0! || 0) / 1000;
+    const clipHi = Math.max(clipLo, (c.s1! || 0) / 1000 - 1 / 30);
+    const raw = (c.s0! + (t - c.t0) * sp) / 1000;
+    const want = clamp(raw + (play ? leadOf(vids[act.current].current!) : 0), clipLo, clipHi);
     if (vClip.current[a] !== key) {
       if (vClip.current[1 - a] === key) { a = 1 - a; act.current = a; }    // the standby player is already here
       vClip.current[a] = key;
+      swapAt.current = performance.now();
       const V = vids[a].current!; if (Math.abs(V.currentTime - want) > 0.05) V.currentTime = want;
     }
     const V = vids[a].current!, S = vids[1 - a].current!;
@@ -511,13 +654,24 @@ export default function Editor() {
     const base = clamp(sp, 0.0625, 16);
     let rate = base;
     if (play) {
-      if (V.paused) V.play().catch(() => {});
-      const err = V.currentTime - want, now = performance.now();       // + = picture ahead of the voice
-      if (Math.abs(err) > 0.25 && now - lastFix.current > 250 && !V.seeking) { V.currentTime = want; lastFix.current = now; }
-      else if (Math.abs(err) > 0.015) rate = clamp(base * (1 - clamp(err * 2, -0.25, 0.25)), 0.0625, 16);
+      // Hold the last in-clip frame. The source file continues after s1; without a clamp the monitor
+      // shows ~1 s of the next shot that is not on this clip (the finished render does not).
+      if (raw >= clipHi - 0.02) {
+        if (!V.paused) V.pause();
+        if (Math.abs(V.currentTime - clipHi) > 0.02 && !V.seeking) V.currentTime = clipHi;
+        rate = base;
+      } else {
+        if (V.paused) V.play().catch(() => {});
+        const err = V.currentTime - want, now = performance.now();       // + = picture ahead of the voice
+        // a hard seek every 250 ms keeps the player in "seeking" and pauses the voice on a cutty stretch (TAB EP22)
+        if (V.currentTime > clipHi + 0.02 && !V.seeking) { V.currentTime = clipHi; lastFix.current = now; }
+        else if (Math.abs(err) > 0.8 && now - lastFix.current > 500 && !V.seeking) { V.currentTime = want; lastFix.current = now; }
+        else if (Math.abs(err) > 0.015) rate = clamp(base * (1 - clamp(err * 2, -0.25, 0.25)), 0.0625, 16);
+      }
     }
     if (Math.abs(V.playbackRate - rate) > 0.001) V.playbackRate = rate;
-    lag.current = { s: want - V.currentTime, stalled: V.seeking || V.readyState < 3 };
+    // HAVE_CURRENT_DATA (2) is enough to show a frame; R2 often sits here while playing
+    lag.current = { s: want - V.currentTime, stalled: V.seeking || V.readyState < 2 };
     if (!play) {
       if (!V.paused) V.pause();
       if (Math.abs(V.currentTime - want) > 0.02) V.currentTime = want;
@@ -533,16 +687,22 @@ export default function Editor() {
       if (Math.abs(d) < h) fx = { st, x: d / h };
     }
     const w = fx ? (1 - Math.abs(fx.x)) ** 2 * (3 - 2 * (1 - Math.abs(fx.x))) : 0;
-    const filt = !fx ? "" : fx.st === "zoom_blur" ? `blur(${2 * w}px)` : fx.st === "glow" ? `brightness(${1 + 0.6 * w}) blur(${3 * w}px)`
+    const solid = fx && (fx.st === "fade_black" || fx.st === "fade_white");
+    const filt = !fx || solid ? "" : fx.st === "zoom_blur" ? `blur(${2 * w}px)` : fx.st === "glow" ? `brightness(${1 + 0.6 * w}) blur(${3 * w}px)`
       : fx.st === "light_leak" ? `brightness(${1 + 0.25 * w})` : `blur(${7 * w}px)`;
-    V.style.filter = filt; V.style.transform = fx && fx.st === "zoom_blur" ? `scale(${1 + 0.15 * w})` : "";
+    V.style.filter = filt;
+    paintMotion(V, byIdRef.current.get(c.id!), fx && fx.st === "zoom_blur" ? 1 + 0.15 * w : 1, hideZoomRef.current);
+    paintMotion(S, undefined);
     if (fxRef.current) {
-      fxRef.current.style.opacity = fx && (fx.st === "light_leak" || fx.st === "glow" || fx.st === "auto") ? String(0.85 * w) : "0";
-      fxRef.current.style.backgroundPosition = fx ? `${50 + 60 * fx.x}% 35%` : "";
+      fxRef.current.style.background = solid ? (fx!.st === "fade_black" ? "#000" : "#fff") : "";
+      fxRef.current.style.opacity = solid ? String(Math.min(1, w * 1.4))
+        : fx && (fx.st === "light_leak" || fx.st === "glow" || fx.st === "auto") ? String(0.85 * w) : "0";
+      fxRef.current.style.backgroundPosition = fx && !solid ? `${50 + 60 * fx.x}% 35%` : "";
       fxRef.current.dataset.label = fx ? TLABEL[fx.st] || fx.st : "";
     }
-    // park the standby player on the next piece's first frame
-    if (nextReal) { const k = `${nextReal.id}@${Math.round(nextReal.t0)}`; if (vClip.current[1 - a] !== k) { vClip.current[1 - a] = k; S.pause(); S.currentTime = nextReal.s0! / 1000; } }
+    // park the standby player on the next piece's first frame (not while this one is still seeking:
+    // two R2 range requests at once make the visible cut wait)
+    if (nextReal && !V.seeking) { const k = `${nextReal.id}@${Math.round(nextReal.t0)}`; if (vClip.current[1 - a] !== k) { vClip.current[1 - a] = k; S.pause(); S.currentTime = nextReal.s0! / 1000; } }
   }, []); // eslint-disable-line
 
   // learn each player's lead from the frames it really displays (requestVideoFrameCallback): the shown frame is
@@ -581,8 +741,9 @@ export default function Editor() {
 
   // the play loop. The dub audio is the clock; picture + subtitles follow it. Screen redraws (requestAnimationFrame)
   // stop or slow down when the window is not in front or the Mac is busy (a lip scan, Whisper, a render), so a timer
-  // drives the same step too. If the picture still falls more than 0.5 s behind (its player cannot decode fast
-  // enough), the voice is held until the picture is back on the right frame: never out-of-sync play.
+  // drives the same step too. A cut jumps the source file (TAB EP22 has jumps of several minutes). On R2 that seek
+  // often takes longer than a local file, so lag looks huge until it lands — that is not a hang; the voice keeps
+  // going. Only a real empty buffer (no frame for several seconds) pauses it ("picture catching up").
   useEffect(() => {
     if (!playing) return;
     let raf = 0, lastUi = 0, lastStep = 0, holdSince = 0, stallSince = 0; let alive = true;
@@ -592,15 +753,17 @@ export default function Editor() {
       const t = A.currentTime * 1000; tRef.current = t; placePlayhead(t);
       if (holding.current) {
         showFrame(t, false);                           // park the picture on the voice's frame, paused
-        const ok = !lag.current.stalled && Math.abs(lag.current.s) < 0.08;
-        if (ok || now - holdSince > 4000) {            // caught up (or give up holding after 4 s)
+        const ok = !lag.current.stalled;
+        if (ok || now - holdSince > 1500) {            // a frame is back (or give up holding)
           holding.current = false; setHeld(false); A.play().catch(() => {});
         }
       } else {
         showFrame(t, true);
-        stallSince = lag.current.stalled ? stallSince || now : 0;     // the picture's player stuck loading since …
-        // (not while the editor tab is hidden: nobody sees the picture then; it lines up when the tab is back)
-        if ((lag.current.s > 0.5 || (stallSince && now - stallSince > 500)) && !A.paused && !document.hidden) {
+        if (lag.current.stalled) swapAt.current = Math.max(swapAt.current, now - 200); // still seeking this cut
+        const swapping = now - swapAt.current < 3000;
+        stallSince = !swapping && lag.current.stalled ? stallSince || now : 0;
+        // lag.s is the source-time miss: a 400 s jump reads as 400 s of "lag" until the seek finishes. Ignore it.
+        if (!swapping && stallSince && now - stallSince > 5000 && !A.paused && !document.hidden) {
           holding.current = true; holdSince = now; stallSince = 0; setHeld(true); A.pause();
         }
       }
@@ -609,7 +772,17 @@ export default function Editor() {
         const sc = scroller.current;                   // keep the playhead in view
         if (sc) { const x = (t / 1000) * zoomRef.current; if (x > sc.scrollLeft + sc.clientWidth - 80 || x < sc.scrollLeft) sc.scrollLeft = x - 120; }
       }
-      if ((A.ended || t >= total - 5) && !holding.current) { setPlaying(false); }
+      // only once we are actually at the end (not A.ended at t=0 on a missing preview)
+      if (!holding.current && t >= total - 80 && (A.ended || t >= total - 5)) {
+        const lastPic = [...flatRef.current].reverse().find((q) => !q.gap);
+        const end = lastPic ? Math.min(Math.max(t, lastPic.t0), lastPic.t1 - 1) : Math.min(t, total - 1);
+        tRef.current = end; setTShow(end); placePlayhead(end);
+        if (!A.paused) A.pause();
+        showFrame(end, false);
+        vids.forEach((v) => v.current?.pause());
+        impV.current?.pause();
+        setPlaying(false);
+      }
     };
     const frame = () => { step(); raf = requestAnimationFrame(frame); };
     raf = requestAnimationFrame(frame);
@@ -626,11 +799,17 @@ export default function Editor() {
     else { A.currentTime = tRef.current / 1000; A.play().then(() => setPlaying(true)).catch((e) => say(`Cannot play: ${e.message}`, true)); }
   };
   useEffect(() => { if (data) setTimeout(() => showFrame(tRef.current, false), 300); }, [data]); // eslint-disable-line
-  useEffect(() => { if (!playing) showFrame(tRef.current, false); }, [clips, v2]); // eslint-disable-line
+  useEffect(() => { if (!playing) showFrame(tRef.current, false); }, [clips, v2, hideZoom]); // eslint-disable-line
 
   // ---- source monitor ----
   const srcVid = useRef<HTMLVideoElement>(null);
   const seekSrc = (ms: number) => { const v = srcVid.current; if (v) { v.currentTime = Math.max(0, ms / 1000); setSrcT(ms); } };
+  // The source pane stays the full picture, including its own controls. Auto zoom
+  // is only the program frame (the output). Clear a crop left from an older build.
+  useEffect(() => {
+    const v = srcVid.current; if (!v) return;
+    clearHideBox(v); v.style.transform = ""; v.style.transformOrigin = "";
+  }, [hideZoom, srcMedia]);
   useEffect(() => { if (selClip) { setSrcMedia(selClip.media || null); seekSrc(selClip.s0); setMarkIn(selClip.s0); setMarkOut(selClip.s1); } }, [sel]); // eslint-disable-line
   const showImport = (x: Imp) => { setSrcMedia(x.id); setSrcT(0); seekSrc(0); setMarkIn(0); setMarkOut(x.duration_ms); if (!srcOpen) toggleSrc();
     say(`${x.name} on the source monitor (In/Out = the whole clip): drag it from the bin onto V1, a gap or V2, or mark In/Out and press Replace / ▲ V2`); };
@@ -679,6 +858,16 @@ export default function Editor() {
     const out = v2.slice(); out[k] = c; commitV2(out);
   };
   const updateSel = (c: Clip) => { if (selV2 >= 0) updateV2(c.id, c); else if (selIdx >= 0) update(selIdx, c); };
+  const motionBase = useRef<Snap | null>(null);
+  const setSelMotion = (c: Clip, done: boolean) => {
+    const onV2 = selV2 >= 0; const i = onV2 ? selV2 : selIdx; if (i < 0) return;
+    const list = onV2 ? v2 : clips; if (list[i]?.locked) return;
+    if (!motionBase.current) motionBase.current = snap();
+    const out = list.slice(); out[i] = c;
+    if (onV2) setV2(out); else setClips(out);
+    dirtyN.current++; setSaveState("editing");
+    if (done && motionBase.current) { pushUndo(motionBase.current); motionBase.current = null; }
+  };
   const doRazor = (t = tRef.current) => {
     const k = v2.findIndex((x) => x.t0 < t && t < x.t1);            // a V2 clip at the playhead is cut first (it is on top)
     if (k >= 0) { if (v2[k].locked) { locked(-1); say(`${label(v2[k])} is locked`, true); return; } const out = razor(v2, k, t); if (out === v2) say("Too close to an edge to split here"); else { commitV2(out); setSel(out[k + 1].id); } return; }
@@ -698,7 +887,7 @@ export default function Editor() {
   const withMedia = (c: Clip, a: number, b: number, md: string | null): Clip => {
     const o: Clip = { ...c, s0: a, s1: b, src_text: md ? impOf(md)?.name || "imported clip" : srcTextFor(a, b, data!.src_sentences) || (c.media ? "" : c.src_text) };
     if (md) o.media = md; else delete o.media;
-    delete o.broll; delete o.zoom;                       // new footage: no longer the scene edit's B-roll / zoomed repeat
+    delete o.broll; delete o.zoom; delete o.pan_x; delete o.pan_y;  // new footage: no longer the scene edit's B-roll / zoomed repeat
     return o;
   };
   const doReplace = (s0?: number, s1?: number, why = "marked source", i = selIdx, media?: string | null) => {
@@ -751,23 +940,33 @@ export default function Editor() {
     if (!n) { say("Every approved clip is locked already"); return; }
     commit(clips.map((c) => (approved.includes(c.id) ? { ...c, locked: true } : c))); say(`${n} approved clips locked`);
   };
-  // copy one clip's footage; paste = that footage fitted to the selected clip's slot (⇧ keeps its speed instead)
-  // the source monitor's start→end as a clip on the clipboard (⌘C there); ⌘V puts it where the editor is
+  // copy: source In→Out (⌘C on the source) or a V1/V2 clip. ⌘V: a copied timeline clip goes on V2 at the playhead
+  // (same as ▲ V2 for In/Out); a source copy still pastes onto the selected clip, a gap, or V2.
   const copySrc = () => {
     if (markIn == null || markOut == null || markOut - markIn < 100) { say("Set the clip's start and end first (type them, or I / O on the source)", true); return; }
     const name = srcMedia ? impOf(srcMedia)?.name || "imported clip" : S;
     const text = srcMedia ? name : srcTextFor(markIn, markOut, data!.src_sentences);
     setClipboard({ s0: markIn, s1: markOut, src_text: text, from: `${name} ${fmt(markIn)}–${fmt(markOut)}`, speed: 1, media: srcMedia || undefined, fromSource: true });
-    try { navigator.clipboard?.writeText(`${name} ${fmt(markIn)}–${fmt(markOut)} (Dub Studio clip)`).catch(() => {}); } catch { /* no clipboard access */ }
+    try { navigator.clipboard?.writeText(`${name} ${fmt(markIn)}–${fmt(markOut)} (Mirror Video clip)`).catch(() => {}); } catch { /* no clipboard access */ }
     say(`Copied ${name} ${fmt(markIn)}–${fmt(markOut)} (${((markOut - markIn) / 1000).toFixed(2)} s): ${modKey}V pastes it onto the selected clip, into a gap, or on V2 at the playhead`);
   };
-  const copyClip = () => { if (!selClip) return; setClipboard({ s0: selClip.s0, s1: selClip.s1, src_text: selClip.src_text, from: label(selClip), speed: speedOf(selClip), media: selClip.media }); say(`Copied the footage of ${label(selClip)} (${fmt(selClip.s0)}–${fmt(selClip.s1)})`); };
+  const copyClip = () => {
+    if (!selClip) return;
+    setClipboard({ s0: selClip.s0, s1: selClip.s1, src_text: selClip.src_text, from: label(selClip), speed: speedOf(selClip), media: selClip.media, fromId: selClip.id });
+    say(`Copied ${label(selClip)} (${fmt(selClip.s0)}–${fmt(selClip.s1)}): ${modKey}V pastes it on V2 at the playhead`);
+  };
   const pasteClip = (keepSpeed = false) => {
     if (!clipboard) { say("Copy a clip first (⌘C)", true); return; }
     if (!selClip) { say("Select the clip to paste onto", true); return; }
     const c = selClip; let { s0, s1 } = clipboard;
     if (keepSpeed) s1 = Math.min(s0 + (c.t1 - c.t0) * clipboard.speed, durOf(clipboard.media));
     doReplace(s0, s1, `pasted from ${clipboard.from}`, selIdx, clipboard.media ?? null);
+  };
+  const pasteOnV2 = () => {
+    if (!clipboard) { say("Copy a clip first (⌘C)", true); return; }
+    if (tracks.v2?.locked) { rowLocked(2); return; }
+    const slot = (clipboard.s1 - clipboard.s0) / Math.max(clipboard.speed, 0.05);
+    addV2(tRef.current, clipboard.s0, clipboard.s1, clipboard.src_text, `pasted ${clipboard.from}`, undefined, slot, clipboard.media);
   };
   const resetClip = () => {
     if (!selClip?.orig) return; const o = selClip.orig;
@@ -836,6 +1035,31 @@ export default function Editor() {
     if (markIn == null || markOut == null || markOut - markIn < 100) { say("Mark In (I) and Out (O) on the source monitor first", true); return; }
     addV2(tRef.current, markIn, markOut, srcMedia ? impOf(srcMedia)?.name || "imported clip" : srcTextFor(markIn, markOut, data!.src_sentences),
       `marked ${fmt(markIn)}–${fmt(markOut)}${srcMedia ? ` of ${impOf(srcMedia)?.name}` : ""}`, undefined, undefined, srcMedia);
+  };
+  const exportClip = async () => {
+    if (markIn == null || markOut == null || markOut - markIn < 100) { say("Mark In (I) and Out (O) on the source monitor first", true); return; }
+    setExporting(true);
+    try {
+      const r = await fetch(`/api/episodes/${eid}/clip-export`, {
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ s0: Math.round(markIn), s1: Math.round(markOut), media: srcMedia }),
+      });
+      const ct = (r.headers.get("content-type") || "").toLowerCase();
+      if (!r.ok || ct.includes("json") || ct.includes("text/html")) {
+        const data = await r.json().catch(() => null);
+        const d = data && (data as any).detail;
+        throw new Error(typeof d === "string" ? d : "could not export that clip");
+      }
+      const blob = await r.blob();
+      const disp = r.headers.get("Content-Disposition") || "";
+      const m = /filename\*=UTF-8''([^;]+)|filename="([^"]+)"|filename=([^;]+)/.exec(disp);
+      const name = decodeURIComponent((m && (m[1] || m[2] || m[3]) || "clip.mp4").trim());
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a"); a.href = url; a.download = name; a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      say(`Exported ${name} (${((markOut - markIn) / 1000).toFixed(2)} s). Import that file in the other episode's bin.`);
+    } catch (e: any) { say(e.message, true); }
+    finally { setExporting(false); }
   };
   const copyToV2 = (c: Clip, t = c.t0) => addV2(t, c.s0, c.s1, c.src_text, `a copy of ${label(c)} (same length and speed)`, undefined, c.t1 - c.t0, c.media);
   const onMoveV2 = (i: number, t0: number, done: boolean, base: Snap) => {
@@ -959,9 +1183,11 @@ export default function Editor() {
         if (!clipboard) { say(`Nothing copied yet: set a clip on the source and press ${modKey}C, or select a clip and press ${modKey}C`, true); return; }
         const g = flat.find((q) => q.gap && q.t0 <= tRef.current && tRef.current < q.t1);
         const onSel = selClip && selClip.t0 <= tRef.current && tRef.current < selClip.t1;
+        const ontoOther = selClip && clipboard.fromId && selClip.id !== clipboard.fromId && onSel;
         if (g && !onSel) pasteToGap(g);
-        else if (selClip) pasteClip(e.shiftKey);                        // fitted to the clip's slot (⇧: own speed)
-        else addV2(tRef.current, clipboard.s0, clipboard.s1, clipboard.src_text, `pasted ${clipboard.from}`, undefined, undefined, clipboard.media);
+        else if (clipboard.fromSource && selClip) pasteClip(e.shiftKey);  // In/Out copy onto the selected clip
+        else if (ontoOther) pasteClip(e.shiftKey);                      // copied clip A's footage onto selected clip B
+        else pasteOnV2();                                              // V1 copy → V2 at the playhead (same as ▲ V2)
       }
       else if (cmd) return;
       else if ((k === "l" || k === "L") && e.shiftKey) toggleLock();
@@ -1024,7 +1250,7 @@ export default function Editor() {
       {/* ---------- top bar ---------- */}
       <div className="ed-top">
         <Link to={`/episodes/${eid}`} title="Back to the episode"><BrandMark /></Link>
-        <div className="ed-title"><b>{data.show.code} · Ep {data.episode.number}</b><span className="wide-only">{fmt(total, 1)} · locked to the {D} dub</span></div>
+        <div className="ed-title"><b>{data.show.code} · Ep {data.episode.number}</b><span className="wide-only">{fmt(total, 1)} · locked to the {D} dub · one block = one picture take</span><span className="built-by">Built by Sameer</span></div>
         <div className="tools">
           <button className={`tool ${tool === "select" ? "on" : ""}`} onClick={() => setTool("select")} title="Select, drag a clip onto another to swap footage, drag an edge to move a cut">Select <kbd>V</kbd></button>
           <button className={`tool ${tool === "razor" ? "on" : ""}`} onClick={() => setTool("razor")} title="Click a clip to cut it in two">Razor <kbd>C</kbd></button>
@@ -1054,6 +1280,42 @@ export default function Editor() {
           title="How cuts get transitions in this show (also on the show page)">
           <option value="auto">Transitions: auto</option>
           <option value="manual">Transitions: mine only</option>
+        </select>
+        <select className="trans-mode" value={data.hide_source_subs ? "zoom" : hideSubs} disabled={!!data.hide_source_subs}
+          title={data.hide_source_subs
+            ? "This show hides burned-in source subtitles on every episode. Render zooms from the top by the amount measured on that episode."
+            : "Zoom this episode's source picture from the top just enough that the burned-in subtitles fall off the bottom. Render uses the same zoom."}
+          onChange={async (e) => {
+            if (data.hide_source_subs) return;
+            const next = e.target.value === "zoom" ? "zoom" : "off";
+            const req = ++hideReq.current;
+            if (next === "off") {
+              setHideSubs("off"); setHideZoom(1); setHideBusy(false);
+              try { await api.post(`/api/episodes/${eid}/source-sub-zoom`, { on: false }); }
+              catch (err: any) { say(err.message, true); }
+              return;
+            }
+            setHideSubs("zoom"); setHideBusy(true);
+            try {
+              await api.post(`/api/episodes/${eid}/source-sub-zoom`, { on: true });
+              const r = await api.get<{ found: boolean; zoom: number; band_top: number | null; height: number }>(`/api/episodes/${eid}/source-sub-zoom`);
+              if (req !== hideReq.current) return;
+              setHideBusy(false);
+              if (!r.found || r.zoom <= 1.01) {
+                setHideZoom(1);
+                say("Auto zoom is on for this episode. No caption was measured here; Render measures the full source.");
+                return;
+              }
+              setHideZoom(r.zoom);
+              say(`Source subs hidden: zoom ${r.zoom.toFixed(2)}× (the caption starts ${r.band_top}px down a ${r.height}px frame). Render uses this.`);
+            } catch (err: any) {
+              if (req !== hideReq.current) return;
+              setHideBusy(false); setHideZoom(1);
+              say(err.message || "Auto zoom is saved. Render measures the full source.", true);
+            }
+          }}>
+          <option value="off">Source subs: show</option>
+          <option value="zoom">{hideBusy ? "Source subs: measuring…" : hideZoom > 1 ? `Source subs: auto zoom ${hideZoom.toFixed(2)}×` : "Source subs: auto zoom"}</option>
         </select>
         <button onClick={saveVersion} title="Save a version (⌘S)">Save</button>
         <button className="primary" onClick={render} disabled={busy || rendering || problems.length > 0}
@@ -1148,7 +1410,7 @@ export default function Editor() {
               {proxy.ready ? "540p preview" : proxy.error ? "original (preview copy failed)" : `making 540p ${Math.round((proxy.progress || 0) * 100)}%`}</span>
             {selClip && <span className="mono" style={{ textTransform: "none", marginLeft: 8 }}>{label(selClip)}</span>}</div>
           <div className="monitor">
-            <video ref={srcVid} src={srcMedia ? impUrl(srcMedia) : videoUrl} preload="metadata" playsInline controls onLoadedData={() => seekSrc(srcT)}
+            <video ref={srcVid} src={srcMedia ? impUrl(srcMedia) : videoUrl} preload="metadata" playsInline controls onLoadedData={() => { const v = srcVid.current; if (v) { clearHideBox(v); v.style.transform = ""; } seekSrc(srcT); }}
               onTimeUpdate={(e) => setSrcT(e.currentTarget.currentTime * 1000)} />
             {markIn != null && <span className="mon-badge">In {fmt(markIn)} · Out {markOut != null ? fmt(markOut) : "—"}</span>}
           </div>
@@ -1171,6 +1433,8 @@ export default function Editor() {
             <button className="small" onClick={() => setMarkOut(Math.round(srcT))} title="Mark Out (O)">Out</button>
             <button className="small wide-only" disabled={!selClip} onClick={() => selClip && seekSrc(selClip.s0)} title="Go to the selected clip's footage">⤒ Clip</button>
             <button className="small" disabled={markIn == null || markOut == null} onClick={markToV2} title="Put In→Out on V2 at the playhead, at real speed, over V1 (.)">▲ V2</button>
+            <button className="small" disabled={exporting || markIn == null || markOut == null || markOut - markIn < 100} onClick={exportClip}
+              title="Download this In→Out as a video file. Import that file in another episode's bin.">{exporting ? "Exporting…" : "Export"}</button>
             <button className="small primary" disabled={!selClip || markIn == null || markOut == null} onClick={() => doReplace()} title="Replace the selected clip with In→Out, fitted to its slot (F)">Replace<span className="wide-only"> ⏎</span></button>
           </div>
         </div>
@@ -1186,20 +1450,29 @@ export default function Editor() {
             </div>
           </div>
           <div className="monitor" onClick={togglePlay} ref={(el) => { if (el && !monRO.current) { monRO.current = new ResizeObserver(() => setMonH(el.clientHeight)); monRO.current.observe(el); } }}>
-            <video ref={vids[0]} src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[0] = ""; if (act.current === 0) showFrame(tRef.current, playing); }} />
-            <video ref={vids[1]} className="hidden" src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[1] = ""; if (act.current === 1) showFrame(tRef.current, playing); }} />
-            <video ref={impV} className="hidden" preload="auto" muted playsInline onLoadedData={() => showFrame(tRef.current, !!audio.current && !audio.current.paused)} />
+            <div className={`prog-frame ${((cur?.zoom && cur.zoom > 1.001) || hideZoom > 1.001) ? "zoomed" : ""} ${hideZoom > 1.001 ? "hide-subs" : ""}`}
+              style={{ ["--src-ar" as string]: String(srcAR) }}
+              title="This box is the final video frame. Zoom crops the picture inside it; the black around it is not in the file.">
+              <div className="prog-picture">
+                <video ref={vids[0]} src={videoUrl} preload="auto" muted playsInline onLoadedData={(e) => {
+                  const v = e.currentTarget; if (v.videoWidth) setSrcAR(v.videoWidth / v.videoHeight);
+                  vClip.current[0] = ""; if (act.current === 0) showFrame(tRef.current, playing);
+                }} />
+                <video ref={vids[1]} className="hidden" src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[1] = ""; if (act.current === 1) showFrame(tRef.current, playing); }} />
+                <video ref={impV} className="hidden" preload="auto" muted playsInline onLoadedData={() => showFrame(tRef.current, !!audio.current && !audio.current.paused)} />
+                <div className="mon-fx" ref={fxRef} />
+              </div>
+              {sub && (() => {
+                const lang: Lang = subMode === "en" ? "en" : "dub"; const st = styleOf(lang); const k = monH / 1080;
+                return st.style === "strip"
+                  ? <div className="mon-sub strip" style={{ bottom: `${8 * k}px` }}><span style={{ fontSize: `${st.size * k}px` }}>{sub.text}</span></div>
+                  : <div className="mon-sub" style={{ bottom: `${st.bottom * k}px` }}><span style={{ fontSize: `${st.size * k}px`, background: `rgba(0,0,0,${st.alpha})` }}>{sub.text}</span></div>;
+              })()}
+            </div>
             <audio ref={audio} src={`/api/episodes/${eid}/media/dub_preview`} preload="auto" />
-            <div className="mon-fx" ref={fxRef} />
             {cur && <span className="mon-badge">{label(cur)} ← {S} {fmt(srcAt(cur, tShow))}</span>}
             {cur && <span className="mon-badge right">×{speedOf(cur).toFixed(2)}</span>}
             {held && <span className="mon-hold">picture catching up — the voice waits…</span>}
-            {sub && (() => {
-              const lang: Lang = subMode === "en" ? "en" : "dub"; const st = styleOf(lang); const k = monH / 1080;
-              return st.style === "strip"
-                ? <div className="mon-sub strip" style={{ bottom: `${8 * k}px`, fontSize: `${st.size * k}px` }}><span>{sub.text}</span></div>
-                : <div className="mon-sub" style={{ bottom: `${st.bottom * k}px` }}><span style={{ fontSize: `${st.size * k}px`, background: `rgba(0,0,0,${st.alpha})` }}>{sub.text}</span></div>;
-            })()}
           </div>
           <div className="mon-bar">
             <button className="icon-btn" onClick={() => seek(tRef.current - 5000)} title="Back 5 s">⏪</button>
@@ -1229,26 +1502,38 @@ export default function Editor() {
               <b style={{ color: "var(--text)" }}>How editing works</b><br />
               The {D} voice never moves. You change which {S} footage plays under it:<br />
               • drag a clip's edge to trim it: in leaves a gap, out overwrites the next clip (⌥: move the cut)<br />• drag a clip onto another to swap their footage<br />• Slip (Y) slides the footage<br />
-              • Razor (C) cuts a clip in two<br />• pick a sentence or mark In/Out on the source, then Replace (F)<br />• Delete leaves a gap (click it to fill, or drop a sentence on it)<br />• V2 is over V1: drop a sentence, drag a clip up, or press . for the marked In→Out<br />
-              • ⌘C / ⌘V copies one clip's footage onto another<br />• ⇧L locks a clip; Lock approved locks them all<br />
+              • Razor (C) cuts a clip in two<br />• pick a sentence or mark In/Out on the source, then Replace (F)<br />• Delete leaves a gap (click it to fill, or drop a sentence on it)<br />              • V2 is over V1: drop a sentence, drag a clip up, or press . for the marked In→Out<br />• Export downloads that In→Out as a file you can import in another episode's bin<br />
+              • ⌘C a V1 clip, then ⌘V pastes it on V2 at the playhead (In/Out + ▲ V2 is the same from the source)<br />• ⇧L locks a clip; Lock approved locks them all<br />
               • click a subtitle on S1 / S2 to edit its words and times<br />• M adds a QC note at the playhead</div>}
-            {!cueSel && selClip && cutIds.has(selClip.id) && (
+            {!cueSel && selClip && !transInto.has(selClip.id) && (
+              <div className="insp muted small-text" style={{ paddingBottom: 8 }}>First clip of the episode — no transition into it.</div>
+            )}
+            {!cueSel && selClip && transInto.has(selClip.id) && (
               <div className="insp" style={{ paddingBottom: 0 }}>
                 <label className="trans-row">Transition into this clip
                   <TransSelect info={data.transitions} value={selClip.tin} onChange={(v) => setTransition(selClip.id, v)} />
                 </label>
+                <div className="muted small-text" style={{ padding: "0 0 8px", textTransform: "none", letterSpacing: 0, fontSize: 12 }}>
+                  {selClip.tin
+                    ? `${TLABEL[selClip.tin] || selClip.tin} on this clip (overrides ${TLABEL[data.transitions.default]}).`
+                    : data.transitions.default === "auto"
+                      ? "Automatic for this show: Render picks a style on picture jumps. Choose one here to use it on this clip."
+                      : !cutIds.has(selClip.id)
+                        ? "The picture continues from the clip before. A transition here still plays at this clip's start."
+                        : "Manual: this clip is a hard cut until you pick a style."}
+                </div>
               </div>
             )}
-            {!cueSel && selClip && <Inspector c={selClip} clipboard={clipboard?.from || null} onLock={() => toggleLock()} onCopy={copyClip} onPaste={pasteClip} fl={flags[selClip.id] || []} approved={approved.includes(selClip.id)} lip={selClip.row != null && lipSet.has(selClip.row)}
+            {!cueSel && selClip && <Inspector c={selClip} clipboard={clipboard?.from || null} onLock={() => toggleLock()} onCopy={copyClip} onPaste={pasteClip} onPasteV2={pasteOnV2} fl={flags[selClip.id] || []} approved={approved.includes(selClip.id)} lip={clipRows(selClip).some((r) => lipSet.has(r))}
               D={D} S={S} srcDur={durOf(selClip.media)}
-              onChange={(c) => updateSel(c)} onApprove={() => toggleApprove()} onReset={resetClip}
-              track={selV2 >= 0 ? 2 : 1} onCopyToV2={() => selClip && copyToV2(selClip)}
+              onChange={(c) => updateSel(c)} onMotion={setSelMotion} onApprove={() => toggleApprove()} onReset={resetClip}
+              track={selV2 >= 0 ? 2 : 1} onCopyToV2={() => selClip && copyToV2(selClip)} v2Locked={!!tracks.v2?.locked}
               onGenerate={() => {
                 const ord = [...clips].sort((x, y) => x.t0 - y.t0); const k = ord.findIndex((x) => x.id === selClip.id);
                 const prev = k > 0 ? ord[k - 1] : clips.filter((x) => x.t1 <= selClip.t0 + 1).pop(); const next = k >= 0 ? ord[k + 1] : clips.find((x) => x.t0 >= selClip.t1 - 1);
                 setGenClip({ id: selClip.id, label: label(selClip), row: selClip.row, t0: selClip.t0, t1: selClip.t1, s0: selClip.s0, s1: selClip.s1,
                   dub_text: selClip.dub_text, src_text: selClip.src_text, media: selClip.media, prev_text: prev?.dub_text || "", next_text: next?.dub_text || "",
-                  lip: selClip.row != null && lipSet.has(selClip.row), flags: (flags[selClip.id] || []).filter((f) => f.sev !== "info").map((f) => f.msg) });
+                  lip: clipRows(selClip).some((r) => lipSet.has(r)), flags: (flags[selClip.id] || []).filter((f) => f.sev !== "info").map((f) => f.msg) });
                 if (!inspOpen) toggleInsp(); }}
               onPlay={() => { seek(selClip.t0); if (!playing) togglePlay(); }} onDelete={() => doDelete(false)}
               onFitSentence={() => {
@@ -1272,7 +1557,7 @@ export default function Editor() {
       <BinPanel onFold={toggleBin} eid={eid!} bin={bin} clips={[...clips, ...v2]} srcMedia={srcMedia} onShow={showImport} onImport={importFiles} onRemove={removeImport}
         onImportPath={async (path) => { try { const x = await api.post<Imp>(`/api/episodes/${eid}/imports/path`, { path }); say(`${x.name} imported`); loadBin(); } catch (e: any) { say(e.message, true); } }}
         onShowSource={() => { setSrcMedia(null); if (!srcOpen) toggleSrc(); }} onTrack={(lang) => setTrackDlg(lang)} labels={data.labels} />}
-      <TimelineView eid={eid!} holes={data.timeline.holes || []} clips={clips} flags={flags} approved={approved} total={total} zoom={zoom} setZoom={setZoom} fitZoom={fitZoom}
+      <TimelineView eid={eid!} thumbRev={proxy.rev || 0} holes={data.timeline.holes || []} clips={clips} flags={flags} approved={approved} total={total} zoom={zoom} setZoom={setZoom} fitZoom={fitZoom}
         tool={tool} sel={sel} setSel={(id) => { setSel(id); setSelCue(null); }} seek={seek} subs={subs} labels={data.labels} lipSet={lipSet}
         scroller={scroller} scrollerW={scrollerW} playheadEl={playheadEl} t={tShow} srcDur={srcDur}
         markers={markers} snapOn={snapOn} setSnapOn={setSnapOn} snapPts={snapPts} srcStarts={data.src_sentences.map((x) => x.start_ms)} tRef={tRef}
@@ -1294,7 +1579,13 @@ export default function Editor() {
         onSnapshot={snap} pushUndo={(s) => { pushUndo(s); dirtyN.current++; setSaveState("editing"); }} />
       </div>
 
-      {problems.length > 0 && <div className="toast err" style={{ bottom: tlH + 20 }}>⚠ {problems[0]}</div>}
+      {problems.length > 0 && !hideProblems && (
+        <div className="toast err toast-closable" style={{ bottom: tlH + 20 }} role="status">
+          <span>⚠ {problems[0]}{problems.length > 1 ? ` · ${problems.length} issues` : ""}</span>
+          <button type="button" className="toast-x" title="Dismiss" aria-label="Dismiss"
+            onClick={() => setHideProblems(true)}>×</button>
+        </div>
+      )}
       {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.text}</div>}
       {showKeys && <KeysHelp onClose={() => setShowKeys(false)} />}
       {trackDlg && <TrackDialog lang={trackDlg} name={trackDlg === "dub" ? `S1 ${D}` : "S2 EN"} show={data.show.code} cur={styleOf(trackDlg)}
@@ -1306,10 +1597,59 @@ export default function Editor() {
 }
 
 // ---------------- inspector ----------------
-function Inspector({ c, fl, approved, lip, D, S, srcDur, clipboard, onChange, onApprove, onReset, onPlay, onDelete, onFitSentence, onLock, onCopy, onPaste, track, onCopyToV2, onGenerate }: {
+function MotionBlock({ c, locked, onMotion }: { c: Clip; locked: boolean; onMotion: (c: Clip, done: boolean) => void }) {
+  const z = c.zoom && c.zoom > 1 ? c.zoom : 1;
+  const px = c.pan_x ?? 0, py = c.pan_y ?? 0;
+  const zoomed = z > 1.001;
+  const put = (nz: number, nx: number, ny: number, done: boolean) => onMotion(applyMotion(c, nz, nx, ny), done);
+  const pad = useRef<HTMLDivElement>(null);
+  const fromPtr = (e: React.PointerEvent, done: boolean) => {
+    const r = pad.current?.getBoundingClientRect(); if (!r) return;
+    put(Math.max(z, 1.2), clamp((e.clientX - r.left) / r.width, 0, 1) * 2 - 1,
+      clamp((e.clientY - r.top) / r.height, 0, 1) * 2 - 1, done);
+  };
+  return (
+    <fieldset className="motion" disabled={locked}>
+      <div className="lbl muted small-text">Motion · zoom and position</div>
+      <label className="motion-row">Zoom {Math.round(z * 100)}%
+        <input type="range" min={1} max={MOTION_Z_MAX} step={0.05} value={z}
+          onChange={(e) => put(parseFloat(e.target.value), px, py, false)}
+          onPointerUp={() => put(z, px, py, true)} onPointerCancel={() => put(z, px, py, true)} />
+      </label>
+      <div className="motion-xy" style={{ opacity: zoomed ? 1 : 0.55 }}>
+        <div className="pad" ref={pad} title="Drag: which part of the picture stays in frame (left / right / top / bottom)"
+          onPointerDown={(e) => { (e.target as HTMLElement).setPointerCapture(e.pointerId); fromPtr(e, false); }}
+          onPointerMove={(e) => { if (e.buttons) fromPtr(e, false); }}
+          onPointerUp={(e) => fromPtr(e, true)}>
+          <span className="pad-dot" style={{ left: `${50 + px * 50}%`, top: `${50 + py * 50}%` }} />
+        </div>
+        <div className="motion-sliders">
+          <label>Position X · {px < -0.05 ? "left" : px > 0.05 ? "right" : "center"}
+            <input type="range" min={-1} max={1} step={0.05} value={px} disabled={!zoomed}
+              onChange={(e) => put(z, parseFloat(e.target.value), py, false)}
+              onPointerUp={() => put(z, px, py, true)} onPointerCancel={() => put(z, px, py, true)} />
+          </label>
+          <label>Position Y · {py < -0.05 ? "top" : py > 0.05 ? "bottom" : "center"}
+            <input type="range" min={-1} max={1} step={0.05} value={py} disabled={!zoomed}
+              onChange={(e) => put(z, px, parseFloat(e.target.value), false)}
+              onPointerUp={() => put(z, px, py, true)} onPointerCancel={() => put(z, px, py, true)} />
+          </label>
+          <div className="nudge">
+            {([[0, 0, "Center"], [-1, 0, "Left"], [1, 0, "Right"], [0, -1, "Top"], [0, 1, "Bottom"]] as const).map(([x, y, l]) =>
+              <button key={l} type="button" disabled={!zoomed} onClick={() => put(z, x, y, true)}>{l}</button>)}
+          </div>
+        </div>
+      </div>
+      {zoomed && <button className="small ghost" type="button" onClick={() => put(1, 0, 0, true)}>Reset zoom</button>}
+      <div className="muted small-text" style={{ textTransform: "none", letterSpacing: 0 }}>The program monitor's box is the final video frame. Zoom crops inside that box (black around it is not in the file). Drag the square to pick left / right / top / bottom. Render burns it into the clip.</div>
+    </fieldset>
+  );
+}
+
+function Inspector({ c, fl, approved, lip, D, S, srcDur, clipboard, onChange, onMotion, onApprove, onReset, onPlay, onDelete, onFitSentence, onLock, onCopy, onPaste, onPasteV2, track, onCopyToV2, v2Locked, onGenerate }: {
   c: Clip; fl: Flag[]; approved: boolean; lip: boolean; D: string; S: string; srcDur: number; clipboard: string | null;
-  onChange: (c: Clip) => void; onApprove: () => void; onReset: () => void; onPlay: () => void; onDelete: () => void; onFitSentence: () => void;
-  onLock: () => void; onCopy: () => void; onPaste: (keepSpeed: boolean) => void; track: 1 | 2; onCopyToV2: () => void; onGenerate: () => void;
+  onChange: (c: Clip) => void; onMotion: (c: Clip, done: boolean) => void; onApprove: () => void; onReset: () => void; onPlay: () => void; onDelete: () => void; onFitSentence: () => void;
+  onLock: () => void; onCopy: () => void; onPaste: (keepSpeed: boolean) => void; onPasteV2: () => void; track: 1 | 2; onCopyToV2: () => void; v2Locked: boolean; onGenerate: () => void;
 }) {
   const lk = !!c.locked;
   const sp = speedOf(c);
@@ -1321,8 +1661,8 @@ function Inspector({ c, fl, approved, lip, D, S, srcDur, clipboard, onChange, on
     <div className="insp">
       <div className="insp-title">{track === 2 && <span className="chip chip-violet" title="This clip is on V2, over V1">V2</span>}{label(c)} <span className="arrow">←</span> {S} {fmt(c.s0)} {lip && <span className="chip chip-violet" title="lip-sync row">lips</span>}
         {lk && <span className="chip chip-grey" title="Locked: no edit can change it">🔒 locked</span>}</div>
-      <div className="insp-block"><div className="lbl">{D} line · {fmt(c.t0)}–{fmt(c.t1)} · {((c.t1 - c.t0) / 1000).toFixed(2)} s</div>{c.dub_text || <span className="muted">—</span>}</div>
-      <div className="insp-block"><div className="lbl">{S} footage · {((c.s1 - c.s0) / 1000).toFixed(2)} s</div>{c.src_text || <span className="muted">—</span>}</div>
+      <div className="insp-block"><div className="lbl">{D} {clipRows(c).length > 1 ? `lines ${clipRows(c)[0]}–${clipRows(c)[clipRows(c).length - 1]}` : "line"} · {fmt(c.t0)}–{fmt(c.t1)} · {((c.t1 - c.t0) / 1000).toFixed(2)} s</div><div style={{ whiteSpace: "pre-wrap" }}>{c.dub_text || <span className="muted">—</span>}</div></div>
+      <div className="insp-block"><div className="lbl">{S} footage · {((c.s1 - c.s0) / 1000).toFixed(2)} s</div><div style={{ whiteSpace: "pre-wrap" }}>{c.src_text || <span className="muted">—</span>}</div></div>
       <div className="row" style={{ alignItems: "baseline", gap: 10 }}>
         <span className={`speed ${cls}`}>×{sp.toFixed(2)}</span>
         <span className="muted small-text">{sp < 0.97 ? "slow motion" : sp > 1.03 ? "faster than real" : "real speed"}</span>
@@ -1343,6 +1683,7 @@ function Inspector({ c, fl, approved, lip, D, S, srcDur, clipboard, onChange, on
             <button key={l as string} onClick={() => onChange(slip(c, d as number, srcDur))}>{l}</button>)}
         </div>
       </fieldset>
+      <MotionBlock c={c} locked={lk} onMotion={onMotion} />
       {fl.length > 0 && <div className="insp-flags">
         {fl.map((f, k) => <div key={k} className="insp-flag"><span className={`fdot ${f.approved ? "ok" : f.sev}`} style={{ width: 8, height: 8, borderRadius: 4, display: "inline-block" }} />{f.msg}</div>)}
       </div>}
@@ -1355,10 +1696,11 @@ function Inspector({ c, fl, approved, lip, D, S, srcDur, clipboard, onChange, on
         <button className="ghost danger" disabled={lk} onClick={onDelete} title={track === 2 ? "Remove from V2 (V1 shows again)" : "Delete leaves a gap to fill (⇧Delete: the clip before takes its place)"}>Delete</button>
       </div>
       <div className="insp-actions">
-        <button className="small" onClick={onCopy} title="Copy this clip's footage (⌘C)">Copy footage</button>
-        <button className="small" disabled={!clipboard || lk} onClick={() => onPaste(false)} title="Paste the copied footage, fitted to this slot (⌘V)">Paste{clipboard ? ` ${clipboard}` : ""}</button>
-        <button className="small ghost" disabled={!clipboard || lk} onClick={() => onPaste(true)} title="Paste from the copied in-point at the copied clip's speed (⇧⌘V)">… keep speed</button>
+        <button className="small" onClick={onCopy} title="Copy this clip (⌘C). ⌘V then pastes it on V2 at the playhead">Copy footage</button>
+        <button className="small" disabled={!clipboard || lk} onClick={() => onPaste(false)} title="Paste the copied footage onto this clip, fitted to its slot">Paste onto clip{clipboard ? ` ${clipboard}` : ""}</button>
+        <button className="small ghost" disabled={!clipboard || lk} onClick={() => onPaste(true)} title="Paste from the copied in-point at the copied clip's speed (⇧⌘V onto this clip)">… keep speed</button>
         {track === 1 && <button className="small ghost" onClick={onCopyToV2} title="Put a copy of this footage on V2 above it (then change the V2 copy; V1 stays as it was)">⧉ Copy to V2</button>}
+        <button className="small" disabled={!clipboard || v2Locked} onClick={onPasteV2} title="Paste the copied clip on V2 at the playhead, same length and speed (⌘V)">▲ Paste on V2</button>
       </div>
     </div>
   );
@@ -1499,7 +1841,7 @@ function SourceList({ sents, clips, onPick, onUse, canUse }: { sents: Sentence[]
 const H = { ruler: 24, marks: 16, flags: 14, v2: 46, v1: 64, auto: 30, src: 44, a1: 46, s: 26 };
 
 function TimelineView(p: {
-  eid: string; clips: Clip[]; flags: Record<string, Flag[]>; approved: string[]; total: number; zoom: number; setZoom: (z: number) => void; fitZoom: () => void;
+  eid: string; thumbRev: number; clips: Clip[]; flags: Record<string, Flag[]>; approved: string[]; total: number; zoom: number; setZoom: (z: number) => void; fitZoom: () => void;
   tool: Tool; sel: string | null; setSel: (id: string | null) => void; seek: (t: number) => void; subs: { dub: Cue[]; en: Cue[] }; labels: string[]; lipSet: Set<number>;
   scroller: React.RefObject<HTMLDivElement>; scrollerW: React.MutableRefObject<number>; playheadEl: React.RefObject<HTMLDivElement>; t: number; srcDur: number;
   onRoll: (i: number, t: number, done: boolean) => void; onSlip: (track: 1 | 2, i: number, d: number, done: boolean, base: Clip) => void; onRazor: (t: number) => void;
@@ -1742,11 +2084,17 @@ function TimelineView(p: {
         {w > 34 && <div className="cl">{c.locked ? "🔒 " : ""}{c.broll ? <span className="broll-tag">B-roll</span> : null}{label(c)}</div>}
         {w > 70 && c.zoom ? <span className="zoom-tag" title={`A repeat of footage used before, shown zoomed in ×${c.zoom}`}>repeat</span> : null}
         {w > 46 && <span className="cs" style={{ color: sp < 0.67 || sp > 1.5 ? "var(--yellow)" : undefined }}>×{sp.toFixed(2)}</span>}
-        {w > 80 && c.row != null && p.lipSet.has(c.row) && <span className="lipi">👄</span>}
+        {w > 80 && clipRows(c).some((r) => p.lipSet.has(r)) && <span className="lipi">👄</span>}
         {p.tool === "select" && <span className="edge l" onPointerDown={(e) => trimDown(e, track, i, "l")} />}
-        {p.cutIds.has(c.id) && (() => { const st = c.tin || p.trans.default; return (
-          <span className={`cut-fx ${st !== "none" ? "on" : ""} ${c.tin ? "own" : ""}`} title={`Transition at this cut: ${TLABEL[st] || st}${c.tin ? "" : " (show default)"} — click to change`}
-            onPointerDown={(e) => { e.stopPropagation(); setTmenu(tmenu === c.id ? null : c.id); }}>{st !== "none" ? "✦" : "│"}</span>); })()}
+        {(p.cutIds.has(c.id) || c.tin) && (() => {
+          const picked = c.tin;
+          const st = picked || p.trans.default;
+          const inheritAuto = !picked && p.trans.default === "auto";
+          const hard = picked === "none" || (!picked && p.trans.default !== "auto");
+          return (
+          <span className={`cut-fx ${picked && picked !== "none" ? "on" : ""} ${picked ? "own" : ""} ${inheritAuto ? "def" : ""}`}
+            title={`Transition at this cut: ${TLABEL[st] || st}${picked ? "" : " (show default)"} — click to change`}
+            onPointerDown={(e) => { e.stopPropagation(); setTmenu(tmenu === c.id ? null : c.id); }}>{hard ? "│" : "✦"}</span>); })()}
         {p.tool === "select" && <span className="edge r" onPointerDown={(e) => trimDown(e, track, i, "r")} />}
       </div>
     );
@@ -1754,11 +2102,13 @@ function TimelineView(p: {
 
   const thumbsFor = (c: Clip, w: number, laneH = H.v1) => {
     if (c.media) return null;                                       // an imported clip: no frames from the source video
-    const th = laneH - 8; const n = w < 24 ? 0 : clamp(Math.ceil(w / th), 1, 14);
-    if (!n) return null;
+    const n = thumbTileCount(w, laneH, zoom);
+    const s0 = c.s0 || 0, s1 = c.s1 || 0;
+    const span = Math.max(s1 - s0, 1);
     return Array.from({ length: n }, (_, k) => {
-      const ms = Math.round((c.s0 + ((k + 0.5) / n) * (c.s1 - c.s0)) / 500) * 500;
-      return <img key={k} src={`/api/episodes/${p.eid}/thumb?ms=${ms}&h=80`} loading="lazy" style={{ width: th }} alt="" draggable={false} />;
+      const raw = s0 + ((k + 0.5) / n) * span;
+      const ms = clamp(Math.round(raw / 500) * 500, s0, Math.max(s0, s1 - 1));
+      return <ClipThumb key={`${p.thumbRev}-${k}`} eid={p.eid} ms={ms} h={80} rev={p.thumbRev} />;
     });
   };
 
@@ -1932,11 +2282,11 @@ function BinPanel({ eid, bin, clips, srcMedia, labels, onShow, onImport, onImpor
 
 function TransSelect({ info, value, onChange }: { info: TransInfo; value?: string; onChange: (v: string | null) => void }) {
   return (
-    <select value={value || ""} onChange={(e) => onChange(e.target.value || null)}>
+    <select value={value ?? ""} onChange={(e) => onChange(e.target.value || null)}>
+      <option value="">{`Show default (${TLABEL[info.default]})`}</option>
       {info.styles.map((x, k) => <option key={x.id} value={x.id}>{x.label}{k === 0 && x.uses ? " (most used)" : ""}</option>)}
       <option value="auto">Automatic (rotation)</option>
       <option value="none">None (hard cut)</option>
-      <option value="">Show default ({TLABEL[info.default]})</option>
     </select>
   );
 }
@@ -1956,7 +2306,9 @@ function TrackDialog({ lang, name, show, cur, edited, n, onClose, onSave, onImpo
           <div className="muted small-text">Style of the {lang === "dub" ? "dub" : "English"} subtitle video for every episode of {show}, used from the next Render. The program monitor shows it.</div>
           <div className="kv">
             <label>Style<select value={st.style} onChange={(e) => { const v = e.target.value as "box" | "strip"; setSt({ ...st, style: v, size: String(STYLE_DEFAULT[v].size) }); }}>
-              <option value="box">Box (white text on a soft box)</option><option value="strip">Strip (covers burned-in captions)</option></select></label>
+              <option value="box">{SUB_STYLE_LABEL.box}</option>
+              <option value="strip">{SUB_STYLE_LABEL.strip}</option>
+            </select></label>
             <label>Text size (px on 1080)<input value={st.size} onChange={(e) => setSt({ ...st, size: e.target.value })} placeholder={String(STYLE_DEFAULT[st.style].size)} /></label>
             {box && <label>From the bottom (px)<input value={st.bottom} onChange={(e) => setSt({ ...st, bottom: e.target.value })} placeholder="71" /></label>}
             {box && <label>Box shade (%)<input value={st.alpha} onChange={(e) => setSt({ ...st, alpha: e.target.value })} placeholder="30" /></label>}
@@ -1966,7 +2318,7 @@ function TrackDialog({ lang, name, show, cur, edited, n, onClose, onSave, onImpo
             <button className="ghost" onClick={() => onSave(box ? { style: "box", ...STYLE_DEFAULT.box } : { style: "strip", size: STYLE_DEFAULT.strip.size })}>House default</button>
           </div>
           <hr style={{ border: 0, borderTop: "1px solid var(--line)", margin: 0 }} />
-          <div className="muted small-text">{n} subtitles{edited ? " · edited in Dub Studio" : " · as the pipeline made them"}. Importing an SRT replaces this track (for example a human translation, or when Google translation was blocked); undo with ⌘Z.</div>
+          <div className="muted small-text">{n} subtitles{edited ? " · edited in Mirror Video" : " · as the pipeline made them"}. Importing an SRT replaces this track (for example a human translation, or when Google translation was blocked); undo with ⌘Z.</div>
           <div className="row" style={{ gap: 8 }}>
             <button onClick={() => file.current?.click()}>Import an SRT…</button>
             <input ref={file} type="file" accept=".srt,.txt" hidden onChange={(e) => e.target.files?.[0] && onImport(e.target.files[0])} />
@@ -1983,7 +2335,7 @@ function KeysHelp({ onClose }: { onClose: () => void }) {
     ["Space", "play / pause"], ["J / L", "back / forward 2 s"], ["← →", "one frame"], ["⇧← ⇧→", "one second"], ["↑ ↓", "previous / next clip"],
     ["N / ⇧N", "next / previous flag"], ["A", "approve the clip"], ["V", "select tool"], ["C", "razor tool"], ["⇧C", "cut at the playhead"], ["drag an edge", "trim that clip (in = gap, out = overwrite)"], ["⌥ + drag an edge", "move the cut (both clips change)"], [".", "marked In→Out onto V2 at the playhead"], ["⇧Delete", "delete and let the clip before fill"],
     ["Y", "slip tool"], ["I / O", "mark In / Out on the source"], ["F", "replace the clip with In→Out"], ["Delete", "remove the clip (leaves a gap; on V2: V1 shows again)"],
-    ["⌘C", "copy: the source clip (start → end) after a click on the source monitor, else the selected clip"], ["⌘V", "paste: onto the selected clip, into a gap at the playhead, or on V2 at the playhead"], ["⇧⌘V", "paste keeping the copied speed"], ["⇧L", "lock / unlock the clip"],
+    ["⌘C", "copy: the source clip (start → end) after a click on the source monitor, else the selected clip"], ["⌘V", "paste a copied V1 clip on V2 at the playhead; a source copy still goes onto the selected clip, a gap, or V2"], ["⇧⌘V", "paste keeping the copied speed onto another clip"], ["⇧L", "lock / unlock the clip"],
     ["S", "snapping on / off"], ["M", "QC note at the playhead"], ["/", "split the selected subtitle at the playhead"],
     ["⌘Z / ⇧⌘Z", "undo / redo"], ["⌘S", "save a version"], ["+ / −", "zoom"], ["\\", "fit the whole episode"], ["⌘ + scroll", "zoom at the mouse"], ["Esc", "deselect"],
   ];

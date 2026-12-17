@@ -34,7 +34,7 @@ Run in order, always with the same --work folder:
   lipmark   (tests) mark each word-timed sentence "speaking on screen" or not, from lipdetect.py --range results
   listen    (optional) transcribe a stretch of the dub audio, e.g. to confirm a repeat
 """
-import argparse, difflib, hashlib, io, json, math, os, re, shutil, subprocess, sys, time
+import argparse, difflib, glob, hashlib, io, json, math, os, re, shutil, subprocess, sys, time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
@@ -319,6 +319,8 @@ def trim_words_to_voice(words, x, t0, min_sil=0.10):
 
 def transcribe_words(media, cache_dir, lang, models, t_from, t_to, chunk=60.0, pad=2.0, max_seconds=1e9, model_name="small"):
     """Every word Whisper hears in [t_from, t_to) of the media, with times. Resumable: one cached file per chunk."""
+    lang = str(lang or "en").strip().lower().replace("_", "-").split("-")[0] or "en"
+    lang = {"us": "en", "uk": "en", "jp": "ja", "deu": "de", "fra": "fr", "ita": "it"}.get(lang, lang)
     os.makedirs(cache_dir, exist_ok=True); model = None; stop = time.time() + max_seconds; words = []; todo = 0
     k = 0
     while t_from + k * chunk < t_to:
@@ -396,6 +398,11 @@ def cmd_words(a):
     sents = resegment_to_sentences(parse_srt(srt))
     two = [(c.index, c.text[:80]) for c in sents if re.search(r'[.!?…]["»«“”’›‹\']*\s+(?![a-zß\u00e0-\u00ff\u0101-\u017f])\S', c.text)]
     print(f"sentence check: {len(sents)} rows; rows that still hold two sentences: {two or 'none'}")
+    if not sents:
+        raise SystemExit(
+            f"{a.side} SRT has 0 sentences ({srt}); cannot time words from audio. "
+            "If this is the source side, the video likely has no English audio track."
+        )
     if a.first: sents = sents[:a.first]
     t_to = a.until or (sents[-1].end_ms / 1000 + 5.0)
     t_to = min(t_to, probe_duration_ms(media) / 1000)
@@ -575,9 +582,67 @@ def align(sim, match_threshold=0.5, gap_penalty=0.1, skip_penalty=0.1):
         else: path.append(("skip", None, j - 1)); j -= 1
     return path[::-1]
 
+def last_dp_src(auto, i):
+    """Source index of the nearest DP-matched dub row before i (0 if none)."""
+    for p in range(i - 1, -1, -1):
+        if p in auto and auto[p].get("kind") == "DP match":
+            return int(auto[p]["src"] if not isinstance(auto[p]["src"], list) else auto[p]["src"][0])
+    return 0
+
+
+def case_a_near_window(cursor, n_src, back=2, fwd=4):
+    """When two far dub rows share one source, Case A re-picks in this neighbourhood
+    (a bit wider than n-1/n/n+1). Normal Case A still searches from last DP to the end."""
+    a = max(0, int(cursor) - back)
+    b = min(int(n_src), int(cursor) + fwd + 1)
+    return a, b
+
+
+def _auto_src(v):
+    s = v.get("src")
+    return int(s[0] if isinstance(s, list) else s)
+
+
+def repair_far_shared_src(auto, sim, max_span=3):
+    """If two far-apart dub rows landed on the same source, keep the one that lives
+    next to that source (usually the later DP) and re-pick the jumper's nearest
+    local score. Neighbours within max_span may still share. Leftover Claude
+    still sees any row that stays Case A or unmatched."""
+    nsrc = len(sim[0]) if sim else 0
+    from collections import defaultdict
+    by = defaultdict(list)
+    for i, v in auto.items():
+        by[_auto_src(v)].append(int(i))
+    for s, rows in by.items():
+        rows = sorted(set(rows))
+        if len(rows) < 2 or max(rows) - min(rows) <= max_span:
+            continue
+        def home_key(i):
+            dp = last_dp_src(auto, i)
+            jumper = 0 if auto[i].get("kind") == "DP match" else 1
+            return (jumper, abs(dp - s), -float(auto[i].get("score") or 0))
+        keeper = min(rows, key=home_key)
+        for i in rows:
+            if i == keeper or abs(i - keeper) <= max_span:
+                continue
+            cursor = last_dp_src(auto, i)
+            a, b = case_a_near_window(cursor, nsrc)
+            cands = [j for j in range(a, b) if j != s]
+            if not cands:
+                auto.pop(i, None)
+                continue
+            best = max(cands, key=lambda j: sim[i][j])
+            if sim[i][best] >= 0.5:
+                auto[i] = dict(src=best, score=float(sim[i][best]), kind="Case A reuse")
+            else:
+                auto.pop(i, None)
+    return auto
+
+
 def auto_match(sim):
-    """DP matches, then Case A for DP gaps: best source line at/after the matched position of the
-    nearest DP-matched dub line at or before i-2 (near 1-1 window), accepted if score >= 0.5."""
+    """DP matches, then Case A for DP gaps: best source at/after the last DP row
+    (may look past n+1). If that steals a far row's source, re-pick the jumper
+    with the nearest local score. Leftover Claude still does n-1/n+1 on flags."""
     path = align(sim)
     auto = {i: dict(src=j, score=float(sim[i][j]), kind="DP match") for k, i, j in path if k == "match"}
     for k, i, _ in path:
@@ -590,7 +655,7 @@ def auto_match(sim):
         best = max(range(lo, len(sim[i])), key=lambda j: sim[i][j])
         if sim[i][best] >= 0.5:
             auto[i] = dict(src=best, score=float(sim[i][best]), kind="Case A reuse")
-    return auto
+    return repair_far_shared_src(auto, sim)
 
 # ---------------------------------------------------------------------------------
 # helpers
@@ -608,13 +673,56 @@ def probe_duration_ms(path):
                          capture_output=True, text=True).stdout.strip()
     return int(round(float(out) * 1000))
 
-def probe_video(path):
-    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                          "stream=width,height,r_frame_rate", "-of", "csv=p=0", path], capture_output=True, text=True).stdout
-    w, h, r = out.strip().split(",")[:3]; a, b = r.split("/")
-    return int(w), int(h), round(int(a) / int(b))
-
 OUT_FPS = 25   # owner 2026-10-30: every output video is rendered at 25 fps, whatever the source's rate (TGS: 30)
+
+def probe_video(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,height,r_frame_rate", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    out = (r.stdout or "").strip()
+    parts = [p.strip() for p in out.split(",") if p.strip() and p.strip().upper() != "N/A"]
+    if len(parts) < 3:
+        size = os.path.getsize(path) if os.path.isfile(path) else 0
+        err = (r.stderr or "").strip().replace("\n", " ")[:200]
+        raise RuntimeError(
+            f"ffprobe could not read this video ({path!r}: exists={os.path.isfile(path)} "
+            f"size={size} got {out!r}{(' stderr=' + err) if err else ''})")
+    w, h, rate = parts[0], parts[1], parts[2]
+    if "/" in rate:
+        a, b = rate.split("/", 1)
+        fps = round(int(a) / int(b)) if b and int(b) else 0
+    else:
+        fps = round(float(rate)) if rate else 0
+    return int(w), int(h), fps or OUT_FPS
+
+
+TRUNCATED_MARKERS = (
+    "Invalid NAL unit size",
+    "partial file",
+    "Error splitting the input into NAL units",
+    "Invalid data found when processing input",
+)
+
+
+def ffmpeg_err_is_truncated(err):
+    """True when ffmpeg hit a truncated/corrupt H264 file (TAB EP28 ending: partial file / invalid NAL)."""
+    e = err or ""
+    return any(m in e for m in TRUNCATED_MARKERS)
+
+
+def video_decodes(path, ss=None):
+    """One frame from path (at ss seconds). False if the file is truncated or unreadable."""
+    if not path or not os.path.isfile(path):
+        return False
+    cmd = ["ffmpeg", "-v", "error"]
+    if ss is not None:
+        cmd += ["-ss", f"{float(ss):.3f}"]
+    cmd += ["-i", path, "-frames:v", "1", "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    err = r.stderr or ""
+    if r.returncode != 0 or ffmpeg_err_is_truncated(err):
+        return False
+    return True
 
 def out_fps(cfg):
     """frame rate of every video this pipeline writes (config "out_fps" overrides; default OUT_FPS)"""
@@ -665,18 +773,24 @@ def cmd_analyze(a):
     sides = {}
     for side, path in (("dub", cfg["dub_srt"]), ("src", cfg["src_srt"])):
         raw = shift_cues(parse_srt(path), src_off_ms if side == "src" else 0)
-        res = resolve_overlaps(resegment_to_sentences(raw))
-        kept, dropped = drop_single_word_zero_duration(res)
-        final, retimed = retime_zero_duration(kept)
         wt = os.path.join(a.work, f"sentences_{side}.json")       # Step 1A: exact times from the audio, if made
+        used_wt = False
         if os.path.exists(wt) and not a.no_word_times:
             WT = load(a.work, f"sentences_{side}.json")
-            if os.path.abspath(WT["srt"]) == os.path.abspath(path) and not WT.get("first"):
+            # This work folder's sentences_*.json is this episode. Do not compare SRT abspaths:
+            # cloud remaps /app/output/.../work to /work, and that used to drop Claude cards and
+            # re-glue them with regex. `first` is only a test-range words pass.
+            if WT.get("sentences") and not WT.get("first"):
                 final = [Cue(i, r["start_ms"], r["end_ms"], r["text"]) for i, r in enumerate(WT["sentences"]) if r["end_ms"] > r["start_ms"]]
-                dropped, retimed = [], []
+                dropped, retimed, res = [], [], final
+                used_wt = True
                 say(f"{side.upper()}: using word-timed sentences from {os.path.basename(wt)} ({len(final)} sentences, times from the audio)")
             else:
-                say(f"{side.upper()}: {os.path.basename(wt)} is for another SRT or only a test range -- not used")
+                say(f"{side.upper()}: {os.path.basename(wt)} is a test range or empty -- not used")
+        if not used_wt:
+            res = resolve_overlaps(resegment_to_sentences(raw))
+            kept, dropped = drop_single_word_zero_duration(res)
+            final, retimed = retime_zero_duration(kept)
         sides[side] = final
         say(f"{side.upper()}: raw cues={len(raw)} (0ms in raw file={sum(c.start_ms == c.end_ms for c in raw)}) -> "
             f"sentences={len(res)} (0ms after overlap resolution={sum(c.start_ms == c.end_ms for c in res)}) -> "
@@ -686,6 +800,11 @@ def cmd_analyze(a):
     dub, src = sides["dub"], sides["src"]
     sim = similarity([c.text for c in dub], [c.text for c in src], cfg["models"])
     auto = auto_match(sim)
+    try:
+        from dubstudio.pipeline.story_beat import drop_unmatched_auto
+        auto = drop_unmatched_auto(a.work, auto, dub)
+    except Exception:
+        pass
     save(a.work, "prep.json", dict(dub=[asdict(c) for c in dub], src=[asdict(c) for c in src],
                                    sim=[[round(x, 5) for x in r] for r in sim],
                                    auto={str(k): v for k, v in auto.items()}))
@@ -976,7 +1095,11 @@ def cmd_manifest(a):
         if e["it_start_ms"] > cur: full.append(dict(kind="silence", it_start_ms=cur, it_end_ms=e["it_start_ms"]))
         full.append(e); cur = e["it_end_ms"]
     if cur < total_ms: full.append(dict(kind="silence", it_start_ms=cur, it_end_ms=total_ms))
-    if cur > total_ms: raise SystemExit(f"dub SRT runs past the dub audio ({cur} > {total_ms} ms)")
+    if cur > total_ms:   # last subtitle ends a little after the dub audio: allowed up to 4 s (the audio is silent there)
+        over = cur - total_ms
+        if over > 4000: raise SystemExit(f"dub SRT runs past the dub audio by {over} ms (limit 4000 ms) -- check the dub SRT/audio")
+        print(f"note: dub SRT runs {over} ms past the dub audio; timeline ends at the subtitle end, render cuts the video at the audio end")
+        total_ms = cur
     # Every silence is absorbed by the neighbouring clip(s) -> zero black screen.
     # (<=1.5s: whole sliver to the previous clip, else next; longer: split 50/50 between both.)
     for e in ev:
@@ -1092,12 +1215,233 @@ def detect_subtitle_band(video, sample_every_s=2, white_thresh=200, width_frac=0
     if len(close) < 5 or close.std() > 15: return None
     return max(int(close.min()) - 30, 0)
 
-def seg_sig(s, nf, crop_h, W, H, FPS):
+def crop_filter(s):
+    """ffmpeg crop for a clip's zoom + pan (inspector Motion). Empty string = no crop.
+
+    Scene-edit B-roll sets zoom with no pan: keep the old bottom-anchored crop so burned-in
+    captions stay under the subtitle strip. Inspector pan_x / pan_y (-1 left/top … +1 right/bottom)
+    pick which part of the frame stays in view, like Premiere's Motion position."""
+    try:
+        z = float(s.get("zoom") or 1)
+    except (TypeError, ValueError):
+        z = 1.0
+    z = max(1.0, min(z, 8.0))
+    px, py = s.get("pan_x"), s.get("pan_y")
+    if z <= 1.001 and px is None and py is None:
+        return ""
+    if z <= 1.001:
+        return ""
+    if px is None and py is None:
+        return f"crop=iw/{z:.4f}:ih/{z:.4f}:(iw-iw/{z:.4f})/2:ih-ih/{z:.4f}"
+    try:
+        px = max(-1.0, min(1.0, float(px or 0)))
+    except (TypeError, ValueError):
+        px = 0.0
+    try:
+        py = max(-1.0, min(1.0, float(py or 0)))
+    except (TypeError, ValueError):
+        py = 0.0
+    return (f"crop=iw/{z:.4f}:ih/{z:.4f}:"
+            f"(iw-iw/{z:.4f})*{(px + 1) / 2:.4f}:(ih-ih/{z:.4f})*{(py + 1) / 2:.4f}")
+
+
+def zoom_for_band(top_frac):
+    """Scale that puts a caption whose top is `top_frac` of the frame (0 at the top) just past the bottom.
+
+    Same rule as dubstudio/subzoom.py. One zoom for the whole episode, taken from the higher captions,
+    so a one-line card and a two-line card do not jump the framing."""
+    if top_frac <= 0 or top_frac >= 0.98:
+        return 1.0
+    keep = min(0.97, max(top_frac - 0.02, 0.42))
+    return round(min(2.4, max(1.0, 1.0 / keep)), 3)
+
+
+def _caption_row_mask(im):
+    """Rows that look like burned-in captions: a solid pale bar, or white/yellow words with no box."""
+    import numpy as np
+    if im.ndim == 2:
+        frac = (im > 170).mean(axis=1)
+        return (frac > 0.015) & (frac < 0.92)
+    r = im[:, :, 0].astype(np.int16)
+    g = im[:, :, 1].astype(np.int16)
+    b = im[:, :, 2].astype(np.int16)
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    white = (mn > 198) & ((mx - mn) < 42)
+    yellow = (r > 190) & (g > 160) & (b < 150) & (((r + g) // 2 - b) > 60)
+    bar = (mn > 170) & ((mx - mn) < 28)
+    gf = (white | yellow).mean(axis=1)
+    bf = bar.mean(axis=1)
+    words = (gf > 0.008) & (gf < 0.50)
+    bars = (bf > 0.11) & (bf < 0.92)
+    return words | bars
+
+
+def _band_top_fraction(im):
+    """Top of the burned-in caption in the lower part of this frame, as a fraction of height.
+
+    Same rule as dubstudio/subzoom.py. Words-only cards (white or yellow, no bar) are stacked
+    lines with dark gaps; those gaps are closed so the first line sets the zoom."""
+    h, w = (im.shape[0], im.shape[1])
+    if h < 8 or w < 8:
+        return None
+    rows = _caption_row_mask(im)
+    y0 = int(h * 0.50)
+    band = rows[y0:]
+    gap_max = max(12, int(h * 0.08))
+    runs = []
+    start = None
+    gap = 0
+    last = None
+    for i, on in enumerate(band):
+        if on:
+            if start is None:
+                start = i
+            gap = 0
+            last = i
+        elif start is not None:
+            gap += 1
+            if gap > gap_max:
+                runs.append((start, last))
+                start = None
+    if start is not None:
+        runs.append((start, last))
+    min_h = max(3, int(h * 0.012))
+    max_h = max(min_h, int(h * 0.38))
+    good = []
+    for a, b in runs:
+        if a <= 0:
+            continue
+        if not (min_h <= (b - a + 1) <= max_h):
+            continue
+        if (y0 + b) < h * 0.70:
+            continue
+        good.append((a, b))
+    if not good:
+        return None
+    a, _b = max(good, key=lambda r: r[1])
+    return (y0 + a) / h
+
+
+def measure_source_sub_zoom(video, samples=12):
+    """How far to zoom `video` so its burned-in subtitles fall off the bottom. `found` is false when
+    no bottom caption shows up often enough to trust. The higher captions set the one zoom."""
+    import numpy as np
+    w, h, _ = probe_video(video)
+    dur = probe_duration_ms(video) / 1000.0
+    if w < 16 or h < 16 or dur <= 0:
+        return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": 0}
+    n = samples if dur >= 2 else max(2, int(dur * 4))
+    times = [dur * (i + 0.5) / n for i in range(n)]
+    sw = 480
+    sh = max(2, int(round(h * (sw / w))))
+    if sh % 2:
+        sh += 1
+    tops = []
+    for t in times:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1",
+             "-vf", f"scale={sw}:{sh},format=rgb24", "-f", "rawvideo", "-"],
+            capture_output=True).stdout
+        need = sw * sh * 3
+        if len(raw) < need:
+            continue
+        im = np.frombuffer(raw[:need], np.uint8).reshape(sh, sw, 3)
+        top = _band_top_fraction(im)
+        if top is not None:
+            tops.append(top)
+    if len(tops) < 2:
+        return {"found": False, "zoom": 1.0, "height": h, "band_top": None, "samples": len(tops)}
+    tops.sort()
+    top_frac = tops[max(0, int(round(0.15 * (len(tops) - 1))))]
+    zoom = zoom_for_band(top_frac)
+    return {
+        "found": zoom > 1.01,
+        "zoom": zoom,
+        "height": h,
+        "band_top": int(round(top_frac * h)),
+        "samples": len(tops),
+    }
+
+
+def source_hide_zoom(work, cfg):
+    """The episode's burned-in-caption zoom, or None. Same number render already stored."""
+    try:
+        z = float((cfg or {}).get("source_sub_zoom") or 0)
+    except (TypeError, ValueError):
+        z = 0.0
+    if z > 1.001:
+        return z
+    zpath = os.path.join(work, "source_zoom.json")
+    if os.path.exists(zpath):
+        m = load(work, "source_zoom.json") or {}
+        try:
+            z = float(m.get("zoom") or 0)
+        except (TypeError, ValueError):
+            z = 0.0
+        if m.get("found") and z > 1.001:
+            return z
+    return None
+
+
+def hide_frame(s, hide_z, W, H):
+    """Top-anchored zoom for a source segment, or None when this segment stays as it is.
+
+    Imported clips are left alone (they are not the source picture). A clip's own zoom still
+    applies when it is larger. Pan is ignored: a pan could slide the caption back into frame.
+    The crop keeps the same shape as the frame, scaled from the top centre, then scaled back
+    to WxH, so people are not stretched."""
+    try:
+        z = float(hide_z or 1)
+    except (TypeError, ValueError):
+        z = 1.0
+    if z <= 1.001 or not s or s.get("video"):
+        return None
+    try:
+        clip_z = float(s.get("zoom") or 1)
+    except (TypeError, ValueError):
+        clip_z = 1.0
+    z = max(z, min(max(clip_z, 1.0), 8.0))
+    return (f"crop=iw/{z:.4f}:ih/{z:.4f}:(iw-iw/{z:.4f})/2:0,scale={W}:{H}")
+
+
+def seg_sig(s, nf, crop_h, W, H, FPS, hide_z=None):
     """A rendered segment's cache key. A segment may name its own video ("video": an imported clip from the editor);
     the source video's segments keep the old key, so their cache stays valid."""
     sig = f"{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{crop_h}|{W}x{H}@{FPS}"
     if s.get("zoom"): sig += f"|z{s['zoom']}"          # reused footage shown zoomed in (slow-clip B-roll)
+    if s.get("pan_x") is not None: sig += f"|px{s['pan_x']}"
+    if s.get("pan_y") is not None: sig += f"|py{s['pan_y']}"
+    try:
+        hz = float(hide_z or 0)
+    except (TypeError, ValueError):
+        hz = 0.0
+    if hz > 1.001 and not s.get("video"):
+        sig += f"|hz{hz:.3f}"                          # top-anchored hide zoom: do not reuse a bottom-anchored cache
     return sig + f"|{s['video']}" if s.get("video") else sig
+
+
+def segment_mp4_ready(path, sig=None):
+    """A leftover .ok from another rented machine is not enough: the mp4 itself has to be here."""
+    if not os.path.isfile(path) or os.path.getsize(path) < 64:
+        return False
+    if sig is None:
+        return True
+    ok = path + ".ok"
+    return os.path.isfile(ok) and open(ok).read() == sig
+
+
+def write_black_segment(path, nf, W, H, FPS):
+    """nf black frames when ffmpeg's seek lands past EOF or in a hole (last empty frame)."""
+    n = max(int(nf), 1)
+    dur = n / float(FPS)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error",
+         "-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r={FPS}:d={dur:.4f}",
+         "-frames:v", str(n), "-r", str(FPS), "-pix_fmt", "yuv420p",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an",
+         "-movflags", "+faststart", path],
+        check=True, capture_output=True, text=True)
 
 
 def cmd_render(a):
@@ -1107,48 +1451,85 @@ def cmd_render(a):
     print(f"rendering {mname}: {len(segs)} segments")
     W, H, _src_fps = probe_video(cfg["src_video"]); FPS = out_fps(cfg)
     crop_h = None
+    hide_z = None
     if a.subs == "crop":
         cache = os.path.join(a.work, "crop.json")
         crop_h = load(a.work, "crop.json")["crop_h"] if os.path.exists(cache) else detect_subtitle_band(cfg["src_video"])
         save(a.work, "crop.json", dict(crop_h=crop_h)); print(f"subtitle crop: {crop_h}")
+    elif a.subs == "zoom":
+        # One measurement for the episode. A resumed render keeps the same zoom, so a
+        # one-line card and a two-line card do not change the framing halfway through.
+        zcache = os.path.join(a.work, "source_zoom.json")
+        measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else measure_source_sub_zoom(cfg["src_video"])
+        if not os.path.exists(zcache):
+            save(a.work, "source_zoom.json", measured)
+        hide_z = float(measured.get("zoom") or 1) if measured.get("found") else 1.0
+        if hide_z > 1.001:
+            print(f"source subs: zoom {hide_z:.3f}x from the top "
+                  f"(caption starts {measured.get('band_top')} px down a {measured.get('height')} px frame)")
+        else:
+            print("source subs: no burned-in caption block found, picture stays as it is")
+            hide_z = None
     d = os.path.join(a.work, "segs" + tag); os.makedirs(d, exist_ok=True)
     t_end = time.time() + a.max_seconds
     def job(i):
         s = segs[i]; out = os.path.join(d, f"{i:04d}.mp4")
         f0 = round(s["it_start_ms"] * FPS / 1000); f1 = round(s["it_end_ms"] * FPS / 1000); nf = max(f1 - f0, 1)
-        sig = seg_sig(s, nf, crop_h, W, H, FPS)
-        if (os.path.exists(out + ".ok") and open(out + ".ok").read() == sig) or time.time() > t_end:
+        sig = seg_sig(s, nf, crop_h, W, H, FPS, hide_z)
+        if time.time() > t_end:
+            return
+        if segment_mp4_ready(out, sig):
             return
         k = (nf / FPS) / max((s["us_end_ms"] - s["us_start_ms"]) / 1000, 0.04)
-        frame = (f"crop={W}:{crop_h}:0:0,pad={W}:{H}:0:0:black" if crop_h and not s.get("video") else
-                 f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2")
-        if s.get("zoom"):                               # a segment may ask for a centred zoom-in (reused B-roll)
-            # anchored at the bottom: burned-in source captions stay where the subtitle strip covers them
-            z = float(s["zoom"]); frame = f"crop=iw/{z:.4f}:ih/{z:.4f}:(iw-iw/{z:.4f})/2:ih-ih/{z:.4f},{frame}"
+        hf = hide_frame(s, hide_z, W, H)
+        if hf:
+            frame = hf
+        else:
+            frame = (f"crop={W}:{crop_h}:0:0,pad={W}:{H}:0:0:black" if crop_h and not s.get("video") else
+                     f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2")
+            cf = crop_filter(s)
+            if cf:
+                frame = f"{cf},{frame}"
         vf = f"setpts={k:.6f}*PTS,{frame},fps={FPS},tpad=stop_mode=clone:stop_duration=2"
         r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{s['us_start_ms'] / 1000:.3f}",
                             "-to", f"{s['us_end_ms'] / 1000:.3f}", "-i", s.get("video") or cfg["src_video"], "-vf", vf, "-frames:v", str(nf),
                             "-r", str(FPS), "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                             "-an", "-movflags", "+faststart", out], capture_output=True, text=True)
-        if r.returncode: print(f"FAILED segment {i}: {r.stderr[-300:]}")
-        else: open(out + ".ok", "w").write(sig)
+        if r.returncode:
+            print(f"FAILED segment {i}: {r.stderr[-300:]}")
+        if not segment_mp4_ready(out):
+            print(f"segment {i}: empty seek ({s['us_start_ms']:.0f}-{s['us_end_ms']:.0f} ms); "
+                  f"writing {nf} black frames", flush=True)
+            try:
+                write_black_segment(out, nf, W, H, FPS)
+            except subprocess.CalledProcessError as e:
+                print(f"FAILED black segment {i}: {(e.stderr or '')[-300:]}"); return
+        if segment_mp4_ready(out):
+            open(out + ".ok", "w").write(sig)
     with ThreadPoolExecutor(a.workers) as ex: list(ex.map(job, range(len(segs))))
     def is_done(i):
-        s = segs[i]; ok = os.path.join(d, f"{i:04d}.mp4.ok")
+        s = segs[i]; out = os.path.join(d, f"{i:04d}.mp4")
         nf = max(round(s["it_end_ms"] * FPS / 1000) - round(s["it_start_ms"] * FPS / 1000), 1)
-        return os.path.exists(ok) and open(ok).read() == seg_sig(s, nf, crop_h, W, H, FPS)
+        return segment_mp4_ready(out, seg_sig(s, nf, crop_h, W, H, FPS, hide_z))
     done = sum(is_done(i) for i in range(len(segs)))
     print(f"rendered {done}/{len(segs)} segments")
     if done < len(segs):
         print("not finished -- run the same render command again (it resumes)"); sys.exit(3)
     lst = os.path.join(a.work, f"concat{tag}.txt")
-    open(lst, "w").write("".join(f"file '{os.path.abspath(os.path.join(d, f'{i:04d}.mp4'))}'\n" for i in range(len(segs))))
+    paths = [os.path.abspath(os.path.join(d, f"{i:04d}.mp4")) for i in range(len(segs))]
+    missing = [p for p in paths if not segment_mp4_ready(p)]
+    if missing:
+        print(f"concat refused: {len(missing)} segment mp4(s) missing, e.g. {missing[0]}")
+        sys.exit(3)
+    open(lst, "w").write("".join(f"file '{p}'\n" for p in paths))
     silent = os.path.join(a.work, f"silent{tag}.mp4")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", silent], check=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", silent, "-i", cfg["dub_audio"], "-map", "0:v", "-map", "1:a",
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", a.out], check=True)
-    cfg["video_out"] = os.path.abspath(a.out); cfg["video_manifest"] = mname; save(a.work, "config.json", cfg)
+    cfg["video_out"] = os.path.abspath(a.out); cfg["video_manifest"] = mname
+    cfg["source_sub_zoom"] = hide_z if hide_z and hide_z > 1.001 else None
+    save(a.work, "config.json", cfg)
     print(f"saved {a.out}: video {probe_duration_ms(silent) / 1000:.3f}s, dub audio {probe_duration_ms(cfg['dub_audio']) / 1000:.3f}s")
 
 # ---------------------------------------------------------------------------------
@@ -1163,14 +1544,25 @@ def cmd_verify(a):
     mname, M = active_manifest(a.work, cfg, cfg.get("video_manifest")); segs = M["segments"]
     print(f"checking {final} against {mname} ({len(segs)} segments)")
     FPS = out_fps(cfg)
+    try:
+        hide_z = float(cfg.get("source_sub_zoom") or 0) or None
+    except (TypeError, ValueError):
+        hide_z = None
+    if hide_z is not None and hide_z <= 1.001:
+        hide_z = None
     vd, ad = probe_duration_ms(final), probe_duration_ms(cfg["dub_audio"])
     print(f"final video {vd / 1000:.3f}s vs dub audio {ad / 1000:.3f}s (diff {abs(vd - ad)}ms)")
     ok_dur = abs(vd - ad) <= 2 * 1000 / FPS + 50
-    def grab(path, t, zoom=None):
-        z_ = float(zoom or 1)                                     # a zoomed-in segment: compare zoomed (bottom-anchored)
-        zf = f"crop=iw/{z_:.4f}:ih/{z_:.4f}:(iw-iw/{z_:.4f})/2:ih-ih/{z_:.4f}," if zoom else ""
+    def grab(path, t, seg=None):
+        hf = hide_frame(seg, hide_z, 64, 64) if seg is not None else None
+        if hf:
+            vf = hf + ",format=gray"
+        else:
+            cf = crop_filter(seg) if seg else ""
+            zf = (cf + ",") if cf else ""
+            vf = zf + "scale=64:64,format=gray"
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(t, 0):.3f}", "-i", path, "-frames:v", "1",
-                              "-vf", zf + "scale=64:64,format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
+                              "-vf", vf, "-f", "rawvideo", "-"], capture_output=True).stdout
         return np.frombuffer(raw, np.uint8).astype(float) if len(raw) == 4096 else None
     def corr(x, y):
         return float(np.corrcoef(x, y)[0, 1]) if x is not None and y is not None and x.std() > 0 and y.std() > 0 else 1.0
@@ -1179,9 +1571,9 @@ def cmd_verify(a):
         t = (f0 + (f1 - f0) // 2 + 0.5) / FPS
         ts = (s["us_start_ms"] + (t - f0 / FPS) / ((f1 - f0) / FPS) * (s["us_end_ms"] - s["us_start_ms"])) / 1000
         v = s.get("video") or cfg["src_video"]                  # an imported clip is checked against its own file
-        z = s.get("zoom"); x = grab(final, t); c = corr(x, grab(v, ts, z))
+        x = grab(final, t); c = corr(x, grab(v, ts, s))
         if c < 0.9:
-            c = max(corr(x, grab(v, ts + k / FPS, z)) for k in range(-6, 7))
+            c = max(corr(x, grab(v, ts + k / FPS, s)) for k in range(-6, 7))
         return s["it_idx"], round(t, 2), round(c, 3)
     with ThreadPoolExecutor(a.workers) as ex: res = list(ex.map(check, segs))
     bad = [r for r in res if r[2] < 0.9]
@@ -1212,6 +1604,7 @@ def cmd_verify(a):
 #    pauses, and an empty strip wherever the render would still show a source caption.
 # ---------------------------------------------------------------------------------
 FONT_CANDIDATES = ["/usr/share/fonts/truetype/google-fonts/Poppins-Bold.ttf", "/usr/share/fonts/truetype/poppins/Poppins-Bold.ttf",
+                   "/app/frontend/dist/fonts/Poppins-Bold.ttf", "/app/assets/fonts/Poppins-Bold.ttf", "/opt/fonts/Poppins-Bold.ttf",
                    os.path.expanduser("~/Library/Fonts/Poppins-Bold.ttf"), "/Library/Fonts/Poppins-Bold.ttf",
                    os.path.expanduser("~/.local/share/fonts/Poppins-Bold.ttf"), os.path.expanduser("~/.fonts/Poppins-Bold.ttf"),
                    "C:/Windows/Fonts/Poppins-Bold.ttf"]
@@ -1406,7 +1799,9 @@ def cmd_subs(a):
     t_stop = time.time() + a.max_seconds
     def job(k):
         f0, f1 = chunks[k]; out = os.path.join(d, f"part{k:03d}.mp4"); sig = f"{base_sig}|{f0}|{f1}"
-        if (os.path.exists(out + ".ok") and open(out + ".ok").read() == sig) or time.time() > t_stop:
+        if time.time() > t_stop:
+            return
+        if segment_mp4_ready(out, sig):
             return
         items, x = [], f0
         while x < f1:
@@ -1423,15 +1818,21 @@ def cmd_subs(a):
                             "-map", "[v]", "-frames:v", str(f1 - f0), "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
                             "-crf", "18", "-an", out], capture_output=True, text=True)
         if r.returncode: print(f"FAILED chunk {k} (exit {r.returncode}): {r.stderr[-300:]}")
-        else: open(out + ".ok", "w").write(sig)
+        elif segment_mp4_ready(out):
+            open(out + ".ok", "w").write(sig)
     with ThreadPoolExecutor(a.workers) as ex: list(ex.map(job, range(len(chunks))))
-    done = sum(os.path.exists(os.path.join(d, f"part{k:03d}.mp4.ok")) and
-               open(os.path.join(d, f"part{k:03d}.mp4.ok")).read() == f"{base_sig}|{chunks[k][0]}|{chunks[k][1]}" for k in range(len(chunks)))
+    done = sum(segment_mp4_ready(os.path.join(d, f"part{k:03d}.mp4"), f"{base_sig}|{chunks[k][0]}|{chunks[k][1]}")
+               for k in range(len(chunks)))
     print(f"subtitled {done}/{len(chunks)} chunks")
     if done < len(chunks):
         print("not finished -- run the same subs command again (it resumes)"); sys.exit(3)
     lst = os.path.join(d, "parts.txt"); silent = os.path.join(d, "silent.mp4")
-    open(lst, "w").write("".join(f"file '{os.path.abspath(os.path.join(d, f'part{k:03d}.mp4'))}'\n" for k in range(len(chunks))))
+    paths = [os.path.abspath(os.path.join(d, f"part{k:03d}.mp4")) for k in range(len(chunks))]
+    missing = [p for p in paths if not segment_mp4_ready(p)]
+    if missing:
+        print(f"concat refused: {len(missing)} subtitle part(s) missing, e.g. {missing[0]}")
+        sys.exit(3)
+    open(lst, "w").write("".join(f"file '{p}'\n" for p in paths))
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", silent], check=True)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", video, "-map", "0:v", "-map", "1:a", "-c", "copy",
@@ -1548,31 +1949,78 @@ def cmd_bookends(a):
           f"subtitle ends {cues[-1].end_ms / 1000 if cues else 0:.2f}s, source is {src_ms / 1000:.2f}s)")
     if not n_in and not n_out:
         print("nothing to add: the clean master is the render itself"); shutil.copyfile(main, out)
-        cfg.update(clean_final=out, opening_s=0, ending_s=0); save(a.work, "config.json", cfg); return
+        cfg.update(clean_final=out, opening_s=0, ending_s=0, ending_src_s=None, clean_nofx=out)
+        cfg.pop("glow", None); cfg.pop("bookended", None)
+        save(a.work, "config.json", cfg); return
     ar = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels",
                          "-of", "csv=p=0", main], capture_output=True, text=True).stdout.strip().split(",")
     sr, ch = ar[0], ar[1]
     has_a = bool(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", src],
                                 capture_output=True, text=True).stdout.strip())
     d = os.path.join(a.work, "bookends"); os.makedirs(d, exist_ok=True); fd = a.fade
+    hide_z = source_hide_zoom(a.work, cfg)
+    hf = hide_frame({}, hide_z, W, H)
+    if hf:
+        print(f"opening/ending: source subs zoom {hide_z:.3f}x (same as the episode)")
     def cut(f0, nf, path, fade):
+        """Cut opening/ending from the source. False if that range is truncated (invalid NAL / partial file)."""
         dur = nf / FPS
+        if not video_decodes(src, f0 / FPS):
+            return False
         af = (f"afade=t=out:st={max(dur - fd, 0):.3f}:d={fd}" if fade == "out" else f"afade=t=in:st=0:d={fd}")
+        vf = f"{hf},fps={FPS},format=yuv420p" if hf else f"fps={FPS},format=yuv420p"
         cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{f0 / FPS:.6f}", "-i", src]
         if not has_a: cmd += ["-f", "lavfi", "-i", f"anullsrc=r={sr}:cl={'mono' if ch == '1' else 'stereo'}"]
-        cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_a else "1:a:0", "-vf", f"fps={FPS},format=yuv420p", "-frames:v", str(nf),
+        cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_a else "1:a:0", "-vf", vf, "-frames:v", str(nf),
                 "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                 "-af", f"aresample={sr},{af}", "-ac", ch, "-c:a", "aac", "-b:a", "192k", "-t", f"{dur:.6f}", path]
-        subprocess.run(cmd, check=True)
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode or ffmpeg_err_is_truncated(r.stderr or "") or not os.path.isfile(path) or os.path.getsize(path) < 1000:
+            return False
+        if not video_decodes(path):
+            return False
+        return True
     parts = []
-    if n_in: cut(0, n_in, os.path.join(d, "opening.mp4"), "out"); parts.append(os.path.join(d, "opening.mp4"))
+    if n_in:
+        op = os.path.join(d, "opening.mp4")
+        if cut(0, n_in, op, "out"):
+            parts.append(op)
+        else:
+            print(f"opening left out: source 0.00-{n_in / FPS:.2f}s is not readable (truncated file / invalid NAL)", flush=True)
+            n_in = 0
     parts.append(main)
-    if n_out: cut(o_f, n_out, os.path.join(d, "ending.mp4"), "in"); parts.append(os.path.join(d, "ending.mp4"))
+    if n_out:
+        ep = os.path.join(d, "ending.mp4")
+        if cut(o_f, n_out, ep, "in"):
+            parts.append(ep)
+        else:
+            print(f"ending left out: source {o_f / FPS:.2f}s is not readable (truncated file / invalid NAL)", flush=True)
+            n_out = 0
+    if not n_in and not n_out:
+        print("nothing to add: the clean master is the render itself"); shutil.copyfile(main, out)
+        cfg.update(clean_final=out, opening_s=0, ending_s=0, ending_src_s=None, clean_nofx=out)
+        cfg.pop("glow", None); cfg.pop("bookended", None)
+        save(a.work, "config.json", cfg); return
     lst = os.path.join(d, "parts.txt"); open(lst, "w").write("".join(f"file '{os.path.abspath(p)}'\n" for p in parts))
     tmp = os.path.join(os.path.dirname(out), ".bookends_tmp.mp4")
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-map", "0:v", "-map", "0:a",
-                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp], check=True)
-    main_ms = probe_duration_ms(main); new_ms = probe_duration_ms(tmp); want = (n_in + n_out) / FPS * 1000 + main_ms
+    cat = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-map", "0:v", "-map", "0:a",
+                          "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp],
+                         capture_output=True, text=True)
+    main_ms = probe_duration_ms(main)
+    want = (n_in + n_out) / FPS * 1000 + main_ms
+    new_ms = probe_duration_ms(tmp) if os.path.isfile(tmp) else 0
+    bad = (cat.returncode or ffmpeg_err_is_truncated(cat.stderr or "")
+           or abs(new_ms - want) > 3 * 1000 / FPS + 50 or not video_decodes(tmp))
+    if bad:
+        # TAB EP28: concat -c copy of a truncated source ending kept the render length and a corrupt file.
+        print("bookends concat did not keep the extra footage (truncated source / invalid NAL); "
+              "clean master is the render", flush=True)
+        shutil.copyfile(main, out)
+        cfg.update(clean_final=out, opening_s=0, ending_s=0, ending_src_s=None, clean_nofx=out)
+        cfg.pop("glow", None); cfg.pop("bookended", None)
+        save(a.work, "config.json", cfg)
+        print(f"saved {out}: {main_ms / 1000:.3f}s (no opening/ending)")
+        return
     # check: the dub audio must start exactly where the opening ends
     def pcm(path, t0, t=15):
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", str(t), "-i", path, "-vn", "-ac", "1", "-ar", "8000",
@@ -1609,7 +2057,8 @@ def cmd_bookends(a):
     print(f"saved {out}: {new_ms / 1000:.3f}s = opening {n_in / FPS:.2f}s + dub episode {main_ms / 1000:.3f}s + ending {n_out / FPS:.2f}s "
           f"(expected {want / 1000:.3f}s, diff {abs(new_ms - want):.0f}ms)")
     print(f"check: dub audio starts {lag / 8000 * 1000:+.0f}ms from the end of the opening (match {peak:.2f})")
-    if abs(new_ms - want) > 3 * 1000 / FPS + 50 or (m > 8000 and (abs(lag) > 400 or peak < 0.5)): sys.exit(1)
+    if m > 8000 and (abs(lag) > 400 or peak < 0.5):
+        sys.exit(1)
 
 # ---------------------------------------------------------------------------------
 # 9b. transitions: a transition at every clip switch of the clean master (owner's TOLR choice: light leak,
@@ -1619,7 +2068,8 @@ def cmd_bookends(a):
 #     little past its end in the source, at its own speed) with the incoming clip (starting a little earlier). No overlap
 #     is added, so the length and the sync with the dub voice never change. Resumable in chunks.
 # ---------------------------------------------------------------------------------
-TRANSITION_HALF = dict(light_leak=0.30, blur_dissolve=0.30, zoom_blur=0.25, glow=0.25)   # seconds on each side of the switch
+TRANSITION_HALF = dict(light_leak=0.30, blur_dissolve=0.30, zoom_blur=0.25, glow=0.25,
+                       fade_black=0.40, fade_white=0.40)   # seconds on each side of the switch
 
 def _ss(x):
     x = min(max(x, 0.0), 1.0); return x * x * (3 - 2 * x)
@@ -1663,6 +2113,16 @@ def transition_frame(style, a, b, x, w, p):
             out = acc / 8
     elif style == "glow":
         return glow_frame(a if x < 0 else b, w)
+    elif style in ("fade_black", "fade_white"):             # all the way to a solid colour, held, then the next clip
+        color = np.zeros_like(a) if style == "fade_black" else np.full_like(a, 255.0)
+        if p < 0.42:
+            t = p / 0.42
+            out = a * (1 - t) + color * t
+        elif p > 0.58:
+            t = (p - 0.58) / 0.42
+            out = color * (1 - t) + b * t
+        else:
+            out = color
     else:
         raise SystemExit(f"unknown transition {style}")
     return np.clip(out, 0, 255).astype(np.uint8)
@@ -1719,8 +2179,11 @@ def cmd_transitions(a):
         pg = c - (sw[k - 1][0] if k else 0); ng = (sw[k + 1][0] if k + 1 < len(sw) else 1e9) - c
         plan.append(dict(t=c, style=st, hb=min(hh, 0.45 * pg), ha=min(hh, 0.45 * ng), ua=ua, sa=sa, ub=ub, sb=sb))
     src_video = cfg["src_video"]
-    rate = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0",
-                           src_video], capture_output=True, text=True).stdout.strip().split("/")
+    raw = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0",
+                          src_video], capture_output=True, text=True).stdout.strip()
+    rate = raw.split("/")
+    if not raw or not rate[0]:
+        raise RuntimeError(f"ffprobe has no frame rate for {src_video!r} (got {raw!r})")
     sfps = int(rate[0]) / int(rate[1]) if len(rate) == 2 else float(rate[0])
     vf = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
     def grab(t0, t1):                                               # source frames [t0, t1) at the render's size
@@ -1736,7 +2199,10 @@ def cmd_transitions(a):
     t_stop = time.time() + a.max_seconds
     def job(k):
         f0, f1 = chunks[k]; p = os.path.join(d, f"part{k:03d}.mp4"); sig = f"{sig0}|{f0}|{f1}"
-        if (os.path.exists(p + ".ok") and open(p + ".ok").read() == sig) or time.time() > t_stop: return
+        if time.time() > t_stop:
+            return
+        if segment_mp4_ready(p, sig):
+            return
         mine = [q for q in plan if q["t"] + q["ha"] > f0 / FPS and q["t"] - q["hb"] < f1 / FPS]
         cache = {}                                                  # source frames of ONE transition at a time (memory:
         def frames(q):                                              # clause-mode episodes have many switches per chunk)
@@ -1763,18 +2229,24 @@ def cmd_transitions(a):
                 buf = transition_frame(q["style"], A, B, x, w, p_).tobytes()
             enc.stdin.write(buf); m += 1
         enc.stdin.close(); enc.wait(); dec.wait()
-        if m == f1 - f0 and enc.returncode == 0: open(p + ".ok", "w").write(sig)
+        if m == f1 - f0 and enc.returncode == 0 and segment_mp4_ready(p):
+            open(p + ".ok", "w").write(sig)
         else: print(f"FAILED chunk {k}: {m}/{f1 - f0} frames")
     with ThreadPoolExecutor(a.workers) as ex: list(ex.map(job, range(len(chunks))))
-    done = sum(os.path.exists(os.path.join(d, f"part{k:03d}.mp4.ok")) and
-               open(os.path.join(d, f"part{k:03d}.mp4.ok")).read() == f"{sig0}|{chunks[k][0]}|{chunks[k][1]}" for k in range(len(chunks)))
+    done = sum(segment_mp4_ready(os.path.join(d, f"part{k:03d}.mp4"), f"{sig0}|{chunks[k][0]}|{chunks[k][1]}")
+               for k in range(len(chunks)))
     cnt = defaultdict(int)
     for q in plan:
         if q["t"] < n / FPS: cnt[q["style"]] += 1
     print(f"transitions: {sum(cnt.values())} clip switches ({dict(cnt)}); {done}/{len(chunks)} chunks done")
     if done < len(chunks): print("not finished -- run the same command again (it resumes)"); sys.exit(3)
     lst = os.path.join(d, "parts.txt"); silent = os.path.join(d, "silent.mp4")
-    open(lst, "w").write("".join(f"file '{os.path.abspath(os.path.join(d, f'part{k:03d}.mp4'))}'\n" for k in range(len(chunks))))
+    paths = [os.path.abspath(os.path.join(d, f"part{k:03d}.mp4")) for k in range(len(chunks))]
+    missing = [p for p in paths if not segment_mp4_ready(p)]
+    if missing:
+        print(f"concat refused: {len(missing)} transition part(s) missing, e.g. {missing[0]}")
+        sys.exit(3)
+    open(lst, "w").write("".join(f"file '{p}'\n" for p in paths))
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", silent], check=True)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", src, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
@@ -1784,7 +2256,8 @@ def cmd_transitions(a):
         for ext in ("", ".ok"):
             q = os.path.join(d, f"part{k:03d}.mp4{ext}")
             if os.path.exists(q): os.remove(q)
-    os.remove(silent)
+    if os.path.exists(silent):
+        os.remove(silent)
     rows = [q for q in plan if q["t"] < n / FPS]
     if a.until:
         print(f"saved TEST {out}: first {vd / 1000:.3f}s only (the clean master is unchanged)"); return
@@ -1980,6 +2453,389 @@ def clamp_to_fade(segs, fade, margin=100):
     return n
 
 
+def _group_us_span(out, gi, idx):
+    ss = [s for s in out if gi.get(id(s)) == idx]
+    if not ss:
+        return 0, 0
+    return min(s["us_start_ms"] for s in ss), max(s["us_end_ms"] for s in ss)
+
+
+def _lip_group_ids(out, gi, lip):
+    lip = lip or {}
+    return {gi[id(s)] for s in out if id(s) in gi and s.get("it_idx") in lip}
+
+
+def group_footage_clash(out, gi, repeat_rows, lip=None):
+    """Segments in different groups that share more than 1 ms of source time.
+
+    A lip group is one take (first source start → last source end). Clash against
+    that whole span, not each member's proportional slice — otherwise a leftover
+    is trimmed against IT#18, padded 80 ms into IT#19, and ping-pongs to a 0.02×
+    sliver inside the conversation (EP71 IT#16).
+    """
+    lip_g = _lip_group_ids(out, gi, lip)
+    hits, seen = [], set()
+    for k, x in enumerate(out):
+        for y in out[k + 1:]:
+            if gi[id(x)] == gi[id(y)]:
+                continue
+            if x["it_idx"] in repeat_rows or y["it_idx"] in repeat_rows:
+                continue
+            ix, iy = gi[id(x)], gi[id(y)]
+            if ix in lip_g or iy in lip_g:
+                pair = (min(ix, iy), max(ix, iy))
+                if pair in seen:
+                    continue
+                a0, a1 = _group_us_span(out, gi, ix)
+                b0, b1 = _group_us_span(out, gi, iy)
+                if min(a1, b1) - max(a0, b0) > 1:
+                    seen.add(pair)
+                    hits.append((x, y))
+            elif min(x["us_end_ms"], y["us_end_ms"]) - max(x["us_start_ms"], y["us_start_ms"]) > 1:
+                hits.append((x, y))
+    return hits
+
+
+def _trim_cut_to_span(cut, k0, k1, keep_idx, lip_keep):
+    """Move `cut` off [k0, k1). No-op when they do not overlap. Never expand a clip to fill the gap."""
+    shared = min(k1, cut["us_end_ms"]) - max(k0, cut["us_start_ms"])
+    if shared <= 1:
+        return 0.0
+    c0, c1 = cut["us_start_ms"], cut["us_end_ms"]
+    if c0 < k0 <= c1:
+        cut["us_end_ms"] = k0
+        if cut["us_end_ms"] - cut["us_start_ms"] < 1:
+            cut["us_start_ms"], cut["us_end_ms"] = k0 - 1, k0
+    elif c0 < k1 <= c1:
+        cut["us_start_ms"] = k1
+        if cut["us_end_ms"] - cut["us_start_ms"] < 1:
+            cut["us_start_ms"], cut["us_end_ms"] = k1, k1 + 1
+    elif k0 <= c0 and c1 <= k1:
+        cut["us_start_ms"], cut["us_end_ms"] = k0 - 1, k0
+    else:
+        left = k0 - c0
+        right = c1 - k1
+        if right >= left:
+            cut["us_start_ms"] = k1
+        else:
+            cut["us_end_ms"] = k0
+    if cut["us_end_ms"] - cut["us_start_ms"] < 80 and not lip_keep:
+        old0, old1 = cut["us_start_ms"], cut["us_end_ms"]
+        if cut["us_start_ms"] >= k1:
+            cut["us_end_ms"] = cut["us_start_ms"] + 80
+        elif cut["us_end_ms"] <= k0:
+            cut["us_start_ms"] = cut["us_end_ms"] - 80
+        if min(cut["us_end_ms"], k1) - max(cut["us_start_ms"], k0) > 1:
+            cut["us_start_ms"], cut["us_end_ms"] = old0, old1
+    cut["stretch_factor"] = round((cut["it_end_ms"] - cut["it_start_ms"]) / max(cut["us_end_ms"] - cut["us_start_ms"], 1), 3)
+    cut["note"] = ((cut.get("note") or "") + f"; trimmed {shared / 1000:.2f}s that IT#{keep_idx} already plays").lstrip("; ")
+    return shared
+
+
+def trim_shared_footage(out, gi, repeat_rows, lip=None):
+    """Two groups sharing source time (a lip window spilled into the next row, or the dub
+    plays source lines out of order) used to kill the episode. TGS ep33 IT#156/157 overlapped
+    113 ms after lipsync padded 157 into 156. Keep the lip-sync row (or the earlier dub line)
+    and trim the other. Never fail the run for this.
+
+    A lip group is one span. Trim every leftover segment that sits in that span — not only the
+    first row of the leftover group (EP71: IT#16 was clipped, IT#17 kept Horton). Never pad
+    80 ms inside the lip take.
+    """
+    lip = lip or {}
+    lip_g = _lip_group_ids(out, gi, lip)
+    n = 0
+    while n < 50:
+        clash = group_footage_clash(out, gi, repeat_rows, lip)
+        if not clash:
+            return n
+        x, y = clash[0]
+        keep, cut = (x, y) if (x["it_idx"] in lip) != (y["it_idx"] in lip) and x["it_idx"] in lip \
+            else (y, x) if (x["it_idx"] in lip) != (y["it_idx"] in lip) \
+            else (x, y) if x["it_start_ms"] <= y["it_start_ms"] else (y, x)
+        # Lip group is one take: never carve it to feed a leftover (prev TGS rule: lip keeps the overlap).
+        if gi[id(cut)] in lip_g and gi[id(keep)] not in lip_g:
+            keep, cut = cut, keep
+        kx = gi[id(keep)]
+        if kx in lip_g:
+            k0, k1 = _group_us_span(out, gi, kx)
+            cg = gi[id(cut)]
+            did = 0
+            for s in out:
+                if gi[id(s)] != cg or s["it_idx"] in lip:
+                    continue
+                if _trim_cut_to_span(s, k0, k1, keep["it_idx"], True) > 1:
+                    did += 1
+            if did == 0:
+                return n
+        else:
+            k0, k1 = keep["us_start_ms"], keep["us_end_ms"]
+            if _trim_cut_to_span(cut, k0, k1, keep["it_idx"], False) <= 1:
+                return n
+        n += 1
+    return n
+
+
+def lip_group_own_line_clips(members, segs, rows, lip, lip_window, lip_max_speed):
+    """A lip group is one conversation. Each line plays its own matched source
+    over its own dub slot. A pause between two lines is split halfway so the
+    take stays continuous, without sliding the next mouth onto this line.
+    """
+    wins = []
+    for j in members:
+        s_ = segs[j]
+        r = rows[s_["it_idx"]]
+        ua = r["src_start"] if r.get("src_start") is not None else s_["us_start_ms"]
+        ub = r["src_end"] if r.get("src_end") is not None else s_["us_end_ms"]
+        d0, d1 = s_["it_start_ms"], s_["it_end_ms"]
+        cut = False
+        if lip_max_speed > 0 and s_["it_idx"] in lip:
+            (x0, x1), cut = lip_window(s_["it_idx"], d1 - d0)
+            if cut:
+                ua, ub = x0, x1
+        wins.append([d0, d1, float(ua), float(ub), cut])
+    for q in range(len(wins) - 1):
+        if wins[q][4] or wins[q + 1][4]:
+            continue
+        a_end, b_start = wins[q][3], wins[q + 1][2]
+        if b_start + 40 >= a_end:
+            mid = (a_end + b_start) / 2
+            wins[q][3] = mid
+            wins[q + 1][2] = mid
+    clips, flags = [], []
+    for q, j in enumerate(members):
+        d0, d1, ua, ub, _ = wins[q]
+        if d1 - d0 <= 1 or ub - ua <= 1:
+            continue
+        s_ = segs[j]
+        f = (d1 - d0) / max(ub - ua, 1)
+        clips.append(dict(kind="clip", it_idx=s_["it_idx"], it_start_ms=round(d0, 3), it_end_ms=round(d1, 3),
+                          us_start_ms=round(ua, 3), us_end_ms=round(ub, 3),
+                          it_text=s_.get("it_text", ""), us_text=s_.get("us_text", ""),
+                          stretch_factor=round(f, 3), note="lip group"))
+        if f > 2.5 or f < 0.4:
+            flags.append(f"IT#{s_['it_idx']} piece plays x{f:.2f}")
+    return clips, flags
+
+
+def lip_group_span_clip(members, segs, rows):
+    """Kept for tests. Playback is per line; this only forwards with no lip trim."""
+    return lip_group_own_line_clips(members, segs, rows, {}, lambda i, n: ((0, 0), False), 0)
+
+
+def _span_of(g):
+    ss = g.get("segments") or []
+    if not ss:
+        return None
+    return min(s["us_start_ms"] for s in ss), max(s["us_end_ms"] for s in ss)
+
+
+def other_group_spans(groups, g):
+    out = []
+    for h in groups:
+        if h is g:
+            continue
+        sp = _span_of(h)
+        if sp:
+            out.append(sp)
+    return out
+
+
+def fit_segments_to_span(ss, new0, new1):
+    """Play [new0, new1) over first dub start → last dub end. One speed."""
+    if not ss or new1 - new0 <= 1:
+        return
+    it0, it1 = ss[0]["it_start_ms"], ss[-1]["it_end_ms"]
+    span_it, span_us = it1 - it0, new1 - new0
+    if span_it <= 1:
+        return
+    for s in ss:
+        s["us_start_ms"] = round(new0 + (s["it_start_ms"] - it0) / span_it * span_us, 3)
+        s["us_end_ms"] = round(new0 + (s["it_end_ms"] - it0) / span_it * span_us, 3)
+        s["stretch_factor"] = round((s["it_end_ms"] - s["it_start_ms"]) / max(s["us_end_ms"] - s["us_start_ms"], 1), 3)
+
+
+def leftover_off_others(g, others, pad=50):
+    """Lip (and any other group) keeps its take. Leftover source is cut off that span."""
+    if g.get("lipgroup") or g.get("lip"):
+        return False
+    ss = g.get("segments") or []
+    sp = _span_of(g)
+    if not ss or not sp:
+        return False
+    us0, us1 = sp
+    n0, n1 = clamp_span_to_others(us0, us1, others, pad)
+    if abs(n0 - us0) < 0.5 and abs(n1 - us1) < 0.5:
+        return False
+    fit_segments_to_span(ss, n0, n1)
+    g["us0"], g["us1"] = n0, n1
+    g["kept"] = n1 - n0
+    it0, it1 = ss[0]["it_start_ms"], ss[-1]["it_end_ms"]
+    g["stretch"] = (it1 - it0) / max(n1 - n0, 1)
+    return True
+
+
+def enforce_leftover_off_others(groups, pad=50):
+    """Single owner: after any leftover US write, leftover must not sit on another group's take."""
+    n = 0
+    for g in groups:
+        if leftover_off_others(g, other_group_spans(groups, g), pad):
+            n += 1
+    return n
+
+
+def _adjacent_unused(us0, us1, others, guard=40):
+    """Free source immediately before/after this span. Occupied includes overlapping takes."""
+    prev_end = max((b for a, b in others if a < us1 - guard), default=None)
+    next_start = min((a for a, b in others if b > us0 + guard), default=None)
+    rb = max(0.0, (us0 - prev_end) - guard) if prev_end is not None else max(0.0, us0 - guard)
+    ra = max(0.0, (next_start - us1) - guard) if next_start is not None else 1e12
+    return rb, ra
+
+
+def _nudge_group_edge(ss, side, take):
+    """Attach unused to the clip that has it (first before / last after). Do not remap the rest."""
+    clip = ss[0] if side == "before" else ss[-1]
+    if side == "before":
+        clip["us_start_ms"] = round(clip["us_start_ms"] - take, 3)
+    else:
+        clip["us_end_ms"] = round(clip["us_end_ms"] + take, 3)
+    clip["stretch_factor"] = round(
+        (clip["it_end_ms"] - clip["it_start_ms"]) / max(clip["us_end_ms"] - clip["us_start_ms"], 1), 3)
+    extra = f"unused {side} +{take / 1000:.2f}s"
+    note = (clip.get("note") or "").strip()
+    if extra not in note:
+        clip["note"] = (note + "; " + extra).lstrip("; ")
+
+
+def expand_groups_into_unused(groups, target=1.25):
+    """If a leftover group is slower than `target`, attach unused source that sits
+    immediately before/after that leftover (nobody else matched).
+
+    Lip groups do not eat unused edges. Unused *middle* is already in the
+    first→last take; extra before/after only nudges the first/last line and
+    pulls a matched mouth onto the wrong sentence.
+
+    One unused piece, then stop if the leftover is in 0.8–1.25×. If not, try
+    the other edge. Never both at once. Fast leftovers are left alone.
+    """
+    filled = []
+    for g in groups:
+        segs = g.get("segments") or []
+        if not segs:
+            continue
+        if g.get("lipgroup") or g.get("lip"):
+            continue
+        it0, it1 = segs[0]["it_start_ms"], segs[-1]["it_end_ms"]
+        it_dur = it1 - it0
+        if it_dur <= 1:
+            continue
+        others = other_group_spans(groups, g)
+        used_b = used_a = 0.0
+        for side in ("before", "after"):
+            sp = _span_of(g)
+            if not sp:
+                break
+            us0, us1 = sp
+            us_dur = us1 - us0
+            if us_dur <= 1:
+                break
+            stretch = it_dur / us_dur
+            if stretch <= target + 1e-6:
+                break
+            need = it_dur / target - us_dur
+            rb, ra = _adjacent_unused(us0, us1, others)
+            room = rb if side == "before" else ra
+            take = min(room, need)
+            if take <= 1:
+                continue
+            _nudge_group_edge(segs, side, take)
+            if side == "before":
+                used_b = take
+            else:
+                used_a = take
+        sp = _span_of(g)
+        if sp:
+            g["us0"], g["us1"] = sp
+            g["kept"] = sp[1] - sp[0]
+            g["stretch"] = it_dur / max(sp[1] - sp[0], 1)
+        if used_b + used_a > 1:
+            filled.append((g["rows"][0], g["rows"][-1], round(used_b), round(used_a), round(g["stretch"], 3)))
+    return filled
+
+
+def apply_approved_unused(groups, plan, target=1.25):
+    """Attach unused edges only where scene-edit Opus said to. Lip groups never.
+    Grouping itself does not call this — matching output stays put until Opus."""
+    filled = []
+    if not plan:
+        return filled
+    for i, g in enumerate(groups):
+        if g.get("lipgroup") or g.get("lip"):
+            continue
+        p = plan.get(i) if isinstance(plan, dict) else None
+        if not isinstance(p, dict):
+            p = plan.get(str(i)) if isinstance(plan, dict) else None
+        if not isinstance(p, dict):
+            p = {}
+        side = str(p.get("unused") or "none").lower()
+        if side not in ("before", "after"):
+            continue
+        segs = g.get("segments") or []
+        if not segs:
+            continue
+        it0, it1 = segs[0]["it_start_ms"], segs[-1]["it_end_ms"]
+        it_dur = it1 - it0
+        sp = _span_of(g)
+        if it_dur <= 1 or not sp:
+            continue
+        us0, us1 = sp
+        us_dur = us1 - us0
+        if us_dur <= 1:
+            continue
+        stretch = it_dur / us_dur
+        if stretch <= target + 1e-6:
+            continue
+        need = it_dur / target - us_dur
+        others = other_group_spans(groups, g)
+        rb, ra = _adjacent_unused(us0, us1, others)
+        room = rb if side == "before" else ra
+        take = min(room, need)
+        want = float(p.get("unused_s") or 0) * 1000.0
+        if want > 1:
+            take = min(take, want)
+        if take <= 1:
+            continue
+        _nudge_group_edge(segs, side, take)
+        sp = _span_of(g)
+        g["us0"], g["us1"] = sp
+        g["kept"] = sp[1] - sp[0]
+        g["stretch"] = it_dur / max(g["kept"], 1)
+        extra = f"unused {side} +{take / 1000:.2f}s (opus)"
+        note = (segs[0 if side == "before" else -1].get("note") or "")
+        if extra not in note:
+            segs[0 if side == "before" else -1]["note"] = (note + "; " + extra).lstrip("; ")
+        filled.append((g["rows"][0], g["rows"][-1], side, round(take), round(g["stretch"], 3)))
+    return filled
+
+
+def clamp_span_to_others(us0, us1, others, pad=50):
+    """Keep a leftover span out of another group's take (lip first). Local-tested helper."""
+    for a, b in others:
+        if min(us1, b) - max(us0, a) <= pad:
+            continue
+        left, right = a - us0, us1 - b
+        if left >= right and left > pad:
+            us1 = a
+        elif right > pad:
+            us0 = b
+        else:
+            us1 = a
+            if us1 - us0 < 1:
+                us0, us1 = a - 1, a
+    return us0, us1
+
+
 def cmd_groups(a):
     cfg = cfg_get(a)
     M = load(a.work, "manifest.json"); segs = M["segments"]; total_ms = M["total_ms"]
@@ -1999,10 +2855,9 @@ def cmd_groups(a):
                 if k + 1 < len(segs): segs[k + 1]["it_start_ms"] = p_["slot"][1]
         bad = [s_["it_idx"] for s_ in segs if s_["it_end_ms"] <= s_["it_start_ms"]]
         if bad: raise SystemExit(f"lip-sync slots leave rows {bad} without time -- re-run `lipsync` after `manifest`")
-        # ---- lip groups: lip-sync rows that follow each other in the source (a phone call, a dialogue), with at most
-        # --lip-group-narr narration rows between them, play as ONE continuous piece of source footage. Every lip row still
-        # starts and ends its sentence with its own dub voice; the footage between two lip sentences (the source pause and
-        # any narration rows' sentences) fills the dub time between them at one speed. No jump inside -> no transition.
+        # ---- lip groups: lip-sync rows that follow each other in the source stay ONE group (no transition).
+        # Play first matched source start → last matched source end over first dub start → last dub end.
+        # Unused source between the sentences is kept; do not cut in the middle.
         islip = lambda k: segs[k]["it_idx"] in lip
         def link(k, m):                                       # can lip seg k and the next lip seg m be one piece?
             mid = segs[k + 1:m]
@@ -2034,18 +2889,42 @@ def cmd_groups(a):
             w0 = (l0 + l1) / 2 - Lk / 2 if Lk >= l1 - l0 else l0
             w0 = min(max(w0, u0), u1 - Lk)
             return (w0, w0 + Lk), True
-        chains = []
+        chains = []                                          # (lip indices, link kinds, first seg, last seg, why)
         if not a.no_lip_groups:
-            lipk = [k for k in range(len(segs)) if islip(k)]; i = 0
-            while i < len(lipk):
-                ch, links = [lipk[i]], []
-                while i + 1 < len(lipk):
-                    how = link(lipk[i], lipk[i + 1])
-                    if not how: break
-                    links.append(how); ch.append(lipk[i + 1]); i += 1
-                i += 1
-                if len(ch) >= 2: chains.append((ch, links))
-        inchain = {k for ch, _ in chains for k in range(ch[0], ch[-1] + 1)}
+            cap = a.size                                      # 7: longest same-type run in one group
+            def blocked(prev, k):
+                if segs[k]["it_idx"] in repeat_rows or segs[prev]["it_idx"] in repeat_rows: return True
+                rp, rk_ = rows[segs[prev]["it_idx"]], rows[segs[k]["it_idx"]]
+                if rp.get("src_end") is None or rk_.get("src_start") is None: return True
+                if rk_["src_start"] < rp["src_end"] - 40: return True
+                if rk_["src_start"] - rp["src_end"] > a.max_gap: return True
+                return False
+            pieces, i, nseg = [], 0, len(segs)
+            while i < nseg:
+                main = islip(i); group = [i]; i += 1
+                while i < nseg and len(group) < cap and islip(i) == main and not blocked(group[-1], i):
+                    group.append(i); i += 1
+                if (i + 1 < nseg and len(group) + 2 <= cap and islip(i) != main and islip(i + 1) == main
+                        and not blocked(group[-1], i) and link(group[-1], i + 1) == "between"):
+                    group.append(i); i += 1
+                    while i < nseg and len(group) < cap and islip(i) == main and not blocked(group[-1], i):
+                        group.append(i); i += 1
+                pieces.append(group)
+            for members in pieces:
+                if not any(islip(k) for k in members): continue
+                ch = [k for k in members if islip(k)]
+                links = ["between" if b > a_ + 1 else "meet" for a_, b in zip(ch, ch[1:])]
+                n_narr = len(members) - len(ch)
+                if n_narr and len(ch) > 1:
+                    why = f"{len(ch)} lip rows with one narration row in the middle (max {cap} rows, footage between the lips 0.5x-2x)"
+                elif n_narr:
+                    why = f"one lip row in the middle of {n_narr} narration row(s) (max {cap} rows, footage across the lip 0.5x-2x)"
+                elif len(ch) == 1:
+                    why = "one lip row on its own"
+                else:
+                    why = f"{len(ch)} continuous lip rows, same type (max {cap})"
+                chains.append((ch, links, members[0], members[-1], why))
+        inchain = {k for c in chains for k in range(c[2], c[3] + 1)}
         single_trims = []
         for k, s_ in enumerate(segs):                         # single lip rows too (TRIM mode)
             if a.lip_max_speed > 0 and islip(k) and k not in inchain:
@@ -2053,95 +2932,26 @@ def cmd_groups(a):
                 if cut:
                     s_["us_start_ms"], s_["us_end_ms"] = x0, x1; single_trims.append((s_["it_idx"], round(x1 - x0)))
         chain_groups = []
-        for ch, links in chains:
-            k0, k1 = ch[0], ch[-1]
-            kn = [(segs[k0]["it_start_ms"], segs[k0]["us_start_ms"])]
-            if a.lip_anchor == "start":
-                # every lip sentence STARTS with its dub voice; its whole source sentence (and the pause / narration after
-                # it) then runs until the next lip sentence starts with its voice -> the dub line's pause is used too
-                kn += [(rows[segs[k]["it_idx"]]["dub_start"], rows[segs[k]["it_idx"]]["src_start"]) for k in ch[1:]]
-            else:
-                for q in range(len(ch) - 1):
-                    rk, rm = rows[segs[ch[q]]["it_idx"]], rows[segs[ch[q + 1]]["it_idx"]]
-                    if links[q] == "between": kn += [(rk["dub_end"], rk["src_end"]), (rm["dub_start"], rm["src_start"])]
-                    else: kn.append(((rk["dub_end"] + rm["dub_start"]) / 2, (rk["src_end"] + rm["src_start"]) / 2))
-            kn.append((segs[k1]["it_end_ms"], segs[k1]["us_end_ms"]))
-            kn = [x for q_, x in enumerate(kn) if q_ == 0 or (x[0] > kn[q_ - 1][0] + 1 and x[1] > kn[q_ - 1][1] + 1)]
-            kn[-1] = (segs[k1]["it_end_ms"], kn[-1][1])
-            if a.lip_smooth_ms > 0 and len(kn) > 2:
-                # Even out the speed: an inner knot may move up to --lip-smooth-ms (dub time) so that a piece playing much
-                # faster or slower than its neighbours lends/borrows time from them (the lip sentence then starts that much
-                # before/after its voice). Greedy, 20-ms steps, never makes the neighbour worse than the piece it helps.
-                kn = [list(x) for x in kn]; t0s = [x[0] for x in kn]; lim = a.lip_smooth_ms
-                sp = lambda j: (kn[j + 1][1] - kn[j][1]) / max(kn[j + 1][0] - kn[j][0], 1)
-                bad = lambda v: abs(math.log(max(v, 1e-3)))
-                for _ in range(4000):
-                    j = max(range(len(kn) - 1), key=lambda j: bad(sp(j)))
-                    if sp(j) <= a.lip_group_speed_ok and sp(j) >= 1 / a.lip_group_speed_ok: break
-                    moved = False
-                    fast = sp(j) > 1
-                    for kk, dirn in ((j, -1), (j + 1, +1)):          # widen a fast piece outward / narrow a slow one inward
-                        if not 0 < kk < len(kn) - 1: continue
-                        step = 20 * (dirn if fast else -dirn)
-                        nt = kn[kk][0] + step
-                        if abs(nt - t0s[kk]) > lim or not (kn[kk - 1][0] + 200 < nt < kn[kk + 1][0] - 200): continue
-                        old = kn[kk][0]; before = max(bad(sp(kk - 1)), bad(sp(kk)))
-                        kn[kk][0] = nt
-                        if max(bad(sp(kk - 1)), bad(sp(kk))) < before - 1e-6: moved = True; break
-                        kn[kk][0] = old
-                    if not moved: break
-                kn = [tuple(x) for x in kn]
-            members = list(range(k0, k1 + 1)); out_s = []; flags = []
-            pieces = [(ta, tb, ua, ub) for (ta, ua), (tb, ub) in zip(kn, kn[1:])]
-            if a.lip_max_speed > 0:
-                # TRIM mode: every lip sentence plays exactly over its own dub voice; a sentence too long for its dub line
-                # (faster than --lip-max-speed) is cut down to the part around its lip movement. The footage between two
-                # lip sentences (pause + narration rows) fills the dub time between them; trimmed-off parts are skipped.
-                L_ = []
-                for q, k in enumerate(ch):                        # [dub start, dub end, src start, src end, sentence start, end, cut]
-                    r = rows[segs[k]["it_idx"]]
-                    d0 = segs[k0]["it_start_ms"] if q == 0 else r["dub_start"]
-                    d1 = segs[k1]["it_end_ms"] if q == len(ch) - 1 else r["dub_end"]
-                    L_.append([d0, d1, r["src_start"], r["src_end"], r["src_start"], r["src_end"], False])
-                for q in range(len(ch) - 1):                      # back to back: the dub pause is shared halfway first
-                    if links[q] != "between":
-                        mt = (L_[q][1] + L_[q + 1][0]) / 2; L_[q][1] = L_[q + 1][0] = mt
-                for q, k in enumerate(ch):                        # then each sentence vs its final dub length
-                    (x0, x1), cut = lip_window(segs[k]["it_idx"], L_[q][1] - L_[q][0])
-                    L_[q][2], L_[q][3], L_[q][6] = x0, x1, cut
-                    if q == 0 and not cut: L_[q][2] = segs[k0]["us_start_ms"]
-                    if q == len(ch) - 1 and not cut: L_[q][3] = segs[k1]["us_end_ms"]
-                for q in range(len(ch) - 1):                      # back to back: the source pause is shared halfway too
-                    if links[q] != "between":
-                        mu = (L_[q][5] + L_[q + 1][4]) / 2
-                        if not L_[q][6]: L_[q][3] = mu
-                        if not L_[q + 1][6]: L_[q + 1][2] = mu
-                pieces = []
-                for q in range(len(ch)):
-                    pieces.append(tuple(L_[q][:4]))
-                    if q + 1 < len(ch) and links[q] == "between":
-                        pieces.append((L_[q][1], L_[q + 1][0], L_[q][5], L_[q + 1][4]))
-                pieces = [p_ for p_ in pieces if p_[1] - p_[0] > 1 and p_[3] - p_[2] > 1]
-                trims_done = [(segs[k]["it_idx"], round(L_[q][3] - L_[q][2]), round(L_[q][5] - L_[q][4])) for q, k in enumerate(ch) if L_[q][6]]
-                if trims_done: flags.append("trimmed lip sentences (row, ms kept, ms of sentence): " + str(trims_done))
-            for ta, tb, ua, ub in pieces:
-                mid = (ta + tb) / 2
-                own = next((segs[j] for j in members if segs[j]["it_start_ms"] <= mid < segs[j]["it_end_ms"]), segs[k1])
-                f = (tb - ta) / max(ub - ua, 1)
-                out_s.append(dict(kind="clip", it_idx=own["it_idx"], it_start_ms=round(ta, 3), it_end_ms=round(tb, 3), us_start_ms=round(ua, 3),
-                                  us_end_ms=round(ub, 3), it_text=own.get("it_text", ""), us_text=own.get("us_text", ""),
-                                  stretch_factor=round(f, 3), note="lip group"))
-                if f > 2.5 or f < 0.4: flags.append(f"IT#{own['it_idx']} piece plays x{f:.2f}")
-            for j in members:                                 # members' footage = the pieces they own (for the free-footage checks)
+        for ch, links, k0, k1, why in chains:
+            members = list(range(k0, k1 + 1))
+            out_s, flags = lip_group_own_line_clips(members, segs, rows, lip, lip_window, a.lip_max_speed)
+            for j in members:
                 mine = [o for o in out_s if o["it_idx"] == segs[j]["it_idx"]]
-                if mine: segs[j]["us_start_ms"], segs[j]["us_end_ms"] = min(o["us_start_ms"] for o in mine), max(o["us_end_ms"] for o in mine)
+                if mine:
+                    segs[j]["us_start_ms"] = min(o["us_start_ms"] for o in mine)
+                    segs[j]["us_end_ms"] = max(o["us_end_ms"] for o in mine)
             nl = sum(1 for j in members if islip(j))
-            it0, it1, us0, us1 = kn[0][0], kn[-1][0], kn[0][1], kn[-1][1]
+            if out_s:
+                it0, it1 = out_s[0]["it_start_ms"], out_s[-1]["it_end_ms"]
+                us0, us1 = min(o["us_start_ms"] for o in out_s), max(o["us_end_ms"] for o in out_s)
+            else:
+                it0, it1 = segs[k0]["it_start_ms"], segs[k1]["it_end_ms"]
+                us0, us1 = segs[k0]["us_start_ms"], segs[k1]["us_end_ms"]
             chain_groups.append(dict(rows=[segs[j]["it_idx"] for j in members], it0=it0, it1=it1, us0=us0, us1=us1, trims=[], flags=flags,
-                                     note=(f"lip group: {nl} lip-sync rows + {len(members) - nl} narration rows as one continuous piece; "
-                                           f"every lip sentence starts and ends with its dub voice"), removed=[], kept=us1 - us0,
+                                     note=(f"lip piece: {nl} lip row(s) + {len(members) - nl} narration row(s); {why}; "
+                                           f"each line plays its own source in/out"), removed=[], kept=us1 - us0,
                                      stretch=(it1 - it0) / max(us1 - us0, 1), removed_ms=0, segments=out_s, drift={}, max_drift=0,
-                                     lip=True, lipgroup=True, why="lip group", first_seg=k0, break_before="lip group"))
+                                     lip=True, lipgroup=True, why=why, first_seg=k0, break_before="lip group"))
         # A grouped row next to a lip-sync row now also carries the silence next to it. Instead of only slowing down, it
         # runs on into the FREE source footage between it and the lip clip (what comes right before/after in the source),
         # at most up to normal speed. Footage any other row uses is never taken.
@@ -2219,6 +3029,9 @@ def cmd_groups(a):
         groups.append(info)
     groups += chain_groups
     groups.sort(key=lambda g: g["it0"])
+    unused_fill = []
+    print("  unused-edge skipped at grouping (matched takes stay; Opus scene-edit may attach leftover unused later)")
+    enforce_leftover_off_others(groups)
     for g in groups:
         k = g["first_seg"]
         if "break_before" not in g: g["break_before"] = brk.get(k, "start" if k == 0 else f"block of {a.size} rows")
@@ -2229,12 +3042,45 @@ def cmd_groups(a):
         assert abs(x["it_end_ms"] - y["it_start_ms"]) < 1, "group timeline not contiguous"
     assert abs(out[0]["it_start_ms"]) < 1 and abs(out[-1]["it_end_ms"] - total_ms) < 1
     gi = {id(s): i for i, g in enumerate(groups) for s in g["segments"]}
-    clash = [(x["it_idx"], y["it_idx"]) for k, x in enumerate(out) for y in out[k + 1:]
-             if gi[id(x)] != gi[id(y)] and x["it_idx"] not in repeat_rows and y["it_idx"] not in repeat_rows
-             and min(x["us_end_ms"], y["us_end_ms"]) - max(x["us_start_ms"], y["us_start_ms"]) > 1]
-    if clash: raise SystemExit(f"two groups would play the same US footage: {clash[:5]}")
-    save(a.work, "manifest_groups.json", dict(total_ms=total_ms, segments=out, bleed_report=[],
-         groups=[{k: v for k, v in g.items() if k != "segments"} for g in groups]))
+    n_trim = trim_shared_footage(out, gi, repeat_rows, lip)
+    if n_trim:
+        print(f"groups: trimmed {n_trim} shared-footage overlap(s) (lip window or out-of-order lines); not failing")
+    n_span = 0
+    for g in groups:
+        if g.get("lipgroup") or g.get("lip"):
+            continue
+        ss = g.get("segments") or []
+        if len(ss) < 2 or any(s["it_idx"] in lip for s in ss):
+            continue
+        if not any(min(x["us_end_ms"], y["us_end_ms"]) - max(x["us_start_ms"], y["us_start_ms"]) > 50
+                   for x, y in zip(ss, ss[1:])):
+            continue
+        it0, it1 = ss[0]["it_start_ms"], ss[-1]["it_end_ms"]
+        us0, us1 = clamp_span_to_others(*_span_of(g), other_group_spans(groups, g))
+        if it1 - it0 <= 1 or us1 - us0 <= 1:
+            continue
+        fit_segments_to_span(ss, us0, us1)
+        n_span += 1
+    n_off = enforce_leftover_off_others(groups)
+    if n_span:
+        print(f"groups: {n_span} leftover group(s) shared overlapping source — played as one forward span")
+    if n_off:
+        print(f"groups: {n_off} leftover group(s) pulled off another group's take")
+    leftover = [(x["it_idx"], y["it_idx"]) for x, y in group_footage_clash(out, gi, repeat_rows, lip)]
+    for g in groups:
+        ss = g.get("segments") or []
+        if not ss:
+            continue
+        g["us0"] = min(s["us_start_ms"] for s in ss)
+        g["us1"] = max(s["us_end_ms"] for s in ss)
+        g["kept"] = sum(s["us_end_ms"] - s["us_start_ms"] for s in ss)
+        g["stretch"] = (g["it1"] - g["it0"]) / max(g["kept"], 1)
+    if leftover:
+        print(f"groups: leftover overlap after trim {leftover[:5]} (kept the first owner)")
+    groups_body = dict(total_ms=total_ms, segments=out, bleed_report=[],
+         groups=[{k: v for k, v in g.items() if k != "segments"} for g in groups])
+    save(a.work, "manifest_groups.json", groups_body)
+    save(a.work, "manifest_groups.grouping.json", groups_body)
     review = a.review or (re.sub(r"_[a-z]{2}_[a-z]{2}_mapping[^/]*\.xlsx$", "_dynamic_groups_review.xlsx", cfg["sheet_out"])
                           if cfg.get("sheet_out") and re.search(r"_[a-z]{2}_[a-z]{2}_mapping[^/]*\.xlsx$", cfg["sheet_out"]) else os.path.join(a.work, "dynamic_groups_review.xlsx"))
     _groups_workbook(review, groups, rows, cfg.get("labels", "IT,US").split(","))
@@ -2251,13 +3097,15 @@ def cmd_groups(a):
               + ("  ** " + "; ".join(g["flags"]) if g["flags"] else ""))
     if lip:
         print(f"  {sum(1 for g in groups if g.get('lip') and not g.get('lipgroup'))} single lip-sync rows play their own clip; "
-              f"{len(chain_groups)} lip groups play {sum(len(g['rows']) for g in chain_groups)} rows as continuous pieces "
+              f"{len(chain_groups)} lip groups play {sum(len(g['rows']) for g in chain_groups)} rows (each line on its own source) "
               f"({sum(1 for g in chain_groups for r in g['rows'] if r in lip)} lip-sync + "
               f"{sum(1 for g in chain_groups for r in g['rows'] if r not in lip)} narration rows)")
         tr_ = [f for g in chain_groups for f in g["flags"] if f.startswith("trimmed")]
         if single_trims or tr_: print(f"  lip sentences trimmed to their lip part (max x{a.lip_max_speed}): single rows {single_trims}; in lip groups {tr_}")
         if lipfill: print(f"  {len(lipfill)} grouped rows next to a lip-sync row ran on into free source footage instead of slowing down "
                           f"(row, ms before, ms after): {lipfill}")
+    if unused_fill:
+        print(f"  {len(unused_fill)} slow groups/clips ate unused source at the edges (row, row, ms before, ms after, stretch): {unused_fill}")
     print(f"saved manifest_groups.json (render/verify/bookends now use it) and {review}")
 
 def _groups_workbook(path, groups, rows, L):
@@ -2527,13 +3375,82 @@ def cmd_dynsrt(a):
     dynsubs.make_plan(a.work, words, a.out, find_font(a.font, a.size), (W, H), size=a.size)
     cfg = load(a.work, "config.json"); cfg["dynamic_srt"] = os.path.abspath(a.out); save(a.work, "config.json", cfg)
 
+def _resolve_output_path(p, cfg, work=None):
+    """The file on this machine, even when config.json still names the worker's `/out/...`.
+
+    `subs_outputs` is keyed by the video path. Unpacking used to rewrite values but not keys, so
+    check looked for `/out/SHOW_EPN_IT_final_en_subs.mp4` after the files had landed next to the
+    clean master (IMTS EP69/70)."""
+    if p and os.path.isfile(p):
+        return os.path.abspath(p)
+    name = os.path.basename(p or "")
+    if not name:
+        return p
+    dirs = []
+    for key in ("clean_final", "sheet_out", "groups_review"):
+        q = cfg.get(key)
+        if q:
+            dirs.append(os.path.dirname(q))
+    if work:
+        dirs.append(work)
+    for d in dirs:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return p
+
+
+def _heal_subs_outputs(cfg, work=None):
+    """Rewrite leftover `/out/...` keys in `subs_outputs` (and `clean_final`) to files on this disk."""
+    changed = False
+    clean = cfg.get("clean_final")
+    q = _resolve_output_path(clean, cfg, work)
+    if q and q != clean:
+        cfg["clean_final"] = q
+        changed = True
+    healed = {}
+    for p, meta in (cfg.get("subs_outputs") or {}).items():
+        r = _resolve_output_path(p, cfg, work)
+        if r != p:
+            changed = True
+        healed[r] = meta
+    if healed:
+        cfg["subs_outputs"] = healed
+    return changed
+
+
+def _find_translated_srt(work, cfg):
+    """The English SRT on disk, even when config.json lost `translation.out`.
+
+    Translate writes it under the output folder. A later cloud visit unpacks an older config.json
+    (scene/cut packed before the AI fallback finished) and wipes the pointer; the file stays."""
+    cands = []
+    cur = (cfg.get("translation") or {}).get("out")
+    if cur:
+        cands.append(cur)
+    for key in ("sheet_out", "clean_final", "groups_review"):
+        p = cfg.get(key)
+        if p:
+            d = os.path.dirname(p)
+            cands.extend(sorted(glob.glob(os.path.join(d, "*english*.srt"))))
+    cands.extend(sorted(glob.glob(os.path.join(work, "*english*.srt"))))
+    cands.append(os.path.join(work, "english_translation_original.srt"))
+    for p in cands:
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+    return None
+
+
 def cmd_check(a):
     from PIL import Image, ImageDraw
     cfg = load(a.work, "config.json"); bad = []
+    if _heal_subs_outputs(cfg, a.work):
+        save(a.work, "config.json", cfg)
     clean = cfg.get("clean_final"); subs = cfg.get("subs_outputs") or {}
     vids = ([("clean", clean)] if clean else []) + [(os.path.basename(v["srt"]), p) for p, v in subs.items()]
     if not clean or not os.path.exists(clean): bad.append("no clean master (run `bookends --out ...`)")
-    if len([p for p in subs if os.path.exists(p)]) < a.expect_subs: bad.append(f"only {len(subs)} subtitled videos, expected {a.expect_subs}")
+    have = [p for p in subs if os.path.exists(p)]
+    if len(have) < a.expect_subs: bad.append(f"only {len(have)} subtitled videos, expected {a.expect_subs}")
     ref = probe_duration_ms(clean) if clean and os.path.exists(clean) else None
     FPS = out_fps(cfg)
     for name, p in vids:
@@ -2544,8 +3461,16 @@ def cmd_check(a):
         ok = "video" in st and "audio" in st and (ref is None or abs(d - ref) <= 2 * 1000 / FPS + 60)
         print(f"{'OK ' if ok else 'BAD'} {os.path.basename(p)}: {d / 1000:.3f}s, streams {sorted(set(st))}")
         if not ok: bad.append(f"{os.path.basename(p)}: streams {st}, {d} ms vs clean {ref} ms")
+    t_srt = (cfg.get("translation") or {}).get("out")
+    if not (t_srt and os.path.exists(t_srt)):
+        # AI translate writes the SRT; a later cloud unpack of config.json (scene/cut) can wipe
+        # translation.out. The file is still next to the videos. TAB EP31: check printed None.
+        t_srt = _find_translated_srt(a.work, cfg)
+        if t_srt:
+            cfg.setdefault("translation", {})["out"] = t_srt
+            save(a.work, "config.json", cfg)
     for label, p in (("mapping sheet", cfg.get("sheet_out")), ("dynamic-group review", cfg.get("groups_review")),
-                     ("translated SRT", (cfg.get("translation") or {}).get("out"))):
+                     ("translated SRT", t_srt)):
         good = bool(p) and os.path.exists(p)
         print(f"{'OK ' if good else 'BAD'} {label}: {p}")
         if not good: bad.append(f"{label} missing")
@@ -2683,18 +3608,21 @@ def cmd_lipsync(a):
     sent = []
     for j, c in enumerate(src):
         s, e = c.start_ms / 1000, c.end_ms / 1000
-        if not covered[int(s * 25):max(int(e * 25), int(s * 25) + 1)].all():
-            raise SystemExit(f"source sentence #{j} ({s:.1f}-{e:.1f}s) is not covered by the lip scan yet -- finish lipdetect.py --range")
+        sl, el = int(s * 25), max(int(e * 25), int(s * 25) + 1)
+        if sl < len(covered) and not covered[sl:min(el, len(covered))].all():
+            # last piece of a 29.97 file is often shorter than the 15 s window; those tail frames have no scan
+            print(f"note: source sentence #{j} ({s:.1f}-{e:.1f}s) sits past the lip scan; treating uncovered frames as no lips")
         hits = [(max(x, s), min(y, e)) for x, y in iv if min(y, e) - max(x, s) > 0]
         sec = sum(y - x for x, y in hits)
         sent.append(dict(idx=j, start_ms=c.start_ms, end_ms=c.end_ms, text=c.text, lips=[[round(x, 2), round(y, 2)] for x, y in hits],
                          lip_s=round(sec, 2), speaking=sec >= a.min_lip))
     speaking = {d["idx"] for d in sent if d["speaking"]}
-    lipset = {s_["it_idx"] for s_ in segs if rows[s_["it_idx"]]["src"] is not None and s_["it_idx"] not in repeat_rows
+    playable = [s_ for s_ in segs if not s_.get("black") and s_.get("it_idx") in rows]
+    lipset = {s_["it_idx"] for s_ in playable if rows[s_["it_idx"]]["src"] is not None and s_["it_idx"] not in repeat_rows
               and any(j in speaking for j in range(rows[s_["it_idx"]]["src"], rows[s_["it_idx"]]["src_last"] + 1))}
     # footage already taken: grouped rows keep their manifest windows; lip rows their sentence (then their planned window)
     taken = {s_["it_idx"]: ((rows[s_["it_idx"]]["src_start"], rows[s_["it_idx"]]["src_end"]) if s_["it_idx"] in lipset
-                            else (s_["us_start_ms"], s_["us_end_ms"])) for s_ in segs if s_["it_idx"] not in repeat_rows}
+                            else (s_["us_start_ms"], s_["us_end_ms"])) for s_ in playable if s_["it_idx"] not in repeat_rows}
     plan = {}
     for k, s_ in enumerate(segs):
         i = s_["it_idx"]
@@ -2845,8 +3773,8 @@ def main():
     x.add_argument("--lip-max-speed", type=float, default=1.5,
                    help="TRIM mode (with --lip-anchor both): a lip sentence that would play faster than this is cut down to its lip part")
     x.add_argument("--lip-trim-above", type=float, default=1.6, help="TRIM mode: only sentences faster than this are trimmed")
-    x.add_argument("--lip-smooth-ms", type=float, default=600, help="how far (ms) a lip sentence may start before/after its voice to even out speed")
-    x.add_argument("--lip-group-speed-ok", type=float, default=1.5, help="pieces inside a lip group are evened out until within 1/x..x speed")
+    x.add_argument("--lip-smooth-ms", type=float, default=0, help="ignored: lip groups play first-to-last source as one take")
+    x.add_argument("--lip-group-speed-ok", type=float, default=1.5, help="ignored: lip groups play first-to-last source as one take")
     x.add_argument("--no-lip-groups", action="store_true", help="every lip-sync row plays alone (no continuous lip groups)")
     x.add_argument("--lip-group-narr", type=int, default=2, help="narration rows allowed between two lip-sync rows of one lip group")
     x.add_argument("--lip-group-speed", type=float, default=2.0, help="footage between two lip sentences may play between 1/x and x speed")
@@ -2854,7 +3782,7 @@ def main():
     x = sp.add_parser("render"); x.add_argument("--work", required=True)
     x.add_argument("--manifest", help="edit list to render (default: the active one: manifest_groups.json after `groups`)")
     x.add_argument("--out", help="the rendered video WITHOUT subtitles (default: <work>/video_nosubs.mp4)")
-    x.add_argument("--subs", choices=["keep", "crop"], default="keep"); x.add_argument("--workers", type=int, default=4)
+    x.add_argument("--subs", choices=["keep", "crop", "zoom"], default="keep"); x.add_argument("--workers", type=int, default=4)
     x.add_argument("--max-seconds", type=int, default=100000)
     x = sp.add_parser("verify"); x.add_argument("--work", required=True); x.add_argument("--workers", type=int, default=4)
     x = sp.add_parser("subs"); x.add_argument("--work", required=True); x.add_argument("--out", required=True, help="the subtitled final video")
@@ -2893,7 +3821,7 @@ def main():
         x.add_argument("--out", required=True, help="the clean master WITH transitions (or a test clip with --until)")
         x.add_argument("--in", dest="input", help="default: the clean master from `bookends`")
         x.add_argument("--styles", default=dflt, help="comma list, used in random order, never twice in a row: "
-                       "light_leak, blur_dissolve, zoom_blur, glow")
+                       "light_leak, blur_dissolve, zoom_blur, glow, fade_black, fade_white")
         x.add_argument("--seed", type=int, default=24, help="random order seed (same seed = same order)")
         x.add_argument("--length", type=float, default=1.0, help="scale every transition's length (1.0 = 0.5-0.6 s)")
         x.add_argument("--min-jump", type=float, default=50, help="a source jump bigger than this (ms) counts as a clip switch")

@@ -2,10 +2,30 @@
 
 Each step: name, resource ('cpu' | 'gpu' | 'none'), needs (step names), and either a command (run as a
 subprocess with the pipeline python, cwd = the tools' scripts folder) or an internal function name."""
+import json
 import os
 from pathlib import Path
 from ..config import cfg
-from .. import presets, names as nm
+from .. import envfile, presets, names as nm
+
+
+def render_subs_mode(prof, work):
+    """What `dubstitch render --subs` should do for this episode.
+
+    A show ticked "source videos have burned-in subtitles" zooms every episode.
+    An editor can turn the same zoom on for one episode of a show that was not ticked;
+    that choice is the small file hide_source_subs.json in the episode's work folder.
+    Anything else keeps the show's render_subs (normally "keep")."""
+    if prof.get("hide_source_subs"):
+        return "zoom"
+    marker = Path(work) / "hide_source_subs.json"
+    try:
+        if marker.is_file() and json.loads(marker.read_text(encoding="utf-8")).get("on"):
+            return "zoom"
+    except (OSError, ValueError):
+        pass
+    mode = prof.get("render_subs") or "keep"
+    return mode if mode in ("keep", "crop", "zoom") else "keep"
 
 
 def srt_as_script(srt, out):
@@ -26,10 +46,11 @@ def srt_as_script(srt, out):
 
 def plan(show, episode, assets):
     """-> (context, [step dicts]). assets: {kind: path}."""
-    prof = show["profile"]; code = show["code"].upper(); N = episode["number"]
+    from dubstudio import epslot
+    prof = show["profile"]; code = show["code"].upper(); N = epslot.file_n(episode["number"])
     W = Path(episode["work_dir"]); OUT = Path(episode["output_dir"])
-    names = presets.names(code, N, prof)
-    dl, sl = prof["dub_lang"], prof["src_lang"]
+    names = presets.names(code, episode["number"], prof)
+    dl, sl = presets.asr_lang(prof["dub_lang"], "it"), presets.asr_lang(prof["src_lang"], "en")
     D = prof.get("dub_label") or prof["labels"].split(",")[0]
     S_lab = prof["labels"].split(",")[1]
     M = str(cfg.models_dir)
@@ -89,26 +110,41 @@ def plan(show, episode, assets):
                en_srt_burn=str(ed_en) if ed_en.exists() else ctx["name_en_srt"])
     cw, cl = presets.clause_mode(prof)                 # whole sentences, every show (owner, 2026-10-20)
     C = str(cw); CL = ["--clause-long", str(cl)] if cw and cl else []
+    PL = cfg.scene_dir
     add("words_src", [py, T("dubstitch.py"), "words", "--work", str(W), "--side", "src", "--srt", src_match, "--media",
                       assets["src_video"], "--lang", sl, "--models", M, "--clauses", C] + CL, [need_s],
         label=f"{S_lab} sentence times", duration=dur_src)
     add("words_dub", [py, T("dubstitch.py"), "words", "--work", str(W), "--side", "dub", "--srt", dub_match, "--media",
                       assets["dub_audio"], "--lang", dl, "--models", M, "--clauses", C] + CL, [need_d],
         label=f"{D} sentence times", duration=dur_dub)
+    add("sentences_src", [py, str(PL / "claude_sentences.py"), "--work", str(W), "--side", "src", "--out-json",
+                          str(W / "sentences_src.json"), "--out-srt", src_match], ["words_src"], ai=True,
+        label="Source sentences (Sonnet from words)")
+    add("sentences_dub", [py, str(PL / "claude_sentences.py"), "--work", str(W), "--side", "dub", "--out-json",
+                          str(W / "sentences_dub.json"), "--out-srt", dub_match], ["words_dub"], ai=True,
+        label="Dub sentences (Sonnet; CJK/Indic only, Latin skipped)")
+    add("story_beat", fn="story_beat", needs=["sentences_src", "sentences_dub"], resource="none",
+        label="Story beat check (start / middle / end)")
     add("analyze", [py, T("dubstitch.py"), "analyze", "--work", str(W), "--dub-srt", dub_match, "--dub-audio",
                     assets["dub_audio"], "--src-srt", src_match, "--src-video", assets["src_video"], "--models", M,
-                    "--clauses", C] + CL, ["words_src", "words_dub"], label="Automatic matching")
+                    "--clauses", C] + CL, ["story_beat"],
+        label="Automatic matching")
     add("merged", fn="merged", needs=["analyze"], resource="none", label="Reading view (merged.txt)")
     add("decisions", fn="decisions_gate", needs=["merged"], resource="none", label="Check matching (decisions)")
+    # The cut visit is one rented machine for the sheet through the shot library, and it also runs the
+    # lip-sync rows, so it waits until the lip scan has merged. The sheet itself does not read those files.
+    sheet_needs = ["decisions"]
+    from .. import cloud
+    if cloud.stretch("cut"):
+        sheet_needs.append("lip_merge")
     add("sheet", [py, T("dubstitch.py"), "sheet", "--work", str(W), "--out", ctx["name_mapping"], "--labels",
-                  prof["labels"]], ["decisions"], label="Mapping sheet + integrity check")
+                  prof["labels"]], sheet_needs, label="Mapping sheet + integrity check")
     add("manifest", [py, T("dubstitch.py"), "manifest", "--work", str(W)], ["sheet"], label="Edit list")
     g_needs = ["manifest"]
     if True:                                           # the lip scan runs for every show (owner, 2026-10-16)
         nets, mesh = W / "lips_nets", W / "lips_mesh"
         # the lip scan is CPU-bound (measured: 1% GPU), so it is the first step that can run on rented machines:
         # the episode is split into pieces that scan side by side and come back as the same lips_nets files.
-        from .. import cloud
         if cloud.enabled_for("lip_gpu"):
             add("lip_gpu", fn="lip_scan_cloud", needs=["ingest"], resource="none",
                 label=f"Lip scan on the cloud ({cloud.pieces()} pieces at once)", duration=dur_src)
@@ -124,19 +160,20 @@ def plan(show, episode, assets):
         g_needs = ["lipsync"]
     # Step 4A: "7 with lip scan, 8 without" (skill show profile); the lip scan runs for every show, so mode 1, size 7
     add("groups", [py, T("dubstitch.py"), "groups", "--work", str(W), "--size", str(presets.GROUP_SIZE),
-                   "--max-drift", str(presets.MAX_DRIFT_MS), "--trim-fast", str(presets.FAST_THRESHOLD),
-                   "--trim-to", str(presets.FAST_TARGET)], g_needs, label="Groups")
-    # Step 4C, the scene edit (skill v21, docs/06; every show, owner 2026-10-30): the same commands, in the same order,
-    # as adaptation-tool/scripts/run_episode.sh. It replaces fastfix (the scene edit trims fast lines itself).
-    PL = cfg.scene_dir; LIB = W / "broll_library"
+                   "--max-drift", str(presets.MAX_DRIFT_MS)], g_needs, label="Groups")
+    # Step 4C as the EP69-71 local run: library + face map, Opus slow-only scene edit, then fast-trim
+    # (two cases, from last). Groups do not trim-fast — that cut happens after the scene edit.
+    LIB = W / "broll_library"
     add("library", [py, str(PL / "library.py"), str(W), str(LIB)], ["groups"], ai=True,
         label="Shot library (Claude labels every shot)")
     add("facemap", ["{fpy}", T("facemap.py"), "--video", assets["src_video"], "--library", str(LIB / "broll_library.json"),
                     "--lips", str(W / "lips_nets"), "--app", str(Path(__file__).resolve().parents[2])], ["library", "lip_gpu"], resource="gpu",
         ai=True, label="Face map (who is on screen, who talks)", duration=dur_src)
     add("scene_edit", fn="scene_edit", needs=["facemap"], resource="none", ai=True,
-        label="Scene edit (Claude, B-roll for slow lines)")
+        label="Scene edit (Opus, slow clips + ranked B-roll)")
     add("use_scene", fn="use_scene", needs=["scene_edit"], resource="none", label="Use the scene edit")
+    add("fast_trim", [py, str(PL / "fast_trim.py"), str(W)], ["use_scene"],
+        label="Fast trim (over 1.25x, from last)")
     ctx.update(scene_dir=str(W / "scene"), library_dir=str(LIB), scene_parallel=8)
     # a test window: the scene edit (the expensive Claude step) only cuts the first N seconds. The profile's
     # `scene_until_s`, else DUBSTUDIO_SCENE_SECONDS. Empty = the whole episode, which is what a real run does.
@@ -144,27 +181,33 @@ def plan(show, episode, assets):
     if until:
         ctx["scene_until_s"] = float(until)
     # the editor's stop: the episode opens as a timeline; render starts when the editor presses Render
-    add("review", fn="review_gate", needs=["use_scene"] if dynamic else ["use_scene", "translate"], resource="none",
+    add("review", fn="review_gate", needs=["fast_trim"] if dynamic else ["fast_trim", "translate"], resource="none",
         label="Review & edit (editor)")
     if dynamic:   # the cards follow the FINAL edit list (after the editor), so they are made after review
         add("dynsrt", [py, T("dubstitch.py"), "dynsrt", "--work", str(W), "--words", str(dub_sub_orig)[:-4] + "_words.json",
                        "--out", dyn_srt] + (["--font", cfg.font] if cfg.font else []), ["review", "captions"],
             label="Dynamic subtitles (cards fill a 2- or 3-line strip)")
         dub_sub = dyn_srt
-    add("render", [py, T("dubstitch.py"), "render", "--work", str(W), "--subs", prof.get("render_subs", "keep")],
+    subs_mode = render_subs_mode(prof, W)
+    add("render", [py, T("dubstitch.py"), "render", "--work", str(W), "--subs", subs_mode],
         ["review"], label="Render clips", duration=dur_dub)
     add("verify", [py, T("dubstitch.py"), "verify", "--work", str(W)], ["render"], label="Verify sync")
     clean = ctx["name_clean"]
-    # every show: the source ending is kept and stops before a closing fade to black; the opening is left out when the
-    # lip scan shows a moving mouth in it (bookends reads W/lipsync.json). Then the transition plan of the scene edit:
-    # a transition at every clip switch except the cut INTO a B-roll (scene_transitions.py), and the transitions.
+    # every show: keep the unused source opening (unless a moving mouth is in it); never append the unused
+    # source ending — the video ends with the dub (bookends --no-ending). Then the transition plan of the scene edit.
     tplan = W / "transitions_plan.json"
-    add("bookends", [py, T("dubstitch.py"), "bookends", "--work", str(W), "--out", str(W / "clean_noglow.mp4")],
-        ["verify"], label="Opening + ending")
+    bookends_cmd = [py, T("dubstitch.py"), "bookends", "--work", str(W), "--out", str(W / "clean_noglow.mp4"),
+                    "--no-ending"]
+    if subs_mode == "zoom":
+        bookends_cmd += ["--subs", "zoom"]
+    add("bookends", bookends_cmd, ["verify"], label="Opening")
     add("trans_plan", [py, str(PL / "scene_transitions.py"), str(W), str(LIB / "broll_library.json")], ["bookends"],
         fn="trans_plan", label="Transition plan")
-    add("transitions", [py, T("dubstitch.py"), "transitions", "--work", str(W), "--out", clean, "--plan", str(tplan)],
-        ["trans_plan"], label="Transitions", duration=dur_dub)
+    trans_cmd = [py, T("dubstitch.py"), "transitions", "--work", str(W), "--out", clean, "--plan", str(tplan),
+                 "--styles", "fade_black,fade_white,light_leak,blur_dissolve,zoom_blur", "--seed", "24"]
+    if subs_mode == "zoom":
+        trans_cmd += ["--subs", "zoom"]
+    add("transitions", trans_cmd, ["trans_plan"], label="Transitions", duration=dur_dub)
     last = "transitions"
     font = ["--font", cfg.font] if cfg.font else []
 
@@ -184,7 +227,7 @@ def plan(show, episode, assets):
                      ctx["name_dub_subs"], "--max-lead", "0"] + font, [last] + (["dynsrt"] if dynamic else []), label=f"{D} subtitle video",
         duration=dur_dub)
     add("translate", [py, T("dubstitch.py"), "translate", "--work", str(W), "--srt", dub_sub, "--sl", dl, "--tl",
-                      prof.get("translate_to", "en"), "--out", ctx["name_en_srt"]], ["dynsrt"] if dynamic else ["analyze"], resource="cpu",
+                      presets.asr_lang(prof.get("translate_to", "en")), "--out", ctx["name_en_srt"]], ["dynsrt"] if dynamic else ["analyze"], resource="cpu",
         label="English translation", fn="translate")       # Google first; Claude when Google is blocked (runner)
     add("subs_en", [py, T("dubstitch.py"), "subs", "--work", str(W)] + style_args("en") + ["--srt", ctx["en_srt_burn"],
                     "--out", ctx["name_en_subs"], "--max-lead", "0"] + font, ["subs_dub", "translate"],
@@ -194,11 +237,17 @@ def plan(show, episode, assets):
     # the final QC (owner, 2026-10-30): B-roll used <= 3 times, shots >= 2 s, story sync (Claude reads every shot), no
     # black frames, 25 fps, only the speaker talks -> a PASS / WARN / FAIL sheet; a FAIL is reported, it does not stop
     ctx["name_qc"] = str(OUT / f"{code.lower()}_ep{N}_qc.xlsx")
-    add("qc", [py, str(PL / "qc_final.py"), "--work", str(W), "--library", str(LIB), "--videos", clean,
-               ctx["name_dub_subs"], ctx["name_en_subs"], "--en-srt", ctx["en_srt_burn"], "--app",
+    qc_videos = [clean, ctx["name_dub_subs"]]
+    if not envfile.skip_en_subs():
+        qc_videos.append(ctx["name_en_subs"])
+    add("qc", [py, str(PL / "qc_final.py"), "--work", str(W), "--library", str(LIB), "--videos", *qc_videos,
+               "--en-srt", ctx["en_srt_burn"], "--app",
                str(Path(__file__).resolve().parents[2]), "--out", ctx["name_qc"]], ["scene_sheet"], ai=True,
         label="Final QC (PASS / WARN / FAIL sheet)")
-    add("check", [py, T("dubstitch.py"), "check", "--work", str(W)], ["qc"], label="Final check")
+    check_cmd = [py, T("dubstitch.py"), "check", "--work", str(W)]
+    if envfile.skip_en_subs():
+        check_cmd += ["--expect-subs", "1"]
+    add("check", check_cmd, ["qc"], label="Final check")
     add("notes", fn="run_notes", needs=["check"], resource="none", label="Run notes (run_notes.md)")
     add("publish", fn="publish", needs=["notes"], resource="none", label="Send the finished files to the cloud")
     add("cleanup", fn="cleanup", needs=["publish"], resource="none", label="Free the machine for the next episode")

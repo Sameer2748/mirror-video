@@ -10,7 +10,7 @@
 FROM python:3.11-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      curl xz-utils libgl1 libglib2.0-0 fontconfig \
+      curl xz-utils libgl1 libglib2.0-0 fontconfig tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 
 # ffmpeg 8.1, to match the Mac's 8.1.2 -- NOT Debian's apt ffmpeg. Measured, not assumed: on ep34's dub MP3 the
@@ -30,16 +30,18 @@ RUN curl -fsSL -o /tmp/ff.tar.xz \
 # to be necessary: the RunPod SDK pulls opentelemetry, which needs protobuf >= 5, while mediapipe 0.10.14 pins
 # protobuf < 5. One environment cannot hold both -- `pip` says ResolutionImpossible. So the handler runs on the
 # system python with the SDK, and the pipeline runs as a subprocess in /opt/pipeline_env, which is what {PY} means.
-RUN pip install --no-cache-dir runpod
+# 1.7.11–1.10.0 can stop idle workers pulling jobs (RunPod: per-worker tracking). Keep >=1.10.1.
+RUN pip install --no-cache-dir "runpod>=1.10.1"
 
 RUN python -m venv /opt/pipeline_env \
     && /opt/pipeline_env/bin/pip install --no-cache-dir --upgrade pip \
     && /opt/pipeline_env/bin/pip install --no-cache-dir \
-         torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+         torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu
 # The versions the Mac's pipeline_env actually runs (`app/scripts/setup_pipeline.sh` installs them unpinned, which
 # is fine on one machine but not here: the point of a worker is that it gives the SAME answer). Pinning also stops
 # pip backtracking for ten minutes through onnxruntime and faster-whisper releases looking for a numpy<2 fit.
-# torch is the exception: 2.14 has no CPU wheel for this base, and the lip scan came back byte-identical on 2.5.1.
+# torch 2.14.1 is the Mac's, and it has a CPU wheel. 2.5.1 does not: sentence-transformers then dies on
+# `torch.accelerator` during matching. The Mac's pipeline env has no torchaudio, and TalkNet does not import it.
 RUN /opt/pipeline_env/bin/pip install --no-cache-dir \
       numpy==1.26.4 scipy==1.17.1 opencv-python-headless==4.11.0.86 mediapipe==0.10.14 \
       faster-whisper==1.2.1 ctranslate2==4.8.3 onnxruntime==1.31.0 \
@@ -54,10 +56,16 @@ RUN mkdir -p /opt/dubstudio /opt/models /opt/scene /opt/app \
     && tar -xzf /tmp/app.tar.gz    -C /opt/app \
     && rm /tmp/*.tar.gz \
     && test -f /opt/dubstudio/scripts/dubstitch.py \
+    && test -f /opt/scene/pipeline/claude_sentences.py \
+    && test -f /opt/scene/pipeline/lipmesh.py \
+    && cp /opt/scene/pipeline/lipmesh.py /opt/dubstudio/scripts/lipmesh.py \
+    && cp /opt/scene/pipeline/lipmerge.py /opt/dubstudio/scripts/lipmerge.py \
     && test -d /opt/models/whisper \
+    && /opt/pipeline_env/bin/python -c "import torch; assert hasattr(torch, 'accelerator'), torch.__version__" \
     && ls /opt/scene/pipeline | head -3
 
 COPY Poppins-Bold.ttf /opt/fonts/Poppins-Bold.ttf
+COPY NotoSansJP-Bold.otf /opt/fonts/NotoSansJP-Bold.otf
 RUN mkdir -p /usr/share/fonts/truetype/poppins \
     && cp /opt/fonts/Poppins-Bold.ttf /usr/share/fonts/truetype/poppins/ && fc-cache -f
 

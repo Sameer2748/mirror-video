@@ -50,4 +50,6 @@ if __name__ == "__main__":
     tar("scene.tar.gz", BACKEND / "dubstudio", "pipeline")       # the scene-edit scripts
     shutil.copy(HERE.parent / "assets/fonts/Poppins-Bold.ttf", HERE / "Poppins-Bold.ttf")
     print("  Poppins-Bold.ttf: copied")
+    shutil.copy(BACKEND / "pipeline_tools/fonts/NotoSansJP-Bold.otf", HERE / "NotoSansJP-Bold.otf")
+    print("  NotoSansJP-Bold.otf: copied")
     print("ready to build:", HERE)

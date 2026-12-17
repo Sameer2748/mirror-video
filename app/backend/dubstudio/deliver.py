@@ -15,7 +15,7 @@ from xml.sax.saxutils import escape
 from . import presets, timeline as tlm
 
 RENDER_STEPS = ("render", "verify", "bookends", "transitions", "subs_dub", "subs_en", "check")
-STEP_LABEL = {"render": "rendering clips", "verify": "checking sync", "bookends": "opening + ending",
+STEP_LABEL = {"render": "rendering clips", "verify": "checking sync", "bookends": "opening",
               "transitions": "transitions", "subs_dub": "dub subtitle video", "subs_en": "English subtitle video",
               "check": "final check"}
 
@@ -32,6 +32,18 @@ def start_render(db, eid, version, note=None):
 def render_state(db, runner, r):
     """{status, progress, step, eta, started} of one render from its episode's latest run (and saves the end once)."""
     if r["status"] not in ("waiting", "running"):
+        # A rented-machine tail used to save passed=False because check.log was empty. Re-read the
+        # render log once so a finished episode does not keep a red empty banner.
+        cr = r.get("check_result") or {}
+        if r["status"] == "done" and cr.get("passed") is not True:
+            run = runner.latest_run(r["episode_id"])
+            jobs = db.q("SELECT step, log_path FROM jobs WHERE episode_id=? AND run=?",
+                        (r["episode_id"], run)) if run else []
+            chk_res = runner.final_check_result(jobs)
+            if chk_res.get("passed") is True:
+                cr = dict(cr, passed=True, lines=chk_res["lines"][-12:])
+                db.update("renders", r["id"], check_result=cr)
+                r = dict(r, check_result=cr)
         return r
     run = runner.latest_run(r["episode_id"])
     jobs = [j for j in db.q("SELECT step, status, progress, eta, started, finished, log_path FROM jobs "
@@ -55,10 +67,9 @@ def render_state(db, runner, r):
     out = dict(r, status=status, progress=round(prog, 3), step=STEP_LABEL.get(cur["step"]) if cur and status != "done" else None,
                eta=cur["eta"] if cur and status == "running" else None, started=started)
     if status in ("done", "failed", "cancelled"):
-        chk = next((j for j in jobs if j["step"] == "check"), None)
-        lines = runner.log_tail(chk["log_path"], 40) if chk else []
-        res = dict(r.get("check_result") or {}, passed=any("FINAL CHECK PASSED" in ln for ln in lines),
-                   lines=[ln for ln in lines if ln.startswith(("OK ", "BAD", "FINAL"))][-12:],
+        chk_res = runner.final_check_result(jobs)
+        res = dict(r.get("check_result") or {}, passed=chk_res["passed"],
+                   lines=chk_res["lines"][-12:],
                    seconds={j["step"]: round(j["finished"] - j["started"], 1) for j in jobs if j["started"] and j["finished"]})
         fin = max((j["finished"] for j in jobs if j["finished"]), default=time.time())
         db.update("renders", r["id"], status=status, check_result=res, finished=fin)
@@ -73,16 +84,31 @@ def deliverables(show, ep, ctx):
     """The files an episode delivers, in order, with what is on disk now."""
     prof = show["profile"]; names = presets.names(show["code"], ep["number"], prof)
     out = Path(ep["output_dir"]); D = prof.get("dub_label") or prof["labels"].split(",")[0]
-    want = [("clean", f"{D} video, no subtitles", names["clean"]),
-            ("dub_subs", f"{D} video with {D} subtitles", names["dub_subs"]),
-            ("en_subs", f"{D} video with English subtitles", names["en_subs"]),
-            ("en_srt", "English subtitles (SRT)", names["en_srt"]),
-            ("mapping", "Mapping sheet", names["mapping"])]
+    from . import envfile
+    want = [("before", "Picture before B-roll and the fast trim", names["clean"].replace("_final_clean.mp4", "_before.mp4")),
+            ("clean", f"{D} video, no subtitles", names["clean"]),
+            ("dub_subs", f"{D} video with {D} subtitles", names["dub_subs"])]
+    if not envfile.skip_en_subs():
+        want.append(("en_subs", f"{D} video with English subtitles", names["en_subs"]))
+    want += [("en_srt", "English subtitles (SRT)", names["en_srt"]),
+             ("mapping", "Mapping sheet", names["mapping"])]
     files = []
+    from . import storage
     for kind, label, name in want:
         p = out / name
-        files.append(dict(kind=kind, label=label, name=name, path=str(p), exists=p.exists(),
-                          size=p.stat().st_size if p.exists() else None, mtime=p.stat().st_mtime if p.exists() else None))
+        exists = p.exists()
+        size = p.stat().st_size if exists else None
+        mtime = p.stat().st_mtime if exists else None
+        in_cloud = False
+        # Always HEAD: a local leftover made EP162 look "here" while R2 had no DE-subs video.
+        if storage.configured():
+            info = storage.head(storage.out_key(show, ep, name))
+            if info:
+                in_cloud = True
+                size = size or int(info.get("size") or 0)
+                exists = True
+        files.append(dict(kind=kind, label=label, name=name, path=str(p), exists=exists,
+                          size=size, mtime=mtime, in_cloud=in_cloud))
     for kind, label, pat in (("qc", "Final QC sheet (PASS / WARN / FAIL per check)", "*_qc.xlsx"),
                              ("scene_sheet", "Scene-edit sheet (every stretch, B-roll, Claude's reasons)", "*_scene_edit.xlsx"),
                              ("run_times", "Time and Claude cost of every step", "*_run_times.md"),
@@ -99,6 +125,60 @@ def deliverables(show, ep, ctx):
         files.append(dict(kind="shot_library", label="Shot library (every shot, Claude's labels, face map)", name=lib.name,
                           path=str(lib), exists=True, size=lib.stat().st_size, mtime=lib.stat().st_mtime))
     return files
+
+
+# Download-all: the three videos and the English SRT. Sheets stay as individual cloud links.
+def zip_kinds():
+    from . import envfile
+    if envfile.skip_en_subs():
+        return ("clean", "dub_subs", "en_srt")
+    return ("clean", "dub_subs", "en_subs", "en_srt")
+
+
+ZIP_KINDS = ("clean", "dub_subs", "en_subs", "en_srt")
+
+
+def editor_ahead_of_files(latest_v, rendered, draft, clean):
+    """True when the editor has a newer timeline than the files on this page.
+
+    After cleanup the clean master often exists only in R2, so mtime is missing. Comparing
+    draft.saved > None raises TypeError and 500s the deliverables page (WBT EP101)."""
+    if latest_v and rendered and latest_v > rendered:
+        return True
+    if not isinstance(draft, dict) or not isinstance(clean, dict):
+        return False
+    saved, mt = draft.get("saved"), clean.get("mtime")
+    try:
+        return saved is not None and mt is not None and saved > mt
+    except TypeError:
+        return False
+
+
+def zip_members(files):
+    return [f for f in files if f.get("kind") in zip_kinds()]
+
+
+def write_zip(files, dest, folder):
+    """The finished files that are on disk, stored (not recompressed) in one folder inside a zip. -> how many."""
+    import zipfile
+    n = 0
+    used = set()
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_STORED) as z:
+        for f in files:
+            path = f.get("path")
+            if not f.get("exists") or not path or not Path(path).is_file():
+                continue
+            name = f["name"]
+            arc = f"{folder}/{name}"
+            stem, suf = Path(name).stem, Path(name).suffix
+            i = 2
+            while arc in used:
+                arc = f"{folder}/{stem}_{i}{suf}"
+                i += 1
+            used.add(arc)
+            z.write(path, arcname=arc)
+            n += 1
+    return n
 
 
 # ---------------- Premiere (FCP7 XML) ----------------

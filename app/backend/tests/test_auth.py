@@ -37,7 +37,9 @@ def test_login_logout_and_me(env):
 def test_info_is_open_but_everything_else_is_not(env):
     c = env["client"]
     c.post("/api/auth/logout")
-    assert c.get("/api/info").status_code == 200                     # the launcher checks this before signing in
+    info = c.get("/api/info")
+    assert info.status_code == 200                     # the launcher checks this before signing in
+    assert info.json().get("ok") is True               # Render health: no DB, no disk walk
     for url in ("/api/shows", "/api/settings", "/api/renders", "/api/users", "/api/storage/status"):
         assert c.get(url).status_code == 401, url
 
@@ -102,6 +104,24 @@ def test_the_last_owner_account_stays(env):
     assert c.patch(f"/api/users/{me['id']}", json={"role": "editor"}).status_code == 409
     assert c.patch(f"/api/users/{me['id']}", json={"active": False}).status_code == 409
     assert c.delete(f"/api/users/{me['id']}").status_code == 409
+
+
+def test_only_the_owner_can_pause_the_processing_queue(env, monkeypatch):
+    monkeypatch.setenv("DUBSTUDIO_HOUR_GATE_PATH", str(env["tmp"] / "gate.json"))
+    from dubstudio import spend_gate as sg
+    sg.set_paused(False)
+    c = env["client"]
+    other, _ = second_client(env)
+    assert other.post("/api/queue/pause", json={"paused": True}).status_code == 403
+    r = c.post("/api/queue/pause", json={"paused": True})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["paused"] is True and body["processing_off"] is True
+    q = c.get("/api/queue").json()
+    assert q["paused"] is True
+    assert "queue" in (q.get("pause_message") or "").lower() or q["paused"]
+    assert c.post("/api/queue/pause", json={"paused": False}).json()["paused"] is False
+    assert c.get("/api/queue").json()["paused"] is False
 
 
 def test_removing_an_account_moves_its_shows_to_the_owner(env):

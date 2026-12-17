@@ -49,6 +49,16 @@ def flag(key, default=False):
     return default if v is None else str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+def skip_en_subs():
+    """Do not burn, upload, or QC the English-subtitle master. Dub video + English SRT still ship."""
+    return flag("DUBSTUDIO_SKIP_EN_SUBS", False)
+
+
+def skip_bookends():
+    """Do not add a source opening/ending. The clean master is the render itself."""
+    return flag("DUBSTUDIO_SKIP_BOOKENDS", False)
+
+
 def number(key, default):
     try:
         return type(default)(get(key, default))

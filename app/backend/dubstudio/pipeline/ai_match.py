@@ -8,7 +8,7 @@ with decisions.from_spec (which re-checks every index against its text).
 
 CLI:  python -m dubstudio.pipeline.ai_match <work_dir> [--model claude-sonnet-5-5] [--apply]
 """
-import argparse, json, sys, time
+import argparse, json, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .. import ai
@@ -27,17 +27,20 @@ How to read one row (the n-1/n+1 method):
    quickly."; "Poteva incassare il colpo." = "...but she could handle it." -> then the rows are a GROUP on it.
 3. If neither neighbour covers it, go to n+-2; a pair can grow into a 3- or 4-row group.
 4. Check nearby UNUSED source lines ("Viola si fece avanti." = "Heather made her presence known.").
-5. A line the adaptation ADDED -- an event or detail ("she grabbed a coffee cup and smashed it against the wall"), an
-   interjection ("Merda."), an inner question, a thought or an order that NO source sentence says -- is NOT FOUND
-   ("gap"): the story is changed there (owner, 2026-10-29). Never give it a neighbour's footage and never group it
-   with a neighbour just so it has footage. (Not black: the scene edit covers a gap with B-roll of the same place.)
-   A row IS matched when a source sentence carries its meaning: the same line reworded, a clause of it (then group),
-   or an unused source line of the same moment.
-6. A row often tells TWO source sentences (the adaptation merged them): give it the span [a,b], so its clip shows
-   the whole moment and does not play in slow motion. The same for a nearby UNUSED line that belongs to its beat.
+5. Short lines the adaptation added -- an interjection ("Merda."), an inner question ("E adesso?"), a thought
+   ("Devo andarmene da qui.") or an order ("Smettila, le ordino Demetrio.") -- belong to the beat around them: group
+   them with the neighbour whose footage shows that moment, or give them an unused source line of the same moment.
+   Never write "gap" for a thought, inner question, interjection, or order — those always use neighbour footage.
+   BUT a line the adaptation added that tells an EVENT or detail no source line tells (e.g. "she grabbed a coffee cup
+   and smashed it against the wall" where the source only has "God, you are a terrible liar.") is a GAP: never give
+   it the footage of another sentence. A gap is not black: the scene edit covers it with B-roll
+   (a reaction / neutral shot of the same place), never with another line's footage.
+6. A row may tell TWO source sentences (the adaptation merged them): give it a SHORT span [a,b] of at most 3
+   consecutive source lines of that same beat. Never dump S0–S9 (or any long unused block) onto an early dub row;
+   those later source lines belong to later dub rows. Slow motion is fixed by grouping clauses, not by stealing
+   the rest of the episode.
 7. A spoken line (quotes, "disse", a question to someone) should show the character who says it (mind the name list).
-8. After these checks, a row whose meaning no source sentence carries is NOT FOUND ("gap"). Do not force a match: say
-   in the reason which neighbours / unused lines you checked and that the story is changed here.
+8. Declare a genuine gap only after all of this finds nothing (that is rare).
 
 Which decision to write (one per flagged row):
 - "group": rows that are clauses of one source sentence (or a short added line with its neighbour's beat): give ALL
@@ -46,10 +49,12 @@ Which decision to write (one per flagged row):
   wrong automatic match). A row that would play very slow: group it with a real neighbour instead -- only when that
   neighbour's sentence carries this row's meaning (an added event the source never tells stays a gap).
 - "confirm": the suggested source (shown as -> [S]) is right.
-- "gap" (NOT FOUND): no source sentence carries the row's meaning (an added line, the story is changed here). Say in
-  the reason what you checked.
+- "gap": nothing fits, after steps 1-5. Say in the reason what you checked.
 Prefer story order. A source sentence may serve several dub rows only through a group. Two neighbouring rows must
 never show the same source footage as separate rows: make them one group.
+If this row and a FAR row (more than 3 cards away) both point at the same source, do not keep that far source.
+Look at n-1/n/n+1 and nearby unused lines for the best local match (group or assign). The far row keeps that
+source if it is the real line there. Leftover Claude is allowed to fix the jumper this way.
 
 Answer ONLY with JSON: {"decisions":[{"row":R,"action":"assign|group|confirm|gap","src":S or [a,b] or null,
 "members":[rows] (group only),"reason":"short, by meaning","confidence":0.0-1.0}]} with one entry per flagged row."""
@@ -67,6 +72,28 @@ def _clusters(rows, gap=5):
         else:
             out.append([r])
     return out
+
+
+# A long unmatched stretch is a story hole (or auto-match collapse), not a few missed clauses.
+# TRA-sized holes are 1–8 rows; God Seed sent 100+ in one blob and Claude could not answer.
+MAX_AI_CLUSTER = 8
+
+
+def _scope_flagged(work, p, flagged):
+    """Story-beat overlap only; skip long continuous not-found. -> (ask clusters, skip_story, skip_fat)."""
+    from . import story_beat as sb
+    skip_story, keep = [], list(flagged)
+    ov = sb.overlap_row_set(work, p.get("dub"))
+    if ov is not None:
+        skip_story = [r for r in flagged if r not in ov]
+        keep = [r for r in flagged if r in ov]
+    ask, skip_fat = [], []
+    for cl in _clusters(keep):
+        if len(cl) > MAX_AI_CLUSTER:
+            skip_fat.extend(cl)
+        else:
+            ask.append(cl)
+    return ask, skip_story, skip_fat
 
 
 def load_names(path, texts, limit=150):
@@ -127,8 +154,8 @@ def _context(p, cluster, case_a, nb=4, pad=4, answered=None):
 
 
 def _kw(text, n=3):
-    w = text.split()
-    return " ".join(w[:n]) if w else text
+    from .decisions import _kw as _kw_row
+    return _kw_row(text, n)
 
 
 def _valid_src(s, n):
@@ -137,17 +164,126 @@ def _valid_src(s, n):
     return isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) and 0 <= x < n for x in s) and s[0] <= s[1]
 
 
+def _src_i(v):
+    s = (v or {}).get("src")
+    if s is None:
+        return None
+    return int(s[0] if isinstance(s, list) else s)
+
+
+def clash_jumper(a, b, p):
+    """Which of two far rows stole the source: Case A / farther from its neighbour, not the home DP."""
+    auto = p.get("auto") or {}
+
+    def dist(i):
+        s = _src_i(auto.get(str(i)))
+        if s is None:
+            return 10 ** 9
+        for q in (i - 1, i + 1, i - 2, i + 2):
+            ns = _src_i(auto.get(str(q)))
+            if ns is not None:
+                return abs(s - ns)
+        return 0
+
+    def key(i):
+        kind = str((auto.get(str(i)) or {}).get("kind") or "")
+        return (0 if "Case A" in kind else 1, -dist(i), -i)
+
+    return min((a, b), key=key)
+
+
+def near_src_hint(p, row, other):
+    """Tell Claude the best local source scores around this row (n-1/n/n+1 and a few more)."""
+    auto, src, sim = p.get("auto") or {}, p.get("src") or [], p.get("sim") or []
+    cursor = 0
+    for q in (row - 1, row + 1, row - 2, row + 2):
+        s = _src_i(auto.get(str(q)))
+        if s is None:
+            continue
+        cursor = s
+        if q == row - 1:
+            break
+    a, b = max(0, cursor - 2), min(len(src), cursor + 5)
+    scored = []
+    if 0 <= row < len(sim):
+        scored = sorted(((float(sim[row][j]), j) for j in range(a, b)), reverse=True)
+    lines = [f"S{j} ({sc:.2f}): {(src[j].get('text') or '')[:90]}" for sc, j in scored[:6]]
+    return (
+        f"Its footage is already the real match for D{other} (too far to be one group). "
+        f"Do NOT keep that far source. Check n-1/n/n+1 and these nearby lines (best local score first); "
+        f"group with a neighbour, assign a nearby unused line, or gap.\n" + "\n".join(lines)
+    )
+
+
 SECOND = """A first read answered "gap" (no footage) for dub row D{row}: "{reason}".
 Read it again with the manual's checks, one by one, before accepting a gap:
-1. Does the source sentence of D{prev} or D{next} say what this row says (a clause or a paraphrase of it -- NOT a
-   line the adaptation added: event, interjection, thought, order)? -> "group" with that neighbour (members = the
+1. Does the source sentence of D{prev} or D{next} carry this row's beat (a clause, a paraphrase, the same moment,
+   a short reaction, thought or order inside that moment -- NOT an added event the source never tells)? -> "group" with that neighbour (members = the
    consecutive rows, the neighbour included; src = the neighbour's source sentence or a span over both).
 2. The same with D{prev2} / D{next2}.
 3. Is there an UNUSED source line between the neighbours' sources that shows this moment (same characters --
    mind the name list -- same action, story order)? -> "assign" it.
-4. If no source sentence carries this row's meaning (a line the adaptation added: event, interjection, thought,
-   order): "gap" (NOT FOUND, the story is changed here) -- never a neighbour's footage. Say what you checked.{note}
+4. Only if all fail: "gap", saying what you checked. Never gap a thought, inner question, interjection, or
+   order — group with the neighbour (step 1).{note}
 Answer ONLY with JSON {{"decisions":[{{"row":{row},"action":...,"src":...,"members":[...],"reason":"...","confidence":0.0-1.0}}]}}."""
+
+
+THOUGHT_GAP_RE = re.compile(
+    r"added (?:thought|interjection|order|inner(?:\s+\w+)?|reaction|dialogue)"
+    r"|inner question|inner[- ]voice",
+    re.I,
+)
+
+
+def _src_from_decisions(D, p, r):
+    """Source index/span already playing for dub row r, or None if that row is a gap."""
+    if str(r) in (D.get("gap") or {}):
+        return None
+    for g in D.get("groups") or []:
+        if r in (g.get("members") or []):
+            return g.get("src")
+    a = (D.get("assign") or {}).get(str(r))
+    if a and a.get("src") is not None:
+        return a["src"]
+    auto = (p.get("auto") or {}).get(str(r)) or {}
+    return auto.get("src")
+
+
+def attach_thought_gaps(p, D, log=print):
+    """Old n-1/n+1 read: a gap next to a row that already has footage uses that neighbour.
+
+    Claude still writes "gap" when the source line is missing or garbled (TAB old-canvas vs Italy).
+    Italy (Nov) placed those rows because the FR source contained them; here we keep the same
+    grouping the skill used when n-1 or n+1 was already matched.
+    """
+    gap = D.setdefault("gap", {})
+    assign = D.setdefault("assign", {})
+    nd = len(p.get("dub") or [])
+    moved = []
+    for k in sorted(gap, key=lambda x: int(x)):
+        r = int(k)
+        why = str(gap[k] or "")
+        src = nb = None
+        for cand in (r - 1, r + 1, r - 2, r + 2):
+            if cand < 0 or cand >= nd:
+                continue
+            src = _src_from_decisions(D, p, cand)
+            if src is not None:
+                nb = cand
+                break
+        if src is None:
+            continue
+        gap.pop(k)
+        assign[str(r)] = {
+            "dub_prefix": ((p["dub"][r].get("text") or "")[:30] if r < nd else ""),
+            "src": src,
+            "src_prefix": "",
+            "reason": f"n-1/n+1 group with neighbour D{nb}. {why}",
+        }
+        moved.append(r)
+    if moved:
+        log(f"grouped gaps with neighbour (n-1/n+1): {moved}")
+    return moved
 
 
 def _ask(prompt, model, usage, log, label):
@@ -194,6 +330,10 @@ def _build(p, flagged, props, model):
             rec["second_look"] = True
         if r in done:
             rec["note"] = "covered by an earlier group"; out.append(rec); continue
+        if act in ("assign", "group") and s is not None:
+            s = dec.clip_src_span(s)
+            d["src"] = s
+            rec["src"] = s
         if act == "gap" or (act in ("assign", "group") and s is None):
             spec.append(f'GAP({r},{json.dumps(_kw(p["dub"][r]["text"]), ensure_ascii=False)},{json.dumps(tag, ensure_ascii=False)})')
         elif act == "confirm":
@@ -225,11 +365,16 @@ def propose(work, model=None, workers=4, log=print, names_csv=None):
     if not flagged:
         return {"proposals": [], "spec": "", "usage": {}}
     nd, ns = len(p["dub"]), len(p["src"])
-    clusters = _clusters(flagged)
+    clusters, skip_story, skip_fat = _scope_flagged(work, p, flagged)
+    ask_rows = [r for cl in clusters for r in cl]
     usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
     names = load_names(names_csv, [x["text"] for x in p["dub"] + p["src"]]) if names_csv else []
     if names:
         log(f"name list: {len(names)} characters ({', '.join(f'{o}->{l}' for o, l in names[:6])}…)")
+    if skip_story:
+        log(f"story beat: skip {len(skip_story)} flagged rows outside the overlap")
+    if skip_fat:
+        log(f"skip {len(skip_fat)} flagged rows in continuous unmatched stretches (>{MAX_AI_CLUSTER})")
 
     def run(cl):
         ctx, _ = _context(p, cl, set(case_a))
@@ -254,28 +399,23 @@ def propose(work, model=None, workers=4, log=print, names_csv=None):
                         props[r] = d
             log(f"rows {cl}: {len([r for r in cl if r in props])}/{len(cl)} answered")
 
-    with ThreadPoolExecutor(workers) as ex:
-        collect(list(ex.map(run, clusters)))
-        again = [r for r in flagged if r not in props]          # a row the reply skipped: ask once more, alone
-        if again:
-            log(f"asking again for {again}")
-            collect(list(ex.map(run, [[r] for r in again])))
-
-    # second look: every row answered "gap" (or not answered) is read again alone, with the manual's checks
-    gaps = [r for r in flagged if (props.get(r) or {}).get("action") in (None, "gap") or (props.get(r) or {}).get("src") is None
-            and (props.get(r) or {}).get("action") != "confirm"]
-    if gaps:
-        log(f"second look at {len(gaps)} rows answered 'no footage': {gaps}")
-        found = second_look(p, gaps, props, set(case_a), names, model, usage, log, workers=workers)
-        for r, d in found.items():
-            props[r] = dict(d, second_look=True)
-        log(f"second look found footage for {len(found)} of {len(gaps)}: {sorted(found)}")
+    if clusters:
+        with ThreadPoolExecutor(workers) as ex:
+            collect(list(ex.map(run, clusters)))
+            leftover = [r for cl in clusters for r in cl if r not in props]
+            retry = [c for c in _clusters(leftover) if len(c) <= MAX_AI_CLUSTER]
+            if retry:
+                log(f"one retry for {sum(len(c) for c in retry)} unanswered rows in {len(retry)} cluster(s)")
+                collect(list(ex.map(run, retry)))
 
     spec_text, out = _build(p, flagged, props, model)
     (w / "spec_ai.py").write_text(spec_text)
     (w / "ai_proposals.json").write_text(json.dumps({"model": model or ai.settings()["AI_MODEL"], "usage": usage,
-                                                     "proposals": out, "names": len(names)}, indent=1, ensure_ascii=False))
-    return {"proposals": out, "spec": spec_text, "usage": usage, "_props": props, "_names": names, "_case_a": case_a}
+                                                     "proposals": out, "names": len(names),
+                                                     "ask_rows": ask_rows, "skip_story": skip_story,
+                                                     "skip_fat": skip_fat}, indent=1, ensure_ascii=False))
+    return {"proposals": out, "spec": spec_text, "usage": usage, "_props": props, "_names": names, "_case_a": case_a,
+            "_ask_rows": ask_rows, "_skip_story": skip_story, "_skip_fat": skip_fat}
 
 
 def apply_group_rule(work, result, check, log=print):
@@ -319,8 +459,9 @@ def apply_group_rule(work, result, check, log=print):
 REVIEW = """You are now doing the FULL read of the manual (Step 2): every dub row is checked, not only the flagged
 ones. The automatic matcher pairs sentences by similarity and is often right, but it makes these mistakes, which a
 person reading the episode fixes:
-- a dub row that tells the beat of TWO source sentences gets only one of them (the other stays unused or goes to a
-  neighbour), so its clip shows half the moment and plays in slow motion -> "assign" the span [a,b];
+- a dub row that tells the beat of TWO source sentences gets only one of them -> "assign" a SHORT span [a,b]
+  of at most 3 consecutive source lines of that same beat. Do not assign a long unused block (S0-S9 on D0)
+  to fix slow motion; later source lines belong to later dub rows;
 - two or three dub rows that are clauses of ONE source sentence are spread over neighbouring sentences ->
   "group" them on that sentence (or span);
 - a row sent to the wrong moment (another character, another action, out of story order) -> "assign" the right line.
@@ -356,9 +497,9 @@ def _decided(p, D, case_a):
     return out, groups
 
 
-def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, workers=4):
-    """Claude reads EVERY dub row (windows of ~12 rows with their neighbours) and corrects the automatic matches a
-    person would correct: half beats, clauses spread over neighbours, wrong moments. -> (new spec, report)."""
+def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, workers=4, only_rows=None):
+    """Claude reads dub rows (windows of ~12) and corrects the automatic matches a person would correct.
+    `only_rows`: if set, only windows that touch those indices (story-beat / small-hole AI range)."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "prep.json").write_text(json.dumps(p)); dec.from_spec(tmp, spec)
@@ -390,6 +531,10 @@ def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, w
         return "\n".join(lines)
 
     wins = [(lo, min(nd - 1, lo + window - 1)) for lo in range(0, nd, window)]
+    if only_rows is not None:
+        wins = [w_ for w_ in wins if any(r in only_rows for r in range(w_[0], w_[1] + 1))]
+    if not wins:
+        return spec, {"windows": 0, "changes": 0, "skipped": True}
     def run(w_):
         return w_, _ask(RULES + "\n\n" + REVIEW + "\n\n" + _names_txt(names) + block(*w_), model, usage, log,
                         f"review D{w_[0]}-D{w_[1]}")
@@ -402,6 +547,9 @@ def review_rows(work, p, spec, names, model, usage, log, case_a=(), window=12, w
                 except (TypeError, ValueError):
                     continue
                 if lo <= r <= hi and d.get("action") in ("assign", "group") and _valid_src(d.get("src"), ns):
+                    d = dict(d, src=dec.clip_src_span(d.get("src")))
+                    if r in cur and dec.full_read_too_far(cur[r], d["src"]):
+                        continue
                     changes[r] = d
     dec_of, groups = _decided(p, D, set(case_a))
     applied = []
@@ -550,7 +698,14 @@ def review_unused(work, p, spec, names, model, usage, log, case_a=(), per_call=8
             D.setdefault("unused_notes", {})[str(j)] = "AI: " + (d.get("reason") or "not told in the dub")
             continue
         f0, f1 = ext.get(r, cur[r])
-        ext[r] = (min(f0, j), max(f1, j))
+        f0, f1 = min(f0, j), max(f1, j)
+        if f1 - f0 + 1 > dec.MAX_SRC_SPAN:
+            report["left"].append(j)
+            D.setdefault("unused_notes", {})[str(j)] = (
+                "left unused: attaching it would give the neighbour more than "
+                f"{dec.MAX_SRC_SPAN} source lines")
+            continue
+        ext[r] = (f0, f1)
         report["attached"].append([j, r, d.get("reason") or ""])
     in_group = {m: g for g in D.get("groups", []) for m in g["members"]}
     for r, (f0, f1) in ext.items():
@@ -660,14 +815,18 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
     usage = r.setdefault("usage", {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
     spec = _fill_gaps(w, p, r["spec"])
     review = None
-    if review_all_rows:
+    ask_rows = set(r.get("_ask_rows") or [])
+    if review_all_rows and ask_rows:
         try:
-            spec, review_full = review_rows(w, p, spec, names, model, usage, log, case_a=case_a)
+            spec, review_full = review_rows(w, p, spec, names, model, usage, log, case_a=case_a, only_rows=ask_rows)
         except Exception as ex:                          # an extra: never lose the decisions over it
             review_full = {"error": str(ex)}; log(f"full read skipped: {ex}")
+    elif review_all_rows:
+        review_full = {"skipped": True, "reason": "no AI-match range"}
+        log("full read skipped: story beat / continuous unmatched left nothing to AI-match")
     else:
         review_full = None
-    if review_unused_lines:
+    if review_unused_lines and ask_rows:
         try:
             spec, review = review_unused(w, p, spec, names, model, usage, log, case_a=case_a)
         except Exception as ex:                          # the review is an extra: never lose the decisions over it
@@ -675,7 +834,7 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
     chk = check(spec)
     conf = {x["row"]: _conf(x.get("confidence")) for x in r["proposals"]}
     clashes, reasked = [], set()
-    for _ in range(5):
+    for _ in range(1):
         if not chk.get("overlaps"):
             break
         spec2, j2, _left = dec.join_shared(w, spec, chk["overlaps"])
@@ -691,12 +850,13 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
         in_group = {m for g in D["groups"] for m in g["members"]}
         ask, notes = [], {}
         for a, b, *_ in chk["overlaps"]:
-            cands = [x for x in (a, b) if x not in in_group and x in props and x not in reasked]
+            cands = [x for x in (a, b) if x not in in_group and x not in reasked]
             if cands:
-                x = min(cands, key=lambda q: (conf.get(q, 0.95), -q)); other = b if x == a else a
-                ask.append(x); notes[x] = (f"Its footage is already shown by D{other} (too far away to be one group): "
-                                           f"choose OTHER footage for D{x} -- a group with its own neighbour, or an "
-                                           f"unused line -- or answer gap.")
+                jumper = clash_jumper(a, b, p)
+                x = jumper if jumper in cands else min(cands, key=lambda q: (conf.get(q, 0.95), -q))
+                other = b if x == a else a
+                ask.append(x)
+                notes[x] = near_src_hint(p, x, other)
         if ask:
             reasked |= set(ask)
             log(f"rows {ask} share footage with rows further away: second look")
@@ -716,7 +876,20 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
         (w / "spec_ai_failed.py").write_text(spec)
         raise ValueError("the AI's decisions do not pass the pipeline's check: " + "; ".join((chk.get("problems") or ["?"])[:3]))
     counts = dec.from_spec(w, spec)
+    spec, extra_join, extra_rep = dec.resolve_overlaps(w, spec)
+    r.setdefault("joined", []).extend(extra_join)
+    if extra_rep:
+        log(f"far overlapping footage resolved (repeat or gap): {extra_rep}")
+    counts = {k: len(v) for k, v in json.loads((w / "decisions.json").read_text()).items()}
     D = json.loads((w / "decisions.json").read_text())
+    moved = attach_thought_gaps(p, D, log=log)
+    if moved:
+        spec = dec.to_spec(p, D, "# Step 2 decisions by AI (Dub Studio, automatic)")
+        counts = dec.from_spec(w, spec)
+        spec, extra_join, extra_rep = dec.resolve_overlaps(w, spec)
+        r.setdefault("joined", []).extend(extra_join)
+        D = json.loads((w / "decisions.json").read_text())
+        counts = {k: len(v) for k, v in D.items()}
     by_row = {x["row"]: x for x in r["proposals"]}
     not_found = sorted(int(k) for k in D["gap"])
     low = [dict(row=x["row"], confidence=x.get("confidence"), reason=x.get("reason") or "")

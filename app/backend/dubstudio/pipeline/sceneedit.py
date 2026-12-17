@@ -12,10 +12,13 @@ The dub range is cut into windows of about 30 s (at a pause between lines). For 
   - the footage already used by the earlier windows, and the last pieces before this window (continuity);
 and returns an edit decision list (EDL): back-to-back pieces of shots. The script checks it (tiling, footage inside its
 shot, speed 0.8-1.25x, piece >= 0.5 s, every dialogue line starts on a moving mouth within 0.3 s, action/talking footage
-only once in the episode, reaction/neutral repeats 8 s apart) and sends the problems back to Claude (up to 4 rounds).
+only once in the episode, reaction/neutral repeats 8 s apart) and sends leftover story problems back to Claude
+(2 first-pass rounds, then up to 2 whole-episode fix passes of 2 rounds; the second pass runs only if problems remain).
+Speed / short B-roll are fixed in code. Thinking is medium — more than the cheap low setting, not the old high one.
 
 Usage: sceneedit.py <work> <library dir> <from s> <to s> <out manifest json> [--window 30] [--model M] [--parallel N]
   --parallel N: all stretches at the same time, N Claude calls at once (see PARALLEL MODE below); without it: one by one.
+  --first-rounds / --fix-passes / --fix-rounds / --max-tokens / --effort: cost knobs (defaults: 2, 2, 2, 12000, medium).
 Writes the manifest (segments for render) and <out>.edl.json (every window: EDL with reasons, check rounds).
 """
 import base64, json, os, re, sys
@@ -24,8 +27,22 @@ from pathlib import Path
 W, LIBD, A0, A1, OUTM = Path(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), Path(sys.argv[5])
 opt = lambda k, d: type(d)(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
 WIN = opt("--window", 30.0); MODEL = opt("--model", "")
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))          # app/backend
+ASK_MAX = opt("--max-tokens", 12000)
+FIRST_ROUNDS = opt("--first-rounds", 2)
+FIX_PASSES = opt("--fix-passes", 2)
+FIX_ROUNDS = opt("--fix-rounds", 2)
+EFFORT = sys.argv[sys.argv.index("--effort") + 1] if "--effort" in sys.argv else "medium"
+def _app_dir(script):
+    """Folder on sys.path for `import dubstudio`: parents[2] (Mac), else /opt/app (CPU worker)."""
+    script = Path(script).resolve()
+    for folder in (script.parents[2], Path("/opt/app")):
+        pkg = folder / "dubstudio"
+        if (pkg / "ai.py").is_file() or (pkg / "__init__.py").is_file():
+            return folder
+    return script.parents[2]
+sys.path.insert(0, str(_app_dir(__file__)))          # app/backend, or /opt/app on the CPU worker
 from dubstudio import ai  # noqa: E402
+from dubstudio import timeline as tlm  # noqa: E402
 
 SPEED_LO, SPEED_HI, MIN_PIECE, LIP_TOL, REUSE_GAP = 0.8, 1.25, 0.5, 0.3, 8.0
 MAX_BROLL_USES = 3        # owner 2026-10-30: one B-roll shot at most 3 times in the episode (QC case 1)
@@ -208,7 +225,7 @@ Rules:
    only on a NOT FOUND (gap) line may it also be the action / object shot that shows exactly what that line tells.
    Every B-roll piece lasts at least {MIN_BROLL:.0f} s (shorter cutaways look jumpy). A B-roll you plan shorter is lengthened
    to {MIN_BROLL:.0f} s by the software, taking the time from the clip before it (that clip then plays faster). A slow line
-   that needs less than {MIN_BROLL:.0f} s of B-roll takes either one {MIN_BROLL:.0f}-s B-roll or none (its own footage slower, down to 0.65x).
+   that needs less than {MIN_BROLL:.0f} s of B-roll takes either one {MIN_BROLL:.0f}-s B-roll or none (its own footage no slower than {SLOW_FLOOR}x).
 10. SPEAKER: a moving mouth during a dialogue line must be the mouth of the person who SAYS it (every dialogue line says
    who; every talking shot says who talks). Never show another person talking over it. A WRONG-SPEAKER line (its matched
    footage shows the wrong person talking) is shown with its speaker talking -- a SPEAKER shot of the same location, the
@@ -247,13 +264,16 @@ def b64(n):
 # the line's place, repeats 8 s apart) apply to the B-roll pieces.
 SLOW, OWN_FRAC, OWN_PAD = 0.8, 0.5, 0.5
 # owner, 2026-10-29: a B-roll of a few hundred ms or 1 s looks jumpy. Every B-roll piece lasts at least MIN_BROLL; a slow
-# line that needs less either takes one B-roll of MIN_BROLL (its own footage then plays faster, up to 1.25x) or no B-roll
-# and its own footage a little slower, down to SLOW_FLOOR.
+# line that needs less either takes one B-roll of MIN_BROLL (its own footage then plays faster, up to 1.25x) or no B-roll.
+# The slowest a piece may play is the same number as the slow-line line (SLOW_FLOOR = SPEED_LO). There is no lower floor.
 # owner, 2026-10-29 (later): at least 2 s (was 1.3). A B-roll that comes out shorter is LENGTHENED to 2 s by code
 # (fix_short_broll): the missing time (2 s - its length) is taken from the clip just before it, which keeps its footage
 # and plays faster (example: clip 1-3 s + B-roll 3-4.3 s -> clip 1-2.3 s + B-roll 2.3-4.3 s). Faster than SPEED_HI that
 # clip shows a shorter part of its footage (its start is kept: a mouth or an action begins there), like a fast line.
-MIN_BROLL, SLOW_FLOOR = 2.0, 0.65
+MIN_BROLL, SLOW_FLOOR = 2.0, SPEED_LO
+# A used clip (not B-roll) shorter than 1 s flashes on and off. Its screen time is split in half between the clip
+# before it and the clip after it; those two keep playing and the short clip is removed. B-roll keeps the 2 s rule.
+MIN_OWN = 1.0
 
 
 def merge_iv(iv):
@@ -577,6 +597,93 @@ def fix_short_broll(edl):
     return edl, notes
 
 
+def _hold_speed(e, shot):
+    """The clip's screen time grew. Use spare frames in its shot so it does not fall under 0.8x."""
+    dur = e["t1"] - e["t0"]
+    if dur <= 1e-6 or not shot:
+        return
+    if (e["to"] - e["from"]) / dur >= SPEED_LO - 0.001:
+        return
+    need = SPEED_LO * dur - (e["to"] - e["from"])
+    add = min(need, max(0.0, shot["end"] - e["to"]))
+    e["to"] = round(e["to"] + add, 3); need -= add
+    if need > 0.01:
+        add = min(need, max(0.0, e["from"] - shot["start"]))
+        e["from"] = round(e["from"] - add, 3)
+
+
+def absorb_short_own(edl, edges=True):
+    """Drop a used clip shorter than 1 s. The clip before and the clip after each play half of its time.
+
+    edges=False leaves a short clip that is the first or last piece of this stretch. The pass over the
+    joined episode splits it with the clip in the stretch next door.
+    """
+    edl = sorted([dict(e) for e in edl], key=lambda e: e["t0"]); notes = []
+    for _ in range(40):
+        edl = sorted(edl, key=lambda e: e["t0"])
+        short = None
+        for i, e in enumerate(edl):
+            d = e["t1"] - e["t0"]
+            if d <= 0 or d >= MIN_OWN - 0.01 or is_broll(e, piece_lines(e)):
+                continue
+            both = 0 < i < len(edl) - 1
+            if not both and (not edges or len(edl) == 1):
+                continue
+            short = i
+            break
+        if short is None:
+            break
+        e = edl[short]; d = e["t1"] - e["t0"]
+        prev = edl[short - 1] if short else None
+        nxt = edl[short + 1] if short + 1 < len(edl) else None
+        if prev and nxt:
+            mid = round(e["t0"] + d / 2, 3)
+            prev["t1"] = mid; nxt["t0"] = mid
+            _hold_speed(prev, SH.get(int(prev["shot"]))); _hold_speed(nxt, SH.get(int(nxt["shot"])))
+            notes.append(f"used clip {e['t0']:.2f}-{e['t1']:.2f} ({d:.2f} s, shot {e['shot']}) removed; "
+                         f"clip before plays until {mid:.2f}, clip after starts there")
+        elif prev:
+            prev["t1"] = round(e["t1"], 3); _hold_speed(prev, SH.get(int(prev["shot"])))
+            notes.append(f"used clip {e['t0']:.2f}-{e['t1']:.2f} ({d:.2f} s, shot {e['shot']}) given to the clip before it")
+        else:
+            nxt["t0"] = round(e["t0"], 3); _hold_speed(nxt, SH.get(int(nxt["shot"])))
+            notes.append(f"used clip {e['t0']:.2f}-{e['t1']:.2f} ({d:.2f} s, shot {e['shot']}) given to the clip after it")
+        del edl[short]
+    return edl, notes
+
+
+def fix_speed(edl):
+    """Clamp each piece to 0.8–1.25x by changing only its source span, staying inside the shot."""
+    notes = []
+    for e in edl:
+        r = SH.get(int(e.get("shot") or 0))
+        dur = max(float(e.get("t1", 0)) - float(e.get("t0", 0)), 1e-6)
+        if not r or dur < 0.05:
+            continue
+        a, b = float(e["from"]), float(e["to"])
+        sp = (b - a) / dur
+        if SPEED_LO - 0.001 <= sp <= SPEED_HI + 0.001:
+            continue
+        want = min(max(sp, SPEED_LO), SPEED_HI) * dur
+        na, nb = a, a + want
+        if nb > r["end"]:
+            nb = r["end"]
+            na = max(r["start"], nb - want)
+        if nb - na < SPEED_LO * dur - 0.02:
+            continue
+        e["from"], e["to"] = round(na, 3), round(nb, 3)
+        notes.append(f"piece at dub {e['t0']:.2f} s speed {sp:.2f}x -> {(nb - na) / dur:.2f}x")
+    return edl, notes
+
+
+def polish(edl):
+    """Mechanical repairs the checker already knows how to describe — do not spend a Claude round on them."""
+    edl, n1 = fix_short_broll(edl)
+    edl, n2 = absorb_short_own(edl, edges=False)
+    edl, n3 = fix_speed(edl)
+    return edl, n1 + n2 + n3
+
+
 def line_tag(d):
     if d.get("swap"):
         w = d["_wrong"][0]; own = fmt_iv0(d["_own"])
@@ -619,6 +726,29 @@ def line_tag(d):
 
 
 fmt_iv0 = lambda iv: ", ".join(f"{a:.2f}-{b:.2f}" for a, b in iv) or "never"
+
+
+def _first_name(c):
+    return re.split(r"[\s('’]", c)[0]
+
+
+def narration_mismatch(e, r, L, cast_names):
+    """A NARRATION line that names a cast member while the shot shows only one other cast member.
+
+    Episode 69: "Jake konnte ebenfalls nur die Stirn runzeln" over a shot of the navy-suit man, labelled Frankie.
+    Dialogue is left to the speaker rules. -> [(line idx, named, shown)]"""
+    shown = {p for p in (r.get("people") or []) if p in cast_names}
+    if len(shown) != 1:
+        return []
+    out = []
+    for d in L:
+        if d.get("dialogue") or ov(e["t0"], e["t1"], d["start_ms"] / 1000, d["end_ms"] / 1000) < 0.1:
+            continue
+        named = sorted(c for c in cast_names if not re.search(r"officers|classmates|reception", c, re.I)
+                       and re.search(r"\b" + re.escape(_first_name(c)) + r"\b", d.get("text") or ""))
+        if named and not (set(named) & shown):
+            out.append((d["idx"], named, sorted(shown)))
+    return out
 
 
 def check(edl, T0, T1, lines, before):
@@ -676,6 +806,9 @@ def check(edl, T0, T1, lines, before):
                          f"{', '.join(str(d['idx']) for d in L)}), but {'that line is' if len(L) == 1 else 'those lines are'} not slow "
                          f"({', '.join(str(d['own_speed']) + 'x' for d in L)}): B-roll is ONLY for slow lines (below 0.8x); show the line's own "
                          f"footage ({'; '.join(fmt_iv0(d['_own']) for d in L)}), a shorter part of it if it is too fast")
+        for idx, named, shown in narration_mismatch(e, r, L, [c["name"] for c in cast]):
+            probs.append(f"piece {k}: shot {r['n']} shows {'/'.join(shown)} only, but narration line {idx} names {'/'.join(named)}; "
+                         f"show the person the narration names (a shot where {'/'.join(named)} is the one face), or use other footage")
         for d, who in wrong_mouth(e, r, lines):
             probs.append(f"piece {k}: shot {r['n']} shows {'/'.join(who)} talking while dialogue line {d['idx']} is said by {d['speaker']}; "
                          f"a moving mouth must be the speaker's: show {d['speaker']} talking (a SPEAKER shot of this place) or a face that does not talk")
@@ -766,25 +899,25 @@ def cut_window(T0, T1, before, cache, wkey):
         content += [{"type": "text", "text": f"shot {r['n']}:"}, {"type": "image_url", "image_url": {"url": b64(r["n"])}}]
     content = cacheable(content)                      # the rounds below re-send exactly this: bill it once
     extra, rounds, edl = "", [], []
-    for rnd in range(4):
+    for rnd in range(FIRST_ROUNDS):
         key = f"{wkey}|round{rnd}"
         if key in cache:
             ans = cache[key]
         else:
-            c = content + ([{"type": "text", "text": extra}] if extra else [])
-            ans = {}
-            for attempt in range(3):                       # a cut-off or broken reply is asked again
-                try:
-                    text, _ = ai.chat(c, model=MODEL or None, max_tokens=24000)
-                    ans = ai.extract_json(text, "edl") or {}
-                    if ans.get("edl"): break
-                except Exception as ex:
-                    print(f"  window {T0:.1f}-{T1:.1f}: reply not readable ({str(ex)[:80]}), asking again", flush=True)
-            cache[key] = ans; json.dump(cache, open(OUTM.with_suffix(".cache.json"), "w"), indent=1, ensure_ascii=False)
+            ans = read_edl(content, extra, f"window {T0:.1f}-{T1:.1f}")
+            if ans.get("edl"):
+                cache[key] = ans
+                ai.save_json_cache(OUTM.with_suffix(".cache.json"), cache)
         try:
             edl = [dict(e, t0=float(e["t0"]), t1=float(e["t1"]), **{"from": float(e["from"]), "to": float(e["to"])}) for e in ans.get("edl") or []]
-        except Exception as ex:
+        except Exception:
             edl = []
+        if not edl:
+            edl = auto_window(T0, T1)
+            print(f"  window {T0:.1f}-{T1:.1f}: using the automatic edit ({len(edl)} pieces); Claude returned no JSON", flush=True)
+            rounds.append(dict(round=rnd, problems=["Claude returned no JSON; used the automatic edit"], notes=""))
+            break
+        edl, _fx = polish(edl)
         probs = check(edl, T0, T1, lines, before)
         rounds.append(dict(round=rnd, problems=probs, notes=ans.get("notes", "")))
         print(f"  window {T0:.1f}-{T1:.1f}: round {rnd}: {len(edl)} pieces, {len(probs)} problems" + (": " + " | ".join(probs[:4]) if probs else ""), flush=True)
@@ -817,11 +950,55 @@ fmt_iv = lambda iv: ", ".join(f"{a:.2f}-{b:.2f}" for a, b in iv)
 
 def ask_claude(c):
     t = time.time()
-    text, u = ai.chat(c, model=MODEL or None, max_tokens=32000)
+    kw = dict(model=MODEL or None, max_tokens=ASK_MAX)
+    if EFFORT:
+        kw["reasoning"] = {"effort": EFFORT}
+    text, u = ai.chat(c, **kw)
     with LOCK:
         USAGE["calls"] += 1; USAGE["call_seconds"] += time.time() - t
         USAGE["prompt_tokens"] += int((u or {}).get("prompt_tokens") or 0); USAGE["completion_tokens"] += int((u or {}).get("completion_tokens") or 0)
     return text
+
+
+def read_edl(content, extra="", where=""):
+    """One Claude call. An empty or unreadable reply is NOT asked again: thinking models
+    spend the whole token budget on reasoning (`finish_reason=length`, ~$0.32) and the
+    next try does the same. TGS ep31 stretch 21 burned three of those in a row."""
+    c = content + ([{"type": "text", "text": extra}] if extra else [])
+    try:
+        text = ask_claude(c)
+    except Exception as ex:
+        print(f"  {where}: Claude call failed ({str(ex)[:80]}); not asking again", flush=True)
+        return {}
+    if not (text or "").strip():
+        print(f"  {where}: empty reply (token budget used on reasoning); not asking again", flush=True)
+        return {}
+    try:
+        return ai.extract_json(text, "edl") or {}
+    except Exception as ex:
+        print(f"  {where}: reply not readable ({str(ex)[:80]}); not asking again", flush=True)
+        return {}
+
+
+def auto_window(T0, T1):
+    """The automatic edit for this stretch — used when Claude returns no JSON, so one bad
+    stretch cannot fail the episode or keep spending."""
+    out = []
+    for s in auto:
+        t0, t1 = s["it_start_ms"] / 1000, s["it_end_ms"] / 1000
+        if ov(t0, t1, T0, T1) <= 0:
+            continue
+        a0, a1 = max(t0, T0), min(t1, T1)
+        if a1 - a0 < 0.05:
+            continue
+        us0, us1 = s["us_start_ms"] / 1000, s["us_end_ms"] / 1000
+        span = max(t1 - t0, 1e-6)
+        f0 = us0 + (us1 - us0) * (a0 - t0) / span
+        f1 = us0 + (us1 - us0) * (a1 - t0) / span
+        shot = next((r["n"] for r in LIB["shots"] if r["start"] - 0.05 <= (f0 + f1) / 2 < r["end"] + 0.05), 0)
+        out.append(dict(t0=a0, t1=a1, shot=shot, **{"from": f0, "to": f1},
+                        line=s.get("it_idx"), why="automatic edit (Claude returned no JSON)"))
+    return out
 
 
 def scene_at(t):
@@ -1028,7 +1205,7 @@ def run_par(A0, A1):
     info = [cands_for(T0, T1) for T0, T1 in wins]
     cand = [{r["n"] for r in x[2]} for x in info]; used = [x[1] for x in info]
     own = ownership(wins, cand, used)
-    cache_p = OUTM.with_suffix(".par_cache.json"); cache = json.load(open(cache_p)) if cache_p.exists() else {}
+    cache_p = OUTM.with_suffix(".par_cache.json"); cache = ai.load_json_cache(cache_p)
     LINES = [[d for d in dub if d["end_ms"] / 1000 > T0 and d["start_ms"] / 1000 < T1] for T0, T1 in wins]
     print(f"parallel: {len(wins)} stretches ({len({line_scene(d) for d in dub})} scenes), {PAR} calls at a time", flush=True)
 
@@ -1057,10 +1234,14 @@ def run_par(A0, A1):
                         else " | ALL its footage belongs to other stretches: do NOT use it")
         line_txt = "\n".join(f"line {d['idx']}: {d['start_ms'] / 1000:.2f}-{d['end_ms'] / 1000:.2f} s  "
                              f"{('DIALOGUE said by ' + d['speaker']) if d['dialogue'] and d.get('speaker') else 'DIALOGUE' if d['dialogue'] else 'narration'}{' [scene: ' + str(d.get('scene')) + ', location: ' + d['loc'] + ']' if d.get('loc') else ''}{line_tag(d)}: {d['text']}" for d in LINES[k])
+        start = auto_window(T0, T1)
+        start_txt = "\n".join(f"- {e['t0']:.2f}-{e['t1']:.2f} s shot {e['shot']} source {e['from']:.2f}-{e['to']:.2f}"
+                              for e in start) or "- none"
         rule8 = (f"\n11. The other stretches of the episode are cut AT THE SAME TIME as this one. For talking / action / object shots use "
                  f"ONLY the footage marked 'for THIS stretch' (the rest is shown by other stretches). SHARED shots (reaction / "
                  f"neutral / establishing) may be used by any stretch; the software marks repeats.")
         head = (prompt(T0, T1) + rule8 + "\n\nDUB LINES (voice times):\n" + line_txt +
+                "\n\nSTARTING CUT (automatic edit). Improve this; keep what already works:\n" + start_txt +
                 "\n\nTHE AUTOMATIC EDIT'S PIECES JUST BEFORE THIS STRETCH (rough guide for a smooth join; the real cut there is made at the same time):\n" +
                 ("\n".join(auto_pc(s) for s in before) or "- this is the start of the episode") +
                 "\nAND JUST AFTER IT:\n" + ("\n".join(auto_pc(s) for s in after) or "- this is the end") +
@@ -1082,21 +1263,22 @@ def run_par(A0, A1):
             key = f"par|{T0:.2f}-{T1:.2f}|{tag}{rnd}"
             with LOCK: ans = cache.get(key)
             if not (ans or {}).get("edl"):                    # an empty answer saved by an older run is asked again
-                c = content + ([{"type": "text", "text": extra}] if extra else [])
-                ans = {}
-                for attempt in range(3):
-                    try:
-                        ans = ai.extract_json(ask_claude(c), "edl") or {}
-                        if ans.get("edl"): break
-                    except Exception as ex:
-                        print(f"  stretch {k} {T0:.1f}-{T1:.1f}: reply not readable ({str(ex)[:80]}), asking again", flush=True)
+                ans = read_edl(content, extra, f"stretch {k} {T0:.1f}-{T1:.1f}")
                 if ans.get("edl"):                          # never cache a failed call (gateway down): it is asked again next run
                     with LOCK:
-                        cache[key] = ans; json.dump(cache, open(cache_p, "w"), indent=1, ensure_ascii=False)
+                        cache[key] = ans
+                        ai.save_json_cache(cache_p, cache)
+                elif edl or prev_edl:
+                    print(f"  stretch {k} {T0:.1f}-{T1:.1f}: keeping the previous cut; Claude returned no JSON", flush=True)
+                    edl = edl or prev_edl
+                    break
                 else:
-                    raise RuntimeError(f"stretch {k} {T0:.1f}-{T1:.1f}: no usable answer from Claude after 3 tries (gateway down?)")
+                    edl = auto_window(T0, T1)
+                    print(f"  stretch {k} {T0:.1f}-{T1:.1f}: using the automatic edit ({len(edl)} pieces); Claude returned no JSON", flush=True)
+                    rounds.append(dict(round=len(rounds), stage=tag, problems=["Claude returned no JSON; used the automatic edit"], notes=""))
+                    break
             new = parse_edl(ans)
-            if new: edl, _fx = fix_short_broll(new)
+            if new: edl, _fx = polish(new)
             probs = check_par(edl, T0, T1, LINES[k], k, own, others, prev_last)
             rounds.append(dict(round=len(rounds), stage=tag, problems=probs, notes=ans.get("notes", "")))
             if best is None or len(probs) <= best[0]: best = (len(probs), edl, f"{tag}{rnd}", probs)
@@ -1114,13 +1296,13 @@ def run_par(A0, A1):
         return edl, rounds, time.time() - t
 
     with ThreadPoolExecutor(PAR) as ex:
-        out = list(ex.map(lambda k: run(k, "a", 3), range(len(wins))))
+        out = list(ex.map(lambda k: run(k, "a", FIRST_ROUNDS), range(len(wins))))
     res = [o[0] for o in out]; rounds = [o[1] for o in out]; wsec = [o[2] for o in out]
     t_first = time.time() - t_start
-    print(f"first pass: {len(wins)} stretches in {t_first:.0f} s", flush=True)
+    print(f"first pass: {len(wins)} stretches in {t_first:.0f} s ({FIRST_ROUNDS} rounds, effort={EFFORT}, max_tokens={ASK_MAX})", flush=True)
 
     fixes = []
-    for g in range(2):
+    for g in range(FIX_PASSES):
         gp, _ = global_check(res)
         for k in range(len(res)):                          # a stretch still failing its own check goes back too
             if rounds[k] and rounds[k][-1]["problems"]:
@@ -1147,7 +1329,7 @@ def run_par(A0, A1):
                       "\nFootage of these shots shown by the other stretches:\n" + shown +
                       "\n\nYour EDL for this stretch:\n" + json.dumps([{x: e[x] for x in ("t0", "t1", "shot", "from", "to", "line", "why") if x in e} for e in res[k]], ensure_ascii=False) +
                       "\n\nThe whole-episode check found these problems; fix them all (keep what is fine) and answer the complete corrected JSON:\n- " + "\n- ".join(gp[k]))
-            return run(k, f"g{g}_", 3, extra0, others, pl, res[k])
+            return run(k, f"g{g}_", FIX_ROUNDS, extra0, others, pl, res[k])
 
         with ThreadPoolExecutor(PAR) as ex:
             fo = list(ex.map(fix, bad))
@@ -1163,8 +1345,39 @@ def run_par(A0, A1):
     return [dict(e) for e in allp], report, stats
 
 
+def snap_segs(segs, a0, a1):
+    """Keep every piece inside the asked range. Claude writes hundredths of a second; A1 is often ms."""
+    lo, hi = round(a0 * 1000), round(a1 * 1000)
+    for s in segs:
+        t0, t1 = s["it_start_ms"], s["it_end_ms"]
+        span = t1 - t0
+        if span <= 0:
+            continue
+        nt0, nt1 = max(t0, lo), min(t1, hi)
+        if nt1 <= nt0 or (nt0 == t0 and nt1 == t1):
+            continue
+        u0, u1 = s["us_start_ms"], s["us_end_ms"]
+        s["us_start_ms"] = u0 + (u1 - u0) * (nt0 - t0) / span
+        s["us_end_ms"] = u0 + (u1 - u0) * (nt1 - t0) / span
+        s["it_start_ms"], s["it_end_ms"] = nt0, nt1
+
+
+def join_short_own(allE, report):
+    """One pass over the joined episode, so a short used clip at the edge of a stretch splits with the clip next door."""
+    allE, notes = absorb_short_own(allE)
+    allE, speed = fix_speed(allE)
+    for n in notes + speed:
+        print("  " + n, flush=True)
+    if notes:
+        for w in report:
+            T0, T1 = w["window"]
+            w["edl"] = [e for e in allE if T0 - 0.05 <= (e["t0"] + e["t1"]) / 2 <= T1 + 0.05]
+    return allE
+
+
 if PAR:
     allE, report, stats = run_par(A0, A1)
+    allE = join_short_own(allE, report)
     segs = []
     for e in allE:
         d = next((d for d in dub if d["start_ms"] / 1000 <= (e["t0"] + e["t1"]) / 2 <= d["end_ms"] / 1000), None)
@@ -1174,21 +1387,27 @@ if PAR:
                          it_text=d["text"] if d else "", us_text="", stretch_factor=round((e["t1"] - e["t0"]) / max(e["to"] - e["from"], 1e-6), 3),
                          note="scene edit: " + e.get("why", "")[:200], **({"zoom": 1.08} if e.get("reuse") else {}),
                      **({"broll": True} if is_broll(e, piece_lines(e)) else {})))
+    snap_segs(segs, A0, A1)
+    segs = tlm.fill_scene_from_matching(segs, auto, round(A1 * 1000))
+    n_fill = sum(1 for x in segs if str(x.get("note") or "").startswith("matching clip"))
     json.dump(dict(total_ms=round(A1 * 1000), segments=segs, bleed_report=[], groups=[]), open(OUTM, "w"), indent=1, ensure_ascii=False)
     json.dump(dict(range=[A0, A1], windows=report, stats=stats), open(OUTM.with_suffix(".edl.json"), "w"), indent=1, ensure_ascii=False)
     left = sum(len(w["rounds"][-1]["problems"]) for w in report)
+    if n_fill:
+        print(f"filled {n_fill} matching clips where the scene edit left a hole", flush=True)
     print(f"saved {OUTM} {len(segs)} pieces in {len(report)} stretches; problems left in stretches: {left}, whole-episode: "
           f"{sum(len(v) for v in stats['global_problems_left'].values())}; wall {stats['wall_seconds']} s; Claude calls {USAGE['calls']}, "
           f"tokens in {USAGE['prompt_tokens']} out {USAGE['completion_tokens']}", flush=True)
     sys.exit(0)
 
 
-cache_p = OUTM.with_suffix(".cache.json"); cache = json.load(open(cache_p)) if cache_p.exists() else {}
+cache_p = OUTM.with_suffix(".cache.json"); cache = ai.load_json_cache(cache_p)
 allE, report = [], []
 for T0, T1 in windows(A0, A1):
     edl, rounds, lines, shots = cut_window(T0, T1, allE, cache, f"{T0:.2f}-{T1:.2f}")
     allE += edl
     report.append(dict(window=[T0, T1], lines=lines, shots=shots, edl=edl, rounds=rounds))
+allE = join_short_own(allE, report)
 
 segs = []
 for e in allE:
@@ -1199,7 +1418,12 @@ for e in allE:
                      it_text=d["text"] if d else "", us_text="", stretch_factor=round((e["t1"] - e["t0"]) / max(e["to"] - e["from"], 1e-6), 3),
                      note="scene edit: " + e.get("why", "")[:200], **({"zoom": 1.08} if e.get("reuse") else {}),
                      **({"broll": True} if is_broll(e, piece_lines(e)) else {})))
+snap_segs(segs, A0, A1)
+segs = tlm.fill_scene_from_matching(segs, auto, round(A1 * 1000))
+n_fill = sum(1 for x in segs if str(x.get("note") or "").startswith("matching clip"))
 json.dump(dict(total_ms=round(A1 * 1000), segments=segs, bleed_report=[], groups=[]), open(OUTM, "w"), indent=1, ensure_ascii=False)
 json.dump(dict(range=[A0, A1], windows=report), open(OUTM.with_suffix(".edl.json"), "w"), indent=1, ensure_ascii=False)
 left = sum(len(w["rounds"][-1]["problems"]) for w in report)
+if n_fill:
+    print(f"filled {n_fill} matching clips where the scene edit left a hole", flush=True)
 print("saved", OUTM, len(segs), "pieces in", len(report), "windows;", "all checks OK" if not left else f"{left} problems left")

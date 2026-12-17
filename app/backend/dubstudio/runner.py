@@ -6,10 +6,25 @@ from .config import cfg
 from .db import now
 from .events import bus
 from .pipeline import steps as pipeline_steps, decisions as dec
+from .pipeline import story_beat as story_beat
 from . import cloud, deliver, envfile, scan, storage, timeline
 
 DONE = {"done", "skipped"}
 ACTIVE = {"running"}
+
+
+def visit_head(chain, rows, done=None):
+    """First step in a one-machine visit that is not finished. Leftover riders (fast_trim after
+    scene_edit already done) must start this, not stay waiting for the head step."""
+    done = DONE if done is None else done
+    return next((s for s in chain if (rows.get(s) or {}).get("status") not in done | {None}), None)
+# Website-disk misses after R2-only fetch. Retry ourselves — do not ask for Process or a Retry click.
+WORK_RETRY_STEPS = {"translate", "merged", "sharpness", "decisions", "facemap", "analyze", "lip_mesh",
+                    "mksrt_src", "mksrt_dub", "proxy", "lip_gpu", "words_src", "words_dub",
+                    "sentences_src", "sentences_dub", "story_beat", "lipsync", "groups"}
+WORK_RETRY_MARKERS = ("config.json", "prep.json", "rows.json", "manifest.json", "_unpack_tars/",
+                      "matching files", "lips_nets", "ranges.json", "previous step", "No space left",
+                      "claude_sentences.py", "_dynamic.srt")
 PROG_PATTERNS = [
     re.compile(r"(\d+)/(\d+) (?:chunks|segments|pieces|rows|sentences)\b"),
     re.compile(r"rendered (\d+)/(\d+)"),
@@ -19,6 +34,128 @@ TIME_PAT = re.compile(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)(?:s\b| in\b)")   # "12.0
 NOISE = re.compile(r"Warning:|^\s+torch\.")   # library warnings: kept in the log, not shown as the last line
 PIECE_PAT = re.compile(r"piece\s+(\d+)\s*/\s*(\d+)", re.I)
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# Leftover editor/scene files from a previous run. Groups must snapshot a new
+# grouping.json; scene edit / the editor / render must not keep the old cut.
+STALE_EDIT_FILES = (
+    "manifest_groups.grouping.json",
+    "manifest_groups.auto.json",
+    "manifest_groups.pipeline.json",
+    "manifest_groups.before_fast_trim.json",
+    "timeline_draft.json",
+    "review_ok.json",
+)
+
+
+def drop_stale_edit_files(work):
+    """Forget the previous run's grouping snapshot, automatic edit, editor draft, and render gate."""
+    W = Path(work)
+    dropped = []
+    for name in STALE_EDIT_FILES:
+        p = W / name
+        if p.exists():
+            p.unlink()
+            dropped.append(name)
+    ss = W / "scene_slowfix"
+    if ss.is_dir():
+        for p in ss.iterdir():
+            if p.is_file():
+                p.unlink()
+                dropped.append(f"scene_slowfix/{p.name}")
+    return dropped
+
+
+KEEP_WORK_ON_SCRATCH = {"input"}
+RENDER_CACHE_DIRS = ("segs", "segs_groups", "segs_groups.auto", "bookends")
+RENDER_CACHE_FILES = (
+    "video_groups_nosubs.mp4", "silent_groups.mp4", "concat_groups.txt",
+    "silent_groups.auto.mp4", "concat_groups.auto.txt", "clean_noglow.mp4",
+)
+
+
+def reset_work_for_new_run(work):
+    """Process again from the first step: drop every leftover of the previous run except input files."""
+    W = Path(work)
+    if not W.is_dir():
+        return []
+    dropped = []
+    for p in list(W.iterdir()):
+        if p.name in KEEP_WORK_ON_SCRATCH:
+            continue
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+        dropped.append(p.name)
+    return dropped
+
+
+def clear_output_dir(output_dir):
+    """Process again: finished files of the previous run must not sit next to the new ones."""
+    O = Path(output_dir) if output_dir else None
+    if not O or not O.is_dir():
+        return []
+    dropped = []
+    for p in list(O.iterdir()):
+        if p.name.startswith("."):
+            continue
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+        dropped.append(p.name)
+    return dropped
+
+
+def drop_previous_render(work, output_dir=None):
+    """Rebuild picture + transitions from the current edit list; do not concat leftover segment files."""
+    W = Path(work)
+    dropped = []
+    for name in RENDER_CACHE_DIRS:
+        p = W / name
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+            dropped.append(name)
+    for name in RENDER_CACHE_FILES:
+        p = W / name
+        if p.exists():
+            p.unlink()
+            dropped.append(name)
+    if output_dir:
+        O = Path(output_dir)
+        for p in O.glob("*_before.mp4"):
+            p.unlink(missing_ok=True)
+            dropped.append(p.name)
+        for p in O.glob("*_timeline_v*.xml"):
+            p.unlink(missing_ok=True)
+            dropped.append(p.name)
+    return dropped
+
+
+def snapshot_latest_groups(work):
+    """Point scene edit + the editor at this groups output (overwrite any leftover snapshot)."""
+    if not work:
+        return False
+    W = Path(work)
+    g = W / "manifest_groups.json"
+    if not g.is_file():
+        return False
+    try:
+        data = json.loads(g.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if data.get("dub_studio"):
+        return False
+    shutil.copy(g, W / "manifest_groups.grouping.json")
+    return True
+
+
+def is_key_limit_error(exc):
+    """OpenRouter refused the key because its spend cap is used up.
+
+    Not an empty Claude reply (those stay failed). The job can be asked once more after the cap is raised."""
+    s = str(exc or "")
+    return "Key limit exceeded" in s or "openrouter_key_limit" in s
 
 
 class Runner:
@@ -31,12 +168,34 @@ class Runner:
         self.thread = None
         self.wake = threading.Event()
         self.awake = None           # caffeinate while steps run (the Mac must not sleep mid-render)
+        self._cleanup_busy = False
+        self._cleanup_thread = None
+        self._cleanup_at = 0.0
+        # Even when the disk is under 20 GB, do not walk every done episode every 0.5s tick
+        # (that 502'd the site: parked-media + daily cleanup in a tight loop).
+        self._file_wait_at = {}
+        self._retried_producer = set()
+        self._job_threads = {}  # job id -> Thread; watchdog only retries when this is dead
+        self._cpu_farm_empty_since = None
 
     # ---------- lifecycle ----------
     def start(self):
-        for j in self.db.q("SELECT id, log_path FROM jobs WHERE status IN ('running','needs_input')"):
+        for j in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')"):
             self._stop_orphan(j["log_path"])
+            if self._step_already_finished(j):
+                self._close_finished_orphan(j)
+                continue
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            if watch.get("ids"):
+                # RunPod still has the ticket. Tick will reap it; do not pack again.
+                continue
             self.db.update("jobs", j["id"], status="waiting", message="resumed after a restart")
+        from . import spend_gate
+        spend_gate.restore(self.db)
+        self._resume_link_imports()
+        self._enforce_cap()
+        if spend_gate.held():
+            self._hold_openrouter_hour()
         self.thread = threading.Thread(target=self._loop, name="dubstudio-runner", daemon=True)
         self.thread.start()
 
@@ -90,8 +249,14 @@ class Runner:
         show = self.db.one("SELECT * FROM shows WHERE id=?", (ep["show_id"],))
         assets = {a["kind"]: a["path"] for a in self.db.q("SELECT * FROM assets WHERE episode_id=? AND role='input'", (ep_id,))}
         for a in self.db.q("SELECT kind, probe FROM assets WHERE episode_id=? AND role='input'", (ep_id,)):
-            if isinstance(a["probe"], dict) and a["probe"].get("duration"):
-                assets[f"_dur_{a['kind']}"] = a["probe"]["duration"]
+            if not isinstance(a["probe"], dict):
+                continue
+            if a["kind"] == "src_video":
+                dur = scan.picture_duration(a["probe"])
+            else:
+                dur = a["probe"].get("duration")
+            if dur:
+                assets[f"_dur_{a['kind']}"] = dur
         return show, ep, assets
 
     def create_run(self, ep_id):
@@ -101,43 +266,202 @@ class Runner:
             raise ValueError(f"missing input files: {', '.join(missing)}")
         Path(ep["work_dir"]).mkdir(parents=True, exist_ok=True)
         Path(ep["output_dir"]).mkdir(parents=True, exist_ok=True)
+        reset_work_for_new_run(ep["work_dir"])
+        clear_output_dir(ep["output_dir"])
+        try:
+            self.db.ex("DELETE FROM timeline_drafts WHERE episode_id=?", (ep_id,))
+        except Exception:
+            pass
+        try:
+            storage.drop_cloud_work(show, ep)
+        except Exception:
+            pass
         ctx, plan = pipeline_steps.plan(show, ep, assets)
-        run = (self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))["r"] or 0) + 1
-        rt = Path(ep["work_dir"]) / "run_times.tsv"         # a new run starts its own time + cost table
-        if rt.exists():
-            rt.rename(rt.with_name(f"run_times.before_run{run}.tsv"))
-        for k, s in enumerate(plan):
-            self.db.insert("jobs", episode_id=ep_id, run=run, step=s["step"], ord=k, status="waiting",
-                           needs=s["needs"], resource=s["resource"],
-                           params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"], "duration": s["duration"],
-                                   "ai": s.get("ai", False), "ctx": ctx},
-                           log_path=str(Path(ep["work_dir"]) / "logs" / f"run{run}_{k:02d}_{s['step']}.log"),
-                           created=now())
-        self.db.update("episodes", ep_id, status="processing", updated=now())
+        with self.lock:
+            run = (self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))["r"] or 0) + 1
+            rt = Path(ep["work_dir"]) / "run_times.tsv"         # a new run starts its own time + cost table
+            if rt.exists():
+                rt.rename(rt.with_name(f"run_times.before_run{run}.tsv"))
+            for k, s in enumerate(plan):
+                self.db.insert("jobs", episode_id=ep_id, run=run, step=s["step"], ord=k, status="waiting",
+                               needs=s["needs"], resource=s["resource"],
+                               params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"], "duration": s["duration"],
+                                       "ai": s.get("ai", False), "ctx": ctx},
+                               log_path=str(Path(ep["work_dir"]) / "logs" / f"run{run}_{k:02d}_{s['step']}.log"),
+                               created=now())
+            self.db.update("episodes", ep_id, status="processing", queued=None, resume=None, updated=now())
+        if envfile.skip_en_subs():
+            row = self.db.one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='subs_en'",
+                              (ep_id, run))
+            if row:
+                self._set(row, status="skipped", progress=1, finished=now(),
+                          message="English subtitle video skipped")
         bus.publish("run_created", ep_id, run=run, steps=len(plan))
         self.wake.set()
         return run
 
+    def queue_in_order(self, ids, from_scratch=()):
+        """Put these episodes in the line in this order. `from_scratch` drops the old run and starts
+        Process again when the slot opens (WBT 101-200 failed/processing/cancelled)."""
+        scratch = set(from_scratch or ())
+        base = now()
+        lined = set()
+        for i, eid in enumerate(ids):
+            ep = self.db.one("SELECT * FROM episodes WHERE id=?", (eid,))
+            if not ep:
+                continue
+            lined.add(eid)
+            if eid in scratch:
+                if ep["status"] in ("processing", "queued", "failed", "cancelled"):
+                    self.cancel_run(eid)
+                self.db.update("episodes", eid, status="queued", queued=base + i * 0.01,
+                               resume=None, updated=now())
+                bus.publish("episode_status", eid, status="queued")
+                continue
+            if ep["status"] == "processing":
+                continue
+            resume = 1 if self.latest_run(eid) else None
+            self.db.update("episodes", eid, status="queued", queued=base + i * 0.01,
+                           resume=resume, updated=now())
+            bus.publish("episode_status", eid, status="queued")
+        extra = base + len(ids) + 1
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            if row["id"] in lined:
+                continue
+            self._park(row["id"], queued_at=extra)
+            extra += 0.01
+        for row in self.db.q("SELECT id, resume FROM episodes WHERE status='queued'"):
+            if row["id"] in lined:
+                continue
+            self.db.update("episodes", row["id"], queued=extra, updated=now())
+            extra += 0.01
+        self.start_next()
+        return {"lined": len(ids), "from_scratch": len(scratch)}
+
     # ---------- the queue: episodes take their turn (docs/09 §4) ----------
     @staticmethod
     def max_active():
-        """How many episodes are worked on at the same time. 1 = one by one (the default)."""
-        return max(1, envfile.number("MAX_ACTIVE_EPISODES", 1))
+        """How many episodes are worked on at the same time. 1 = one by one (the default).
+
+        When DUBSTUDIO_FILL_CPUS is on, the cap is at least cpu_slots so queued episodes
+        start instead of 20 boxes sitting idle (P8). Tests leave the flag off."""
+        n = max(1, envfile.number("MAX_ACTIVE_EPISODES", 1))
+        if envfile.flag("DUBSTUDIO_ONE_CPU", False):
+            # An explicit cap is the number of episodes to run. Unset stays at the 52 workers.
+            raw = (envfile.get("MAX_ACTIVE_EPISODES") or "").strip()
+            if raw.isdigit():
+                return max(1, int(raw))
+            return max(n, 52)
+        if not envfile.flag("DUBSTUDIO_FILL_CPUS", False):
+            return n
+        slots = int(getattr(cfg, "cpu_slots", 0) or 0)
+        return max(n, slots) if slots else n
 
     def active_episodes(self):
-        """Episodes using the machine now. An episode parked at a gate (Check matching, Ready for review) is not:
-        it is waiting for a person, so the next episode in the line may start."""
-        return [r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")]
+        """Farm visits in Working. Website-only (publish, decisions, review) do not fill max_active."""
+        from . import cloud
+        ids = []
+        for r in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            jobs = self._jobs_for_run(r["id"])
+            if self._person_gate_kind(jobs):
+                continue
+            if self._farm_in_flight(jobs):
+                ids.append(r["id"])
+                continue
+            nxt = self._next_startable(jobs)
+            if nxt and cloud.farm_lane(nxt.get("step"), nxt.get("resource")):
+                ids.append(r["id"])
+        return ids
+
+    def _jobs_for_run(self, ep_id):
+        run = self.latest_run(ep_id)
+        if not run:
+            return []
+        return self.db.q(
+            "SELECT step, status, message, resource, ord, needs FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id",
+            (ep_id, run))
+
+    def _using_a_machine(self, jobs):
+        """True when this episode still owns a website thread packing or a box that is not already RunPod's."""
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            msg = j.get("message") or ""
+            if cloud.waiting_on_rented_cpu(msg) or self._review_hold(j):
+                continue
+            if (cloud.holds_cpu_machine(j.get("step")) or j.get("step") == "facemap"
+                    or j.get("resource") == "gpu"):
+                return True
+            if msg in ("starting", "packing files") or "sending the files" in msg:
+                return True
+        return False
+
+    def _person_gate_kind(self, jobs):
+        """'review' / 'needs_input' when only an editor gate is open and no machine is ours.
+
+        Black-gap Ready for review used to stay status=processing (review job needs_input,
+        everything else waiting) and fill max_active while CPUs sat idle.
+        """
+        jobs = list(jobs or [])
+        if self._using_a_machine(jobs):
+            return None
+        if any(j.get("status") == "running" and not self._review_hold(j) for j in jobs):
+            return None
+        gates = [j.get("step") for j in jobs
+                 if j.get("status") == "needs_input" and not self._review_hold(j)]
+        if not gates:
+            return None
+        parked = DONE | {"waiting", "blocked", "cancelled", "needs_input", "skipped"}
+        extra = {j.get("step") for j in jobs
+                 if j.get("status") not in parked and not self._review_hold(j)}
+        if extra:
+            return None
+        if set(gates) <= {"review"}:
+            return "review"
+        if set(gates) <= {"review", "decisions", "story_beat"}:
+            return "needs_input"
+        return None
+
+    @staticmethod
+    def _review_hold(j):
+        """The one-CPU job is parked until a person presses Render. The sheet row still owns that job.
+
+        The review step itself is the gate, not the hold. Its own "ready for review" message must stay visible.
+        """
+        if (j.get("step") or "") == "review":
+            return False
+        msg = (j.get("message") or "").strip()
+        return msg == "STEP wait_review" or msg.startswith("ready for review")
+
+    def _release_person_gates(self):
+        """Move black-gap review / Check matching off Processing and pull the next queued episode."""
+        released = 0
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            kind = self._person_gate_kind(self._jobs_for_run(row["id"]))
+            if not kind:
+                continue
+            self.db.update("episodes", row["id"], status=kind, queued=None, resume=None, updated=now())
+            bus.publish("episode_status", row["id"], status=kind)
+            released += 1
+        if released:
+            self.start_next()
+        return released
 
     def submit(self, ep_id):
         """Press Start processing: begin now if the machine is free, otherwise wait in the line."""
+        from . import spend_gate
         show, ep, assets = self.episode_context(ep_id)
         missing = [k for k in ("src_video", "dub_audio") if not assets.get(k)]
         if missing:
             raise ValueError(f"missing input files: {', '.join(missing)}")
-        active = [e for e in self.active_episodes() if e != ep_id]
-        if len(active) >= self.max_active():
-            self.db.update("episodes", ep_id, status="queued", queued=now(), updated=now())
+        if spend_gate.held() or not self._room_for(ep_id):
+            # Cap full: if this episode already has a run in flight, wait and continue it.
+            # resume=None here used to mean "Process again when a slot opens" and wiped
+            # verify/render work (IMTS IT-DE 23/35). First Process (no open run) still
+            # starts a new run when the slot opens.
+            resume = 1 if self._run_still_open(ep_id) else None
+            self.db.update("episodes", ep_id, status="queued", queued=now(), resume=resume, updated=now())
             bus.publish("episode_status", ep_id, status="queued")
             pos = self.queue_position(ep_id)
             return {"queued": True, "position": pos, "message": f"in the line: {pos} ahead of this one"
@@ -152,43 +476,627 @@ class Runner:
         n = self.db.one("SELECT COUNT(*) AS n FROM episodes WHERE status='queued' AND queued < ?", (row["queued"],))
         return (n or {}).get("n", 0) + 1
 
+    def _episode_lane(self, ep_id):
+        """other / render / gpu from the in-flight farm visit, else the next startable. None = website."""
+        jobs = self._jobs_for_run(ep_id)
+        if self._person_gate_kind(jobs):
+            return None
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            lane = cloud.farm_lane(j.get("step"), j.get("resource"))
+            if lane:
+                return lane
+        nxt = self._next_startable(jobs)
+        if nxt:
+            return cloud.farm_lane(nxt.get("step"), nxt.get("resource"))
+        from .visits import live_for_jobs
+        live = live_for_jobs(jobs)
+        step = live.get("step")
+        if not step:
+            return None
+        resource = next((j.get("resource") for j in jobs if j.get("step") == step), None)
+        return cloud.farm_lane(step, resource)
+
+    def _farm_in_flight(self, jobs):
+        """True when a farm visit is packing, on a box, or actually queued on RunPod."""
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            if not cloud.farm_lane(j.get("step"), j.get("resource")):
+                continue
+            msg = j.get("message") or ""
+            if cloud.ghost_wait_for_machine(msg, cloud.kind_for(j.get("step"))):
+                continue
+            return True
+        return False
+
+    def _visit_in_flight(self, jobs):
+        """True when a visit is packing, on a box, or already has a RunPod ticket."""
+        from . import cloud
+        if self._farm_in_flight(jobs):
+            return True
+        for j in jobs or []:
+            if j.get("status") == "running" and j.get("step") in cloud.WEBSITE_ONLY:
+                return True
+        return False
+
+    def _packing_now(self):
+        from . import cloud
+        rows = self.db.q("SELECT step, status, message FROM jobs WHERE status='running'")
+        return cloud.packing_now(rows)
+
+    def _visit_admit_ok(self, ep_id, packing):
+        """Admit only a visit we can pack this tick. Unsent processing must not fill the farm."""
+        from . import cloud
+        jobs = self._jobs_for_run(ep_id)
+        nxt = self._next_startable(jobs)
+        if not nxt:
+            return True
+        step = nxt.get("step")
+        if step in cloud.WEBSITE_ONLY:
+            return True
+        from . import episode_cpu
+        if step == "lip_gpu" and self._lip_budget_full() and not episode_cpu.one_cpu_on():
+            return False
+        lane = cloud.farm_lane(step, nxt.get("resource"))
+        if lane and not self._lane_has_room(lane):
+            return False
+        pk = cloud.pack_kind(step)
+        if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+            return False
+        kind = cloud.kind_for(step)
+        if cloud.holds_cpu_machine(step) and cloud.open_idle_count(kind) == 0 and cloud.factory_queue_full(kind):
+            return False
+        return True
+
+    def _farm_job_running(self, jobs):
+        """True when a farm visit row is still running, including a ghost RunPod ticket.
+
+        Ghosts are excluded from occupancy so they do not fill max_active, but they must
+        not be parked to queued — rearm only looks at processing episodes."""
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            if cloud.farm_lane(j.get("step"), j.get("resource")):
+                return True
+        return False
+
+    def _should_park_unsent(self, jobs):
+        """Empty farm chips must not sit in Working. Website-only visits may keep processing."""
+        from . import cloud
+        from . import episode_cpu
+        if episode_cpu.one_cpu_on():
+            return False
+        if self._person_gate_kind(jobs) or self._farm_in_flight(jobs) or self._farm_job_running(jobs):
+            return False
+        nxt = self._next_startable(jobs)
+        if nxt and nxt.get("step") in cloud.WEBSITE_ONLY:
+            return False
+        if nxt and cloud.farm_lane(nxt.get("step"), nxt.get("resource")):
+            return True
+        for j in jobs or []:
+            if j.get("status") != "waiting":
+                continue
+            if cloud.farm_lane(j.get("step"), j.get("resource")):
+                return True
+        return not jobs
+
+    def _rearm_ghost_waits(self):
+        """RunPod idle + 0 IN_QUEUE: the chip is lying. Drop the dead ticket and send again.
+
+        Must include queued episodes. Yield used to park ghosts to queued while the job
+        stayed running, so a processing-only scan never saw them and idle boxes sat empty."""
+        from . import cloud
+        for j in self.db.q("SELECT * FROM jobs WHERE status='running'"):
+            kind = cloud.kind_for(j.get("step"))
+            if not cloud.ghost_wait_for_machine(j.get("message"), kind):
+                continue
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            kind = watch.get("kind") or kind
+            live = False
+            for jid in watch.get("ids") or []:
+                try:
+                    st = cloud.status(jid, kind=kind)
+                except Exception:
+                    st = None
+                if (st or {}).get("status") in ("IN_PROGRESS", "COMPLETED"):
+                    live = True
+                    break
+            if live:
+                # Health said the pool was idle, but this ticket is actually on a box.
+                continue
+            for jid in watch.get("ids") or []:
+                try:
+                    cloud.cancel(jid, kind=kind)
+                except Exception:
+                    pass
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(j, status="waiting", progress=0, message="idle boxes are free; sending again")
+
+    def _yield_unsent_visits(self):
+        """Park processing episodes with no in-flight farm visit so they do not fill max_active empty."""
+        extra = []
+        for row in self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id"):
+            if self._should_park_unsent(self._jobs_for_run(row["id"])):
+                extra.append(row)
+        if not extra:
+            return
+        for i, r in enumerate(extra):
+            self._park(r["id"], queued_at=self._behind_the_line() + i * 0.001)
+
+    def _lane_cap(self, lane):
+        from . import cloud
+        if lane == "render" and cloud.cpu_pools_split():
+            return int(cloud.cpu_farm()["render_max"])
+        if lane == "gpu":
+            return int(cloud.gpu_send_cap(getattr(cfg, "gpu_slots", 1)))
+        return self.max_active()
+
+    def _lane_count(self, lane):
+        """In-flight farm visits only. Unsent chips and website-only must not fill the cap."""
+        n = 0
+        for r in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            jobs = self._jobs_for_run(r["id"])
+            if not self._farm_in_flight(jobs):
+                continue
+            if self._episode_lane(r["id"]) == lane:
+                n += 1
+        return n
+
+    def _lane_has_room(self, lane):
+        lane = lane or "other"
+        return self._lane_count(lane) < self._lane_cap(lane)
+
+    def _room_for(self, ep_id):
+        """True when this episode may start. Render/GPU have their own caps when pools are split."""
+        from . import spend_gate
+        if spend_gate.held():
+            return False
+        from . import cloud
+        lane = self._episode_lane(ep_id)
+        if not lane:
+            jobs = self._jobs_for_run(ep_id)
+            nxt = self._next_startable(jobs)
+            if nxt and nxt.get("step") in cloud.WEBSITE_ONLY:
+                return True
+            if jobs:
+                return True
+            lane = "other"
+        if ep_id in {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")} \
+                and self._episode_lane(ep_id) == lane:
+            return True
+        return self._lane_has_room(lane)
+
+    def _behind_the_line(self):
+        """A queued time after the current line, so a parked episode does not become the next pick."""
+        row = self.db.one("SELECT MAX(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
+        if row and row.get("q") is not None:
+            return float(row["q"]) + 0.001
+        return now()
+
+    def _park(self, ep_id, queued_at=None):
+        """The cap is full. Leave this episode's jobs as they are and wait for a free slot.
+
+        resume=1 tells start_next to continue this run. A new run would wipe the episode."""
+        row = self.db.one("SELECT queued FROM episodes WHERE id=?", (ep_id,))
+        at = queued_at if queued_at is not None else ((row or {}).get("queued") or now())
+        self.db.update("episodes", ep_id, status="queued", queued=at, resume=1, updated=now())
+        bus.publish("episode_status", ep_id, status="queued")
+
+    def _hold_openrouter_hour(self):
+        """Hour cap or Manas processing-off: park Processing, do not start the next one, do not fail jobs."""
+        from . import spend_gate
+        spend_gate.refresh(self.db)
+        if not spend_gate.held():
+            return False
+        msg = spend_gate.block_message() or spend_gate.HOLD_JOB_MSG
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            for j in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],)):
+                self.cancel(j["id"])
+                cur = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+                if cur and cur["status"] in ("cancelled", "running"):
+                    self._set(cur, status="waiting", message=msg, progress=0, finished=None)
+            self._park(row["id"])
+        return True
+
+    def _enforce_cap(self):
+        """Park overflow per farm. Split pools: renders do not consume the other-CPU episode cap.
+
+        An episode already on a machine keeps its slot. The free slots go to the lowest episode
+        numbers. A restart puts every job back to waiting first, so this also parks the overflow
+        before any of them is sent out again."""
+        from . import cloud
+        running = {r["episode_id"] for r in self.db.q(
+            "SELECT DISTINCT episode_id FROM jobs WHERE status='running'")}
+        rows = self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id")
+        lanes = ("other", "render", "gpu") if cloud.cpu_pools_split() else ("other",)
+        overflow = []
+        for lane in lanes:
+            cap = self._lane_cap(lane)
+            group = [r for r in rows if self._episode_lane(r["id"]) == lane]
+            if lane != "other" and not cloud.cpu_pools_split():
+                continue
+            if len(group) <= cap:
+                continue
+            keep_running = [r for r in group if r["id"] in running]
+            rest = [r for r in group if r["id"] not in running]
+            room = max(0, cap - len(keep_running))
+            overflow.extend(rest[room:])
+        if not overflow:
+            return
+        from . import episode_cpu
+        keep = episode_cpu.episode_ids()
+        overflow = [r for r in overflow if r["id"] not in keep]
+        if not overflow:
+            return
+        # Keep the ordered head. Parking used to insert these in front, so the scheduler
+        # picked the episodes that had just been bumped instead of the start of the line.
+        for i, r in enumerate(overflow):
+            self._park(r["id"], queued_at=self._behind_the_line() + i * 0.001)
+
+    def _next_queued(self, skipped=None):
+        skipped = skipped or set()
+        for row in self.db.q("SELECT * FROM episodes WHERE status='queued' ORDER BY queued, id"):
+            if row["id"] not in skipped:
+                return row
+        return None
+
+    def _lip_budget_full(self):
+        budget = cloud.lip_episode_budget(getattr(cfg, "cpu_slots", 8))
+        running = int((self.db.one(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status='running' AND step='lip_gpu'") or {}).get("n") or 0)
+        waiting = 0
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            if self._lip_only_episode(row["id"]):
+                waiting += 1
+        return running + waiting >= budget
+
+    def _deps_ready(self, job, by_status):
+        for step in job.get("needs") or []:
+            st = by_status.get(step)
+            if st not in DONE:
+                return False
+        return True
+
+    def _next_startable(self, jobs):
+        """First waiting job whose needs are done, in pipeline order.
+
+        The UI live chip is the first waiting row (often sheet). Sheet needs lip_merge, so
+        the real next CPU work is lip scan. Using the chip parked 14 Odyssey stills in
+        Working and left the 40-CPU line idle.
+        """
+        by = {j.get("step"): j.get("status") for j in jobs or []}
+        for j in jobs or []:
+            if j.get("status") != "waiting":
+                continue
+            if not self._deps_ready(j, by):
+                continue
+            return j
+        return None
+
+    def _lip_only_episode(self, ep_id):
+        """True when this episode has no running job and the next startable CPU visit is lip scan.
+
+        Do not use leftover waiting lip_gpu when Whisper/sheet is actually next (ingest done
+        but sheet/match still first in ord with deps ready). Do use lip when the chip says
+        sheet but sheet is blocked on lip_merge.
+        """
+        jobs = self._jobs_for_run(ep_id)
+        if any(j.get("status") == "running" for j in jobs):
+            return False
+        nxt = self._next_startable(jobs)
+        return bool(nxt) and nxt.get("step") == "lip_gpu"
+
+    def _yield_lip_waiters(self):
+        """Park extra lip-only Working episodes so idle CPUs can take sheet/match from the line.
+
+        One-CPU mode does not do this. Skipping the lip episodes let a later show
+        (WOBMESP) take the slot while Odyssey stills was first in line.
+        """
+        from . import episode_cpu
+        if episode_cpu.one_cpu_on():
+            return
+        budget = cloud.lip_episode_budget(getattr(cfg, "cpu_slots", 8))
+        lip_running = int((self.db.one(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status='running' AND step='lip_gpu'") or {}).get("n") or 0)
+        keep = max(0, budget - lip_running)
+        waiters = []
+        for row in self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id"):
+            if self._lip_only_episode(row["id"]):
+                waiters.append(row)
+        extra = waiters[keep:]
+        if not extra:
+            return
+        for i, r in enumerate(extra):
+            self._park(r["id"], queued_at=self._behind_the_line() + i * 0.001)
+
+    def _run_still_open(self, ep_id):
+        """True when the latest run still has a step to do (waiting / running / needs a person).
+
+        Those jobs must not be wiped by create_run just because the episode sat in the line."""
+        run = self.latest_run(ep_id)
+        if not run:
+            return False
+        return bool(self.db.one(
+            "SELECT id FROM jobs WHERE episode_id=? AND run=? AND status IN ('waiting','running','needs_input')",
+            (ep_id, run)))
+
     def start_next(self):
-        """A machine came free: take the oldest episode out of the line (never more than max_active at once)."""
-        while len(self.active_episodes()) < self.max_active():
-            nxt = self.db.one("SELECT * FROM episodes WHERE status='queued' ORDER BY queued LIMIT 1")
+        """A slot came free: take the oldest episode out of the line (never more than max_active at once).
+
+        An episode queued from Render or Retry already has its jobs (resume=1): set it to processing.
+        Same if Process hit a full cap while that run was still open: continue, do not wipe.
+        An episode with no open run (first Process, or from_scratch after cancel) starts a new run.
+
+        At most one create_run per call (R2 wipe + ~40 job rows). Filling 30 from-scratch
+        episodes in one tick blocked fetch on every Processing row (HIH 4-34, 0 running).
+        Resume-into-processing is cheap and may fill several slots."""
+        from . import spend_gate
+        from . import cloud
+        if spend_gate.held():
+            return
+        skipped = set()
+        new_runs = 0
+        max_new = max(1, envfile.number("DUBSTUDIO_CREATE_RUNS_PER_TICK", 1))
+        packing = self._packing_now()
+        while True:
+            nxt = self._next_queued(skipped)
             if not nxt:
                 return
+            from . import episode_cpu
+            hold_the_line = episode_cpu.one_cpu_on()
+            if self._lip_budget_full() and self._lip_only_episode(nxt["id"]) and not hold_the_line:
+                skipped.add(nxt["id"])
+                continue
+            if not self._visit_admit_ok(nxt["id"], packing):
+                if hold_the_line:
+                    return
+                skipped.add(nxt["id"])
+                continue
+            lane = self._episode_lane(nxt["id"])
+            if lane and not self._lane_has_room(lane):
+                if hold_the_line:
+                    return
+                skipped.add(nxt["id"])
+                continue
+            # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
+            if self.latest_run(nxt["id"]) and (nxt.get("resume") or self._run_still_open(nxt["id"])):
+                self.db.update("episodes", nxt["id"], status="processing", queued=None, resume=None, updated=now())
+                bus.publish("episode_status", nxt["id"], status="processing")
+                sj = self._next_startable(self._jobs_for_run(nxt["id"]))
+                pk = cloud.pack_kind((sj or {}).get("step"))
+                if pk:
+                    packing[pk] = packing.get(pk, 0) + 1
+                self.wake.set()
+                continue
+            if new_runs >= max_new:
+                return
             try:
+                try:
+                    storage.free_disk(Path(nxt["work_dir"]), log=lambda m: None, db=self.db,
+                                      keep_episode_id=nxt["id"])
+                except Exception:
+                    pass
                 self.create_run(nxt["id"])
-                self.db.update("episodes", nxt["id"], queued=None)
+                self.db.update("episodes", nxt["id"], queued=None, resume=None)
+                sj = self._next_startable(self._jobs_for_run(nxt["id"]))
+                pk = cloud.pack_kind((sj or {}).get("step"))
+                if pk:
+                    packing[pk] = packing.get(pk, 0) + 1
+                new_runs += 1
             except Exception as ex:
-                self.db.update("episodes", nxt["id"], status="failed", queued=None, note=str(ex)[:200])
+                self.db.update("episodes", nxt["id"], status="failed", queued=None, resume=None, note=str(ex)[:200])
                 bus.publish("episode_status", nxt["id"], status="failed")
 
     def queue_view(self, db=None):
         d = db or self.db
         rows = d.q("SELECT e.id, e.number, e.status, e.queued, s.code, s.name, s.owner_id FROM episodes e "
                    "JOIN shows s ON s.id=e.show_id WHERE e.status IN ('queued','processing') ORDER BY e.queued, e.id")
-        active = set(self.active_episodes())
+        jobs_by, agg_by = {}, {}
+        if rows:
+            ids = [r["id"] for r in rows]
+            ph = ",".join("?" * len(ids))
+            for r in d.q(
+                    f"SELECT j.episode_id, COUNT(*) AS steps, "
+                    f"SUM(CASE WHEN j.status IN ('done','skipped') THEN 1 ELSE 0 END) AS steps_done "
+                    f"FROM jobs j JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
+                    f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
+                    f"GROUP BY j.episode_id", ids):
+                agg_by[r["episode_id"]] = r
+            for j in d.q(
+                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.resource, j.needs, j.ord FROM jobs j "
+                    f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
+                    f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
+                    f"WHERE j.status IN ('running','needs_input','failed','waiting','blocked') "
+                    f"ORDER BY j.episode_id, j.ord", ids):
+                jobs_by.setdefault(j["episode_id"], []).append(j)
         out = []
+        from .visits import live_for_jobs, display_status
+        from . import cloud as _cloud
         for r in rows:
-            run = self.latest_run(r["id"])
-            jobs = d.q("SELECT step, status, progress, params FROM jobs WHERE episode_id=? AND run=? ORDER BY ord",
-                       (r["id"], run)) if run else []
-            cur = next((j for j in jobs if j["status"] == "running"), None)
-            done = sum(1 for j in jobs if j["status"] in ("done", "skipped"))
-            out.append({**r, "working": r["id"] in active, "step": (cur or {}).get("step"),
-                        "step_label": ((cur or {}).get("params") or {}).get("label"),
-                        "steps_done": done, "steps": len(jobs),
-                        "progress": round(done / len(jobs), 3) if jobs else 0})
+            jobs = jobs_by.get(r["id"]) or []
+            live = live_for_jobs(jobs)
+            agg = agg_by.get(r["id"]) or {}
+            steps = int(agg.get("steps") or 0)
+            done = int(agg.get("steps_done") or 0)
+            msg = live["message"] or ""
+            working = False
+            if r["status"] == "processing" and not self._person_gate_kind(jobs):
+                if self._farm_in_flight(jobs):
+                    working = True
+                else:
+                    nxt = self._next_startable(jobs)
+                    working = bool(nxt and _cloud.farm_lane(nxt.get("step"), nxt.get("resource")))
+            out.append({**r, "working": working, "step": live["step"],
+                        "step_label": live["label"], "step_message": msg[:400] if msg else live["message"],
+                        "display_status": display_status(r["status"], jobs),
+                        "steps_done": done, "steps": steps,
+                        "progress": round(done / steps, 3) if steps else 0})
         for i, e in enumerate([x for x in out if x["status"] == "queued"], start=1):
             e["position"] = i
+        from . import spend_gate
+        st = spend_gate.status()
         return {"max_active": self.max_active(), "working": [e for e in out if e["working"]],
-                "waiting": [e for e in out if e["status"] == "queued"]}
+                "waiting": [e for e in out if e["status"] == "queued"],
+                "paused": bool(st.get("paused")), "processing_off": bool(st.get("processing_off")),
+                "pause_message": st.get("message") if st.get("paused") else None}
 
     def latest_run(self, ep_id):
         r = self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))
         return r["r"] if r else None
+
+    def _masters_written_for_current_render(self, ep_id):
+        """True when the three masters on R2 were uploaded at/after this Render press.
+
+        Auto-render files still in the bucket must not close a later editor Render
+        (IMTS-FR-Revised ep 95: leftover skip left final_fr_subs on the first cut)."""
+        rend = self.db.one(
+            "SELECT created FROM renders WHERE episode_id=? ORDER BY id DESC LIMIT 1", (ep_id,))
+        if not rend or not rend.get("created"):
+            return True
+        from .storage import latest_uploads, uploads_of
+        latest = {u["kind"]: u for u in latest_uploads(uploads_of(self.db, ep_id) or [])}
+        times = []
+        kinds = ("clean", "dub_subs") if envfile.skip_en_subs() else ("clean", "dub_subs", "en_subs")
+        for kind in kinds:
+            u = latest.get(kind)
+            if not u:
+                return False
+            times.append(float(u.get("finished") or u.get("created") or 0))
+        if not times or min(times) <= 0:
+            return False
+        return min(times) >= float(rend["created"]) - 2.0
+
+    def clear_render_visit_log(self, ep_id):
+        """Drop the previous CHAIN OK so a new editor Render cannot look already finished."""
+        run = self.latest_run(ep_id)
+        if not run:
+            return
+        j = self.db.one(
+            "SELECT log_path FROM jobs WHERE episode_id=? AND run=? AND step='render'", (ep_id, run))
+        path = (j or {}).get("log_path")
+        if not path:
+            return
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+
+    def _tail_already_finished(self, j):
+        """True when check/publish already succeeded, so a leftover render row must not rent again."""
+        if (j.get("step") or "") != "render":
+            return False
+        rows = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
+                         (j["episode_id"], j["run"]))
+        by = {x["step"]: x["status"] for x in rows}
+        finished_this_run = by.get("check") in DONE or by.get("publish") in DONE
+        if not finished_this_run:
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+            except Exception:
+                return False
+            text = ""
+            p = Path(j.get("log_path") or "")
+            if p.is_file():
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")[-12000:]
+                except Exception:
+                    text = ""
+            if not cloud.visit_can_close(show, ep, text):
+                return False
+        return self._masters_written_for_current_render(j["episode_id"])
+
+    def _log_says_step_finished(self, j):
+        """True when the worker already logged success, then the website thread died before status=done."""
+        step = j.get("step") or ""
+        path = j.get("log_path")
+        if not path or not Path(path).is_file():
+            return False
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")[-12000:]
+        except Exception:
+            return False
+        if step == "lip_gpu":
+            return "range files in " in text
+        if step == "lip_mesh":
+            return "lip mesh on one rented machine" in text or "(lip_mesh, lip_merge)" in text
+        if step == "publish":
+            return "files queued for the cloud" in text or "files to the cloud" in text
+        if step == "facemap":
+            return "facemap: done in" in text
+        return False
+
+    def _step_already_finished(self, j):
+        """True when restarting this running row would redo work the next step is waiting on."""
+        if self._tail_already_finished(j):
+            return True
+        if self._log_says_step_finished(j):
+            return True
+        if (j.get("step") or "") == "lip_gpu":
+            ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+            if ep and self._work_has(ep.get("work_dir"), "lips_nets/ranges.json"):
+                return True
+        if (j.get("step") or "") == "facemap":
+            ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+            if ep and self._work_has(ep.get("work_dir"), "broll_library/face_map.json"):
+                return True
+        if (j.get("step") or "") in ("lip_mesh", "lip_merge"):
+            ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+            if ep and (self._work_has(ep.get("work_dir"), "lips_range")
+                       or self._work_has(ep.get("work_dir"), "lips_range.json")):
+                return True
+        return False
+
+    def _close_leftover_render(self, j, release=True):
+        """Mark the leftover render done and drop the ghost RunPod ticket from a restart."""
+        self._close_finished_orphan(j, release=release)
+
+    def _close_finished_orphan(self, j, release=True):
+        """Mark a finished step done so the next waiting step can start (thread died after success)."""
+        step = j.get("step") or ""
+        if release and step in ("render", "lip_gpu", "facemap"):
+            try:
+                cloud.release_previous(j.get("log_path"))
+            except Exception:
+                pass
+        if step == "render":
+            msg = "render was already finished; leftover row after a restart"
+        elif step == "lip_gpu":
+            msg = "lip scan already finished; leftover row after a restart"
+        elif step == "publish":
+            msg = "publish already queued files to the cloud; leftover row after a restart"
+        elif step == "facemap":
+            msg = "face map already finished; leftover row after a restart"
+        elif step == "lip_mesh":
+            msg = "lip mesh already finished; leftover row after a restart"
+        elif step == "lip_merge":
+            msg = "lip merge already finished; leftover row after a restart"
+        else:
+            msg = "step already finished; leftover row after a restart"
+        self._set(j, status="done", progress=1, finished=now(), message=msg)
+        if step == "lip_mesh":
+            merge = self.db.one(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='lip_merge'",
+                (j["episode_id"], j["run"]))
+            if merge and merge.get("status") not in DONE:
+                self._set(merge, status="done", progress=1, finished=now(),
+                          message="lip merge already finished with the mesh visit")
+        watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        for i in watch.get("to_mark") or []:
+            if i == j["id"]:
+                continue
+            sj = self.db.one("SELECT * FROM jobs WHERE id=?", (i,))
+            if sj and sj.get("status") not in DONE:
+                self._set(sj, status="done", progress=1, finished=now(), message=msg)
+        if watch:
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
 
     # ---------- control ----------
     def cancel(self, job_id):
@@ -198,7 +1106,7 @@ class Runner:
             if p:
                 self._kill(p)
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-        if j and j["status"] in ("waiting", "needs_input"):
+        if j and j["status"] in ("waiting", "needs_input", "running", "blocked"):
             self._set(j, status="cancelled", finished=now(), message="cancelled")
 
     def cancel_run(self, ep_id):
@@ -218,12 +1126,21 @@ class Runner:
             j = self.db.one("SELECT * FROM jobs WHERE id=?", (jid,))
             s = by_step.get(j["step"]) if j else None
             if s:
-                self.db.update("jobs", jid, params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"],
-                                                    "duration": s["duration"], "ai": s.get("ai", False), "ctx": ctx})
+                self.db.update("jobs", jid, needs=s["needs"],
+                               params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"],
+                                       "duration": s["duration"], "ai": s.get("ai", False), "ctx": ctx})
 
     def retry(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-        if not j or j["status"] in ACTIVE:
+        if not j:
+            return
+        if j["status"] in ACTIVE:
+            # A render sitting IN_PROGRESS is still ACTIVE; retry() used to no-op (KOTU 13/16/127).
+            self.cancel(job_id)
+            j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+            if not j:
+                return
+        if j["status"] in ACTIVE:
             return
         self.cancelled.discard(job_id)
         down = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? AND status IN ('cancelled','blocked')",
@@ -233,10 +1150,167 @@ class Runner:
         # downstream cancelled/failed jobs wait again too
         for d in down:                      # a new attempt: an old waiting loop of that step stops (_stale)
             self._set(d, status="waiting", attempt=(d["attempt"] or 0) + 1, message="")
-        self.db.update("episodes", j["episode_id"], status="processing", updated=now())
-        self.wake.set()
+        if self._room_for(j["episode_id"]):
+            self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
+            self.wake.set()
+        else:
+            self._park(j["episode_id"])
 
     def poke(self):
+        self.wake.set()
+
+    @staticmethod
+    def missing_work_retry(step, message, attempt=0):
+        """True when the step died because config.json / prep.json / an unpack tar was not on this box."""
+        if step not in WORK_RETRY_STEPS:
+            return False
+        cap = 5 if step in ("decisions", "lipsync", "groups") else 2
+        if (attempt or 0) >= cap:
+            return False
+        text = str(message or "")
+        return any(m in text for m in WORK_RETRY_MARKERS)
+
+    def _recover_missing_work(self):
+        """Failed translate/merged/sharpness from a missing work file: fetch from R2 and run again."""
+        from . import spend_gate
+        if spend_gate.held():
+            return
+        rows = self.db.q(
+            "SELECT * FROM jobs WHERE (status='failed' AND step IN "
+            "('translate','merged','sharpness','mksrt_dub','sentences_src','analyze','lipsync','groups')) "
+            "OR (status='needs_input' AND step='decisions')")
+        for j in rows:
+            if not self.missing_work_retry(j["step"], j.get("message"), j.get("attempt")):
+                continue
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                storage.fetch_work_files(show, ep, force=True)
+            except Exception:
+                pass
+            self.retry(j["id"])
+
+    @staticmethod
+    def _reached_late(jobs):
+        """True when a run already got to review/render (the work a from-scratch Process again would throw away)."""
+        late = {"review", "render", "verify", "bookends", "transitions", "subs_dub", "subs_en", "check"}
+        return any(j["step"] in late and j["status"] in DONE | {"failed"} for j in jobs)
+
+    def abandon_scratch_run(self, ep_id):
+        """Drop a Process-again run that restarted from the top, and retry the failed step of the previous run.
+
+        Latest run is latest by number; retrying a job on the old run while the new one exists marks it
+        superseded. So the new jobs have to go."""
+        latest = self.latest_run(ep_id)
+        if not latest or latest < 2:
+            raise ValueError("this episode has no previous run to go back to")
+        latest_jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord", (ep_id, latest))
+        prev_jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord", (ep_id, latest - 1))
+        if not prev_jobs:
+            raise ValueError("this episode has no previous run to go back to")
+        if not self._reached_late(prev_jobs):
+            raise ValueError("the previous run never reached review or render")
+        if self._reached_late(latest_jobs):
+            raise ValueError("the latest run already reached review or render; it is not a from-scratch restart")
+        self.cancel_run(ep_id)
+        self.db.ex("DELETE FROM jobs WHERE episode_id=? AND run=?", (ep_id, latest))
+        failed = next((j for j in prev_jobs if j["status"] == "failed"), None)
+        if failed:
+            self.retry(failed["id"])
+            return {"restored_run": latest - 1, "retried": failed["step"]}
+        self._episode_status()
+        self.wake.set()
+        return {"restored_run": latest - 1, "retried": None}
+
+    def retry_check_without_rerender(self, ep_id):
+        """After translate has rewritten config.json, run check only. The videos from the failed tail stay."""
+        run = self.latest_run(ep_id)
+        if not run:
+            raise ValueError("this episode has not been processed")
+        jobs = {j["step"]: j for j in self.db.q(
+            "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord", (ep_id, run))}
+        tr, chk = jobs.get("translate"), jobs.get("check")
+        if not tr or not chk:
+            raise ValueError("this episode has no translate or check step")
+        if tr["status"] != "done":
+            raise ValueError("translate has not finished yet")
+        if any((jobs.get(s) or {}).get("status") == "running" for s in cloud.CHAIN):
+            raise ValueError("a render tail is still running")
+        for step in ("render", "verify", "bookends", "transitions", "subs_dub", "subs_en", "scene_sheet", "qc"):
+            sj = jobs.get(step)
+            if sj and sj["status"] not in DONE:
+                self._set(sj, status="done", progress=1, finished=now(),
+                          message="kept the videos already made; only the translated SRT is checked again")
+        self.retry(chk["id"])
+        return {"retried": "check"}
+
+    # ---------- link sheet: one download at a time, never a pipeline CPU ----------
+    def _resume_link_imports(self):
+        """A restart kills the download thread and leaves its row running, which then blocks every later row."""
+        try:
+            stuck = self.db.q("SELECT id FROM link_imports WHERE status='running'")
+        except Exception:
+            return
+        for row in stuck:
+            self.db.update("link_imports", row["id"], status="waiting", message="resumed after a restart")
+
+    def _tick_link_imports(self):
+        """Bring sheet links down on a private slot.
+
+        The pipeline's cpu_slots are not touched. One download runs, the next waits, and only then does
+        the episode join the normal processing line. A newer sheet row for the same episode replaces an
+        older one that has not started."""
+        try:
+            if self.db.one("SELECT id FROM link_imports WHERE status='running'"):
+                return
+            waiting = self.db.q("SELECT * FROM link_imports WHERE status='waiting' ORDER BY id")
+        except Exception:
+            return
+        if not waiting:
+            return
+        newest = {}
+        for row in waiting:
+            newest[row["episode_id"]] = row["id"]
+        for row in waiting:
+            if row["id"] != newest.get(row["episode_id"]):
+                self.db.update("link_imports", row["id"], status="failed", finished=now(),
+                               message="replaced by a newer sheet row")
+        row = next(r for r in waiting if r["id"] == newest.get(r["episode_id"]))
+        self.db.update("link_imports", row["id"], status="running", started=now(), message="bringing the files down")
+        threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True).start()
+
+    def _run_link_import(self, iid):
+        from . import linksheet
+        row = self.db.one("SELECT * FROM link_imports WHERE id=?", (iid,))
+        if not row:
+            return
+        try:
+            ep = self.db.one("SELECT * FROM episodes WHERE id=?", (row["episode_id"],))
+            show = self.db.one("SELECT * FROM shows WHERE id=?", (row["show_id"],))
+            for kind, url in (("src_video", row["src_url"]), ("dub_audio", row["audio_url"]),
+                              ("dub_script", row["script_url"])):
+                self.db.update("link_imports", iid, message=f"downloading the {kind.replace('_', ' ')}")
+                path = linksheet.fetch(url, Path(ep["work_dir"]) / "input" / kind, kind)
+                time.sleep(1.5)
+                info, problems = scan.check_asset(kind, str(path))
+                if problems:
+                    raise RuntimeError("; ".join(problems))
+                key = None
+                if storage.configured():
+                    key = storage.input_key(show, ep, kind, path.name)
+                    storage.put_big_file(path, key)
+                self.db.ex("DELETE FROM assets WHERE episode_id=? AND kind=? AND role='input'", (ep["id"], kind))
+                self.db.insert("assets", episode_id=ep["id"], kind=kind, path=str(path), role="input",
+                               size=path.stat().st_size, r2_key=key, origin="r2" if key else "local",
+                               uploaded=now(), fingerprint=(info or {}).get("fingerprint"),
+                               mtime=(info or {}).get("mtime"), probe=(info or {}).get("probe"), created=now())
+                # Copier done: video/audio live in R2. Drop the local master so the website disk stays empty.
+                if key and kind in storage.MEDIA_KINDS:
+                    path.unlink(missing_ok=True)
+            self.submit(ep["id"])
+            self.db.update("link_imports", iid, status="done", finished=now(),
+                           message="files are in; the episode joined the processing line")
+        except Exception as ex:
+            self.db.update("link_imports", iid, status="failed", finished=now(), message=str(ex)[:300])
         self.wake.set()
 
     # ---------- loop ----------
@@ -248,18 +1322,213 @@ class Runner:
                 traceback.print_exc()
             self.wake.wait(0.5); self.wake.clear()
 
+    def _maybe_daily_cleanup(self):
+        """Once a day, in a side thread so packing a job is not blocked: leftover tars, segs, and
+        local copies of finished episodes that are already in R2. If the disk is already tight,
+        do it now so the next queued episode can fetch."""
+        if self._cleanup_busy:
+            return
+        tight = False
+        free = 0
+        try:
+            free = shutil.disk_usage(cfg.library).free
+            tight = free < storage.TIGHT_FREE
+        except OSError:
+            pass
+        # Under 5 GB: 1 minute between walks. Otherwise 15 minutes even if still tight.
+        cooldown = 60 if free and free < 5 * 10**9 else 15 * 60
+        if time.time() - self._cleanup_at < cooldown:
+            return
+        if not tight and not storage.cleanup_due(cfg.library):
+            return
+        self._cleanup_busy = True
+        self._cleanup_at = time.time()
+
+        def run():
+            try:
+                busy = [r["episode_id"] for r in self.db.q(
+                    "SELECT DISTINCT episode_id FROM jobs WHERE status='running'")]
+                # Under 5 GB, only folders of jobs that are actually running. Keeping every
+                # processing/queued folder is how Render hit ENOSPC and the next steps lost their files.
+                try:
+                    room = shutil.disk_usage(cfg.library).free
+                except OSError:
+                    room = 0
+                if room >= 5 * 10**9:
+                    busy += [r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")]
+                out = storage.maybe_daily_cleanup(self.db, cfg.library, keep_episode_ids=busy, force=tight)
+                parked = storage.free_parked_media(self.db, keep_episode_ids=busy)
+                freed = (out or {}).get("freed") or 0
+                n = (out or {}).get("episodes") or 0
+                if parked:
+                    freed += parked.get("freed") or 0
+                    n += parked.get("episodes") or 0
+                if freed or n:
+                    print(f"disk cleanup: {freed / 1e9:.2f} GB, {n} parked episodes")
+            except Exception:
+                traceback.print_exc()
+            finally:
+                self._cleanup_busy = False
+
+        self._cleanup_thread = threading.Thread(target=run, daemon=True, name="disk-cleanup")
+        self._cleanup_thread.start()
+
+    def _kick_one_cpu(self):
+        """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
+        from . import episode_cpu
+        if episode_cpu.one_cpu_on():
+            ids = [r["id"] for r in self.db.q(
+                "SELECT id FROM episodes WHERE status='processing' ORDER BY queued, number, id")]
+        else:
+            ids = list(episode_cpu.episode_ids())
+        room = cloud.pack_limit("cpu")
+        packing = getattr(self, "_one_cpu_packing", None)
+        if packing is None:
+            self._one_cpu_packing = packing = set()
+        room = max(0, room - len(packing))
+        sent = 0
+        for eid in ids:
+            if sent >= room:
+                break
+            if not episode_cpu.wants(eid):
+                continue
+            if eid in packing:
+                continue
+            if self._one_cpu_watch(eid)[1]:
+                continue
+            ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
+            if not ep or ep["status"] != "processing":
+                continue
+            run = self.latest_run(eid)
+            jobs = self.db.q(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
+            by = {row["step"]: row for row in jobs}
+            self._skip_en_subs_job(by)
+            self._skip_bookends_job(by)
+            jobs = self.db.q(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
+            if any(row["status"] == "running" for row in jobs):
+                continue
+            if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids")
+                   for row in jobs if row["status"] in ("running", "needs_input")):
+                continue
+            by = {row["step"]: row for row in jobs}
+            ingest = by.get("ingest")
+            if ingest and ingest["status"] not in DONE:
+                continue
+            head = next((row for row in jobs if row["status"] == "waiting"
+                         and row["step"] not in ("fetch", "ingest", "notes", "publish", "cleanup",
+                                                 "story_beat", "decisions", "review", "facemap")), None)
+            if not head:
+                continue
+            try:
+                named, covered, order = episode_cpu.commands(self, head)
+            except Exception as ex:
+                self._set(head, message=f"one CPU not started: {ex}"[:200])
+                print(f"one CPU: episode {eid} not started: {ex}", flush=True)
+                continue
+            # before_render is in covered[0] when packing from render with an auto
+            # sheet. That is not a job row. Start from the first waiting job in
+            # the pack (render), not only when it is covered[0].
+            if not named or head["step"] not in covered:
+                continue
+            print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
+            self._one_cpu_packing.add(eid)
+            def go(head=head, named=named, covered=covered, order=order, eid=eid):
+                try:
+                    self._start_episode_cpu(head, named, covered, order)
+                finally:
+                    self._one_cpu_packing.discard(eid)
+            th = threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}")
+            # The tick's watchdog only knows threads stored here. This pack sits on
+            # "sending" for minutes with no RunPod id yet; an untracked thread was
+            # reset every 30s and the episode packed again from the top.
+            with self.lock:
+                self._job_threads[head["id"]] = th
+            th.start()
+            sent += 1
+
     def _tick(self):
-        jobs = self.db.q("SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input') ORDER BY episode_id, run, ord")
+        self._kick_one_cpu()
+        self._maybe_daily_cleanup()
+        self._tick_link_imports()
+        self._hold_openrouter_hour()
+        self._recover_missing_work()
+        self._release_person_gates()
+        self._relabel_cpu_failures()
+        self._close_renders_already_in_cloud()
+        self._enforce_cap()
+        # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
+        # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
+        self._yield_lip_waiters()
+        self._rearm_ghost_waits()
+        # Admit from the website line BEFORE send so idle RunPod boxes get /run this tick.
+        # Send-then-admit left Whisper queued while health showed 15 idle and 0 IN_QUEUE.
+        self.start_next()
+        # Admit first, then pack. Kick used to run before start_next, so a full
+        # idle pool never saw the episodes that had just left the queue.
+        self._kick_one_cpu()
+        queued = {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='queued'")}
+        # Skip Review leftovers. Failed/needs_input still have real work this tick.
+        processing = [r["id"] for r in self.db.q(
+            "SELECT id FROM episodes WHERE status IN ('processing','failed','needs_input')")]
+        if processing:
+            ph = ",".join("?" * len(processing))
+            jobs = self.db.q(
+                f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
+                f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
+        else:
+            jobs = []
+        reaped = self._reap_empty_farm_ghosts(jobs) if jobs else set()
+        if processing:
+            jobs = self.db.q(
+                f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
+                f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
+        else:
+            jobs = []
+        if jobs:
+            self._reap_cloud_jobs(jobs)
+            jobs = self.db.q(
+                f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
+                f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
+            self._yield_unsent_visits()
             self._episode_status()
             return
         busy = {"cpu": 0, "gpu": 0}
+        packing = cloud.packing_now(jobs)
         for j in jobs:
-            if j["status"] == "running":
-                busy[j["resource"]] = busy.get(j["resource"], 0) + 1
-        slots = {"cpu": cfg.cpu_slots, "gpu": cfg.gpu_slots}
+            if j["status"] != "running":
+                continue
+            msg = j.get("message") or ""
+            # P8: a job already on RunPod must not fill cpu_slots. Those slots are for new sends
+            # when the queue is waiting and boxes are idle. Same for GPU (face map waiting
+            # with idle CUDA workers used to consume the only gpu_slot).
+            if cloud.waiting_on_rented_cpu(msg):
+                continue
+            busy[j["resource"]] = busy.get(j["resource"], 0) + 1
+        slots = {"cpu": cfg.cpu_slots, "gpu": cloud.gpu_send_cap(cfg.gpu_slots)}
+        chain_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and o["step"] in cloud.CHAIN}
+        cloud_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])}
+        cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
+                         if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])
+                         and cloud.counts_against_cpu_slots(o["step"]))
+        lip_running = sum(1 for o in jobs if o["status"] == "running" and o["step"] == "lip_gpu")
+        render_n, other_n = cloud.cpu_boxes_in_use(jobs)
+        render_hungry = cloud.render_occupying(jobs)
+        # Face map is per episode: work tar + video + broll_library live under that episode's folder.
+        # The GPU worker wipes /work /out /files before each job, so a reused machine cannot see the last ep.
+        # gpu_slots (not show) is the cap — several IMTS face maps may run at once.
         for j in jobs:
+            if j["status"] == "running" and self._worker_thread_dead(j):
+                # Only retry when the thread is actually gone. Packing a match visit can sit on
+                # "starting" for minutes; treating that as death started 12 new tars on top of the old ones.
+                if self._step_already_finished(j):
+                    self._close_finished_orphan(j)
+                    continue
+                self._set(j, status="waiting", progress=0, message="the worker thread died; trying again")
+                continue
             if j["status"] in ("running", "needs_input"):
                 continue
             latest = self.latest_run(j["episode_id"])
@@ -271,16 +1540,117 @@ class Runner:
                 if j["status"] != "blocked":
                     self._set(j, status="blocked", message="waiting for a failed step")
                 continue
+            if j["status"] == "blocked":
+                # The step it was waiting on has finished. Start it; nobody has to press Retry.
+                self._set(j, status="waiting", message="")
             if any(d["status"] not in DONE for d in deps):
                 continue
-            res = j["resource"]
-            if res in slots and busy.get(res, 0) >= slots[res]:
+            # Queued episodes already have their jobs armed. Starting one here would ignore the cap.
+            # Check this before R2 fetch: 344 queued sheet rows used to pull work files every tick
+            # and never reach start_next, so the 40-CPU line stayed parked.
+            if j["episode_id"] in queued:
                 continue
-            if res in slots:
+            # Previous job "done" is not enough: the files it wrote must be on this box (or in R2).
+            if not self._work_ready_to_start(j):
+                continue
+            from . import spend_gate as _sg
+            if _sg.held():
+                continue
+            if j["id"] in reaped:
+                continue
+            if self._one_cpu_hold(j):
+                continue
+            # Captions only need the source video, so they would start during matching. On the cut visit
+            # they ride with the sheet instead, one machine, after the decisions.
+            if j["step"] == "captions" and cloud.stretch("cut"):
+                continue
+            if cloud.stretch("match") and j["step"] in cloud.SCRIPT_CHAIN:
+                rows = self._jobs_by_step(j)
+                first = visit_head(cloud.SCRIPT_CHAIN, rows)
+                if first and j["step"] != first:
+                    continue
+                if first == "translate" and self._translate_needs_dynsrt(rows.get("translate") or j):
+                    # Dynamic SRT is made on the render tail. Do not start a match visit for it.
+                    if (rows.get("render") or {}).get("status") not in DONE:
+                        continue
+                has_work, beat_ok = self._match_visit_has_work(j)
+                if not has_work:
+                    if self._match_already_finished(j):
+                        self._set(j, status="done", progress=1, finished=now(),
+                                  message="matching already finished; leftover retry had no steps")
+                    elif not beat_ok:
+                        # Person gate. Starting this visit bounces in <1s and ate PACK_AT_ONCE,
+                        # so scene/render/Whisper never left the website while CPUs sat idle.
+                        self._park_story_beat_gate(j)
+                    continue
+            if cloud.stretch("scene") and j["step"] in cloud.SCENE_CHAIN:
+                rows = self._jobs_by_step(j)
+                first = visit_head(cloud.SCENE_CHAIN, rows)
+                if first and j["step"] != first:
+                    continue
+            if cloud.chain_wanted() and j["step"] in ("dynsrt", "scene_sheet", "qc", "check"):
+                # First pass rides in render_tail. A Retry of QC/check after render is already
+                # done must still rent a box — otherwise the episode sits "waiting" with idle CPUs.
+                by = self._jobs_by_step(j)
+                if (by.get("render") or {}).get("status") not in DONE:
+                    continue
+            # The render, the transitions and the subtitle burns are one visit. Starting a second
+            # one while the first is still packing its files deletes the upload out from under it.
+            if cloud.chain_wanted() and j["step"] in cloud.CHAIN:
+                if j["episode_id"] in chain_busy:
+                    continue
+                chain_busy.add(j["episode_id"])
+            # One rented CPU send per episode. Fill up to cpu_slots of real boxes (lip = 8 each).
+            if cloud.holds_cpu_machine(j["step"]):
+                if j["episode_id"] in cloud_busy:
+                    continue
+                # 8-piece lip is fast per ep, but N lips × 8 jobs starve render on the same CPU pool.
+                if j["step"] == "lip_gpu" and lip_running >= cloud.lip_episode_budget(slots.get("cpu")):
+                    continue
+                box_w = cloud.cpu_job_weight(j["step"])
+                if not cloud.allow_cpu_send(j["step"], render_n, other_n, render_hungry, box_w):
+                    continue
+                weight = cloud.cpu_send_weight(j["step"], j.get("message"))
+                if cloud.counts_against_cpu_slots(j["step"]) and cloud_load + weight > (slots.get("cpu") or 0):
+                    continue
+                pk = cloud.pack_kind(j["step"])
+                if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+                    continue
+                # 181 IN_QUEUE + idle boxes: more sends will not get a worker. wait() resubmits stuck tickets.
+                if cloud.factory_queue_full(cloud.kind_for(j["step"])):
+                    continue
+            else:
+                pk = cloud.pack_kind(j["step"])
+                if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+                    continue
+            website = j["step"] in cloud.WEBSITE_ONLY
+            res = j["resource"]
+            # Old runs stored publish/cleanup as resource=cpu. They must not wait for a rented slot.
+            if not website and res in slots and busy.get(res, 0) >= slots[res]:
+                continue
+            if not website and res in slots:
                 busy[res] = busy.get(res, 0) + 1
+            if cloud.holds_cpu_machine(j["step"]):
+                cloud_busy.add(j["episode_id"])
+                cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
+                if cloud.kind_for(j["step"]) == "cpu_render" or j["step"] == "render":
+                    render_n += box_w
+                    render_hungry = True
+                else:
+                    other_n += box_w
+                if j["step"] == "lip_gpu":
+                    lip_running += 1
+            pk = cloud.pack_kind(j["step"])
+            if pk:
+                packing[pk] = packing.get(pk, 0) + 1
             self.cancelled.discard(j["id"])
             self._set(j, status="running", started=now(), progress=0, message="starting")
-            threading.Thread(target=self._run_job, args=(j["id"],), daemon=True).start()
+            th = threading.Thread(target=self._run_job, args=(j["id"],), daemon=True, name=f"job-{j['id']}")
+            with self.lock:
+                self._job_threads[j["id"]] = th
+            th.start()
+        # Park empty farm chips. Already admitted at the start of this tick.
+        self._yield_unsent_visits()
         self._episode_status()
 
     def _episode_status(self):
@@ -288,13 +1658,21 @@ class Runner:
             run = self.latest_run(e["id"])
             js = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?", (e["id"], run))
             st = [x["status"] for x in js]
+            if not st:
+                continue
             if st and all(s in DONE for s in st):
                 new = "done"
-            elif "failed" in st:
-                new = "failed"
-            elif "needs_input" in st and "running" not in st:
+            elif "running" in st:
+                # A retried render is on a machine even if an old transitions row is still failed.
+                new = "processing"
+            elif "needs_input" in st:
                 waiting = [x["step"] for x in js if x["status"] == "needs_input"]
                 new = "review" if waiting == ["review"] else "needs_input"
+            elif "waiting" in st:
+                # Retry armed the step; a later failed row must not keep the episode Failed.
+                new = "processing"
+            elif "failed" in st:
+                new = "failed"
             elif all(s in DONE | {"cancelled", "blocked"} for s in st):
                 new = "cancelled"
             else:
@@ -304,6 +1682,12 @@ class Runner:
                 bus.publish("episode_status", e["id"], status=new)
                 if new == "done":
                     self._cloud_upload(e["id"])
+                if new in ("done", "review", "needs_input"):
+                    try:
+                        ep = self.db.one("SELECT * FROM episodes WHERE id=?", (e["id"],))
+                        storage.clean_scratch(self.db, ep, keep_work=True, log=lambda m: None)
+                    except Exception:
+                        pass
                 if new in ("done", "failed", "cancelled", "review", "needs_input"):
                     self.start_next()          # this episode has let the machine go: the next in the line starts
 
@@ -320,8 +1704,24 @@ class Runner:
             print("R2 upload:", str(ex)[:200])
 
     # ---------- one job ----------
+    def _src_video_silent(self, ep_id):
+        a = self.db.one("SELECT probe FROM assets WHERE episode_id=? AND kind='src_video' AND role='input'",
+                        (ep_id,))
+        pr = (a or {}).get("probe") if isinstance((a or {}).get("probe"), dict) else {}
+        return bool(pr.get("video") and not pr.get("audio"))
+
+    def _user_fail_message(self, j, raw):
+        if self._src_video_silent(j.get("episode_id")) or any(
+                p in (raw or "") for p in ("sents[-1]", "0 sentences", "no audio stream", "cannot make an SRT")):
+            from .scan import SRC_NO_AUDIO
+            return SRC_NO_AUDIO
+        return raw
+
     def _set(self, j, **vals):
         self.db.update("jobs", j["id"], **vals)
+        if "status" in vals:
+            from .busy import invalidate
+            invalidate()
         bus.publish("job", j["episode_id"], j["id"], store=False, step=j["step"],
                     **{k: v for k, v in vals.items() if k in ("status", "progress", "message", "item", "eta")})
 
@@ -357,6 +1757,18 @@ class Runner:
         except Exception as ex:
             extra = " — turn the VPN on, then Retry this step" if ai.provider() != "openrouter" else " — check the internet, then Retry"
             raise RuntimeError(f"{where} is not reachable ({str(ex)[:80]}){extra}")
+        left = i.get("credits_left")
+        if left is not None:
+            if float(left) <= 0:
+                used, tot = i.get("credits_used"), i.get("credits_total")
+                raise RuntimeError(f"AI credits used up on {where}: ${float(used or 0):.2f} of ${float(tot or 0):.2f} — "
+                                   f"top up, then Retry")
+        from . import spend_gate
+        hour = spend_gate.status()
+        if spend_gate.held():
+            raise RuntimeError(spend_gate.block_message() or spend_gate.HOLD_JOB_MSG)
+        if left is not None:
+            return
         spend, cap = i.get("spend"), i.get("max_budget")
         if spend is not None and cap is not None and float(cap) > 0 and float(spend) >= float(cap):
             raise RuntimeError(f"AI budget used up on {where}: ${float(spend):.2f} of ${float(cap):.2f} — "
@@ -371,10 +1783,675 @@ class Runner:
         except Exception:
             pass
 
+    def _reap_empty_farm_ghosts(self, jobs):
+        """Website 'on a machine' rows when RunPod inProgress is 0. wait() only failed those
+        after it had seen IN_PROGRESS; 404 tickets sat until the 2 h cap. The tick drops
+        them so idle CPUs can take waiting visits."""
+        try:
+            snap = cloud.health_cached("cpu")
+        except Exception:
+            snap = None
+        if not cloud.farm_has_no_workers(snap):
+            self._cpu_farm_empty_since = None
+            return set()
+        now_t = now()
+        if self._cpu_farm_empty_since is None:
+            self._cpu_farm_empty_since = now_t
+        wait_s = max(0, envfile.number("DUBSTUDIO_EMPTY_FARM_SECONDS", 90))
+        if now_t - self._cpu_farm_empty_since < wait_s:
+            return set()
+        reaped = set()
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            msg = j.get("message") or ""
+            if msg in ("starting", "packing files") or "sending the files" in msg or "sending the render" in msg:
+                continue
+            if not cloud.waiting_on_rented_cpu(msg):
+                continue
+            self._set(j, status="waiting", progress=0,
+                      message="the rented worker is gone (farm empty); trying again")
+            reaped.add(j["id"])
+        return reaped
+
+    def _worker_thread_dead(self, j):
+        """True when a running job has no live thread and has had time to start one."""
+        started = j.get("started")
+        if not started or now() - started < 30:
+            return False
+        watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        if watch.get("ids"):
+            return False
+        if j.get("episode_id") in (getattr(self, "_one_cpu_packing", None) or ()):
+            return False
+        with self.lock:
+            th = self._job_threads.get(j["id"])
+        if th is not None and th.is_alive():
+            return False
+        return True
+
+    def _save_cloud_watch(self, j, watch):
+        prm = dict(j.get("params") or {})
+        prm["cloud_watch"] = watch
+        self.db.update("jobs", j["id"], params=prm)
+        j["params"] = prm
+
+    def _reap_cloud_jobs(self, jobs):
+        """Poll stored RunPod ids. Close the row when the machine finished (or R2 already has the files)."""
+        for j in jobs:
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            if j.get("status") == "running":
+                pass
+            elif j.get("status") == "needs_input" and watch.get("visit_name") == "episode_cpu":
+                pass
+            else:
+                continue
+            if not watch.get("ids"):
+                continue
+            try:
+                self._reap_one_cloud(j, watch)
+            except Exception as ex:
+                with open(j.get("log_path") or os.devnull, "a") as f:
+                    f.write(f"cloud watch: {ex}\n")
+                try:
+                    show, ep, _ = self.episode_context(j["episode_id"])
+                    if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
+                        prm = dict(j.get("params") or {})
+                        prm.pop("cloud_watch", None)
+                        self.db.update("jobs", j["id"], params=prm)
+                        self._finish_cloud_watch(j, watch)
+                        continue
+                except Exception:
+                    pass
+                if (watch or {}).get("visit_name") == "episode_cpu":
+                    self._fail_one_cpu_step(j, watch, str(ex))
+                else:
+                    self._set(j, status="failed", finished=now(), message=f"{type(ex).__name__}: {ex}")
+
+    def _one_cpu_watch(self, episode_id):
+        for row in self.db.q(
+            "SELECT * FROM jobs WHERE episode_id=? AND status IN ('running','needs_input')", (episode_id,)):
+            watch = ((row.get("params") or {}) or {}).get("cloud_watch") or {}
+            if watch.get("visit_name") == "episode_cpu" and watch.get("ids"):
+                return row, watch
+        return None, None
+
+    def _one_cpu_hold(self, j):
+        """This episode is pinned to one CPU. Do not also send its steps as their own jobs."""
+        from . import episode_cpu
+        if not episode_cpu.wants(j["episode_id"]):
+            return False
+        # The kick at the start of this tick already started the pack. Starting
+        # again here sent a second copy in the same pass (two "making room" lines).
+        if j.get("episode_id") in (getattr(self, "_one_cpu_packing", None) or ()):
+            return True
+        with self.lock:
+            th = self._job_threads.get(j["id"])
+        if th is not None and th.is_alive():
+            return True
+        anchor, watch = self._one_cpu_watch(j["episode_id"])
+        if watch:
+            return j["step"] in (watch.get("covered") or [])
+        by = self._jobs_by_step(j)
+        self._skip_en_subs_job(by)
+        self._skip_bookends_job(by)
+        ingest = by.get("ingest")
+        if ingest and ingest["status"] not in DONE:
+            return False
+        if j["step"] in ("fetch", "ingest", "notes", "publish", "cleanup",
+                         "story_beat", "decisions", "review", "facemap"):
+            return False
+        try:
+            named, covered, order = episode_cpu.commands(self, j)
+        except Exception as ex:
+            self._set(j, message=f"one CPU not started: {ex}"[:200])
+            return True
+        if not named or j["step"] not in covered:
+            return False
+        waiting_named = [n for n in covered if (by.get(n) or {}).get("status") == "waiting"]
+        start_step = waiting_named[0] if waiting_named else covered[0]
+        if j["step"] != start_step:
+            return True
+        self._start_episode_cpu(j, named, covered, order)
+        return True
+
+    def _start_episode_cpu(self, j, named, covered, order):
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))
+        by = {row["step"]: row for row in jobs}
+        self._skip_en_subs_job(by)
+        self._skip_bookends_job(by)
+        self._set(j, status="running", started=now(), message="packing this episode onto one CPU")
+        self._send_visit(j, "episode_cpu", named, [j], time.time(),
+                         "this episode on one CPU", timeout=4 * 3600)
+        fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+        watch = ((fresh.get("params") or {}) or {}).get("cloud_watch") or {}
+        if not watch:
+            return
+        watch["stall_s"] = 4 * 3600
+        watch["visit_name"] = "episode_cpu"
+        watch["covered"] = covered
+        watch["order"] = order
+        watch["anchor_step"] = j["step"]
+        self._save_cloud_watch(fresh, watch)
+        self._set(fresh, message="one CPU: " + ", ".join(covered[:6]))
+
+    def _note_episode_cpu(self, j, watch):
+        """Mark steps the single CPU has finished, and copy a render request up for it to see."""
+        from . import episode_cpu
+        show, ep, _ = self.episode_context(j["episode_id"])
+        review = Path(ep["work_dir"]) / "review_ok.json"
+        if review.is_file():
+            try:
+                storage.put_file(review, storage.work_key(show, ep, "review_ok.json"))
+            except Exception:
+                pass
+        try:
+            dest = Path("/tmp") / f"one_cpu_{ep['id']}.txt"
+            status_key = storage.work_key(show, ep, "one_cpu_status.txt")
+            storage.download(status_key, dest)
+            text = dest.read_text(encoding="utf-8")
+        except Exception:
+            return
+        started = float(j.get("started") or 0)
+        status_at = self._object_mtime(status_key)
+        if started and status_at and status_at + 15 < started:
+            return
+        self._set(j, message=text.strip()[:180])
+        self._pull_work_sync(show, ep)
+        by = self._jobs_by_step(j)
+        self._paint_one_cpu_step(j, text, by)
+        for name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], text):
+            sj = by.get(name)
+            if not sj or sj["id"] == j["id"] or sj["status"] in DONE:
+                continue
+            self._set(sj, status="done", progress=1, finished=now(),
+                      message="done on this episode's CPU")
+        if text.strip() == "STEP wait_review":
+            self._pull_edit_list(show, ep)
+            # The sheet step already finished. Leave the RunPod watch on this row, but do not
+            # keep it "running" — that held the slot and the visit bar while a person reviews.
+            self._set(j, status="needs_input",
+                      message="ready for review: open the editor, check the clips, then press Render")
+            return None
+        if "wait_decisions" in text:
+            self._cover_cpu_decisions(j, show, ep)
+        if j.get("status") == "needs_input":
+            self._set(j, status="running")
+            self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
+        if "wait_facemap" in text:
+            return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
+
+    def _cover_cpu_decisions(self, j, show, ep):
+        """The CPU is waiting for spec.py. Same as local AUTO_GATES: Claude matching first, then leftover cover."""
+        from .pipeline import decisions as dec
+        work = Path(ep["work_dir"])
+        try:
+            storage.fetch_work_files(show, ep, force=True)
+        except Exception:
+            pass
+        if not (work / "prep.json").is_file():
+            return
+        try:
+            miss = dec.missing(work)
+            if miss:
+                self._auto_ai(j, work)
+            miss = dec.missing(work)
+            if miss:
+                dec.cover_flagged(work)
+            self._write_spec(work)
+            spec = work / "spec.py"
+            if spec.is_file():
+                storage.put_file(spec, storage.work_key(show, ep, "spec.py"))
+            for rel in ("decisions.json", "prep.json", "ai_auto.json",
+                        "spec_ai.py", "ai_proposals.json", "spec_ai_failed.py"):
+                p = work / rel
+                if p.is_file():
+                    storage.put_file(p, storage.work_key(show, ep, rel))
+        except Exception:
+            pass
+
+    def _paint_one_cpu_step(self, j, text, by):
+        """The sheet row owns the CPU job. The step named in its status line is the one in progress or the one that failed."""
+        cur = (text or "").strip()
+        if cur.startswith("FAIL "):
+            kind = "FAIL"
+        elif cur.startswith("STEP "):
+            kind = "STEP"
+        else:
+            return
+        name = cur.split(" ", 1)[1].strip()
+        if not name or name == j.get("step"):
+            return
+        sj = (by or {}).get(name)
+        if not sj or sj["id"] == j["id"]:
+            return
+        if kind == "FAIL":
+            if sj["status"] != "failed":
+                self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
+        elif sj["status"] not in DONE | {"failed", "running"}:
+            self._set(sj, status="running", message="on this episode's CPU")
+
+    def _step_fail_line(self, j, name):
+        path = j.get("log_path")
+        lines = []
+        if path and Path(path).is_file():
+            try:
+                lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+            except Exception:
+                lines = []
+        qc = [ln.strip() for ln in lines if ln.startswith("QC ") and "FAIL" in ln]
+        if qc:
+            return "; ".join(qc)[:180]
+        return f"{name or 'this step'} failed"
+
+    def _close_renders_already_in_cloud(self):
+        """A finished render can sit on 'on a machine' after QC exits. The three videos are already up."""
+        import re
+        from . import cloud
+        rows = self.db.q("SELECT * FROM jobs WHERE status='running' AND step='render' LIMIT 30")
+        uuid_re = re.compile(r"job ([0-9a-f]{8}-[0-9a-f-]{20,})")
+        for j in rows:
+            msg = j.get("message") or ""
+            if "on a machine" not in msg and "waiting for a free" not in msg:
+                continue
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+            except Exception:
+                continue
+            if not cloud.masters_already_up(show, ep):
+                continue
+            text = ""
+            path = j.get("log_path")
+            if path and Path(path).is_file():
+                try:
+                    text = Path(path).read_text(encoding="utf-8", errors="replace")[-4000:]
+                except Exception:
+                    text = ""
+            ids = uuid_re.findall(text)
+            if not ids:
+                continue
+            try:
+                st = cloud.status(ids[-1], kind="cpu") or {}
+            except Exception:
+                continue
+            if st.get("status") != "COMPLETED":
+                continue
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(j, status="done", progress=1, finished=now(),
+                      message="the three videos are already in the cloud")
+            qc_note = self._qc_fail_line(path)
+            sheet = self.db.one(
+                "SELECT log_path FROM jobs WHERE episode_id=? AND run=? AND step='sheet'",
+                (j["episode_id"], j["run"]))
+            if not qc_note and sheet:
+                qc_note = self._qc_fail_line(sheet.get("log_path"))
+            qc = self.db.one(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='qc'",
+                (j["episode_id"], j["run"]))
+            if qc and qc.get("status") in ("waiting", "running") and qc_note:
+                self._set(qc, status="failed", finished=now(), message=qc_note)
+
+    def _relabel_cpu_failures(self):
+        """A finished CPU job used to leave the failure on the sheet row. Put it on the step that exited."""
+        rows = self.db.q(
+            "SELECT * FROM jobs WHERE status='failed' AND message LIKE ? LIMIT 20",
+            ("RuntimeError: episode_cpu%",))
+        for j in rows:
+            try:
+                self._fail_one_cpu_step(j, {"order": [], "covered": []}, j.get("message") or "")
+            except Exception:
+                pass
+
+    def _fail_one_cpu_step(self, j, watch, reason):
+        """The CPU job exited. Mark the step it was on as failed, and say that on the anchor row."""
+        from . import episode_cpu
+        show, ep, _ = self.episode_context(j["episode_id"])
+        text = ""
+        try:
+            dest = Path("/tmp") / f"one_cpu_{ep['id']}.txt"
+            storage.download(storage.work_key(show, ep, "one_cpu_status.txt"), dest)
+            text = dest.read_text(encoding="utf-8").strip()
+        except Exception:
+            text = ""
+        if not text.startswith(("STEP ", "FAIL ")):
+            text = ""
+        name = text.split(" ", 1)[1].strip() if text else ""
+        by = self._jobs_by_step(j)
+        if name:
+            for done_name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], "FAIL " + name):
+                sj = by.get(done_name)
+                if sj and sj["id"] != j["id"] and sj["status"] not in DONE:
+                    self._set(sj, status="done", progress=1, finished=now(), message="done on this episode's CPU")
+            sj = by.get(name)
+            if sj and sj["id"] != j["id"] and sj["status"] != "failed":
+                self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
+        self._set(j, status="failed", finished=now(), message=("FAIL " + name) if name else str(reason)[:180])
+
+    def _object_mtime(self, key):
+        try:
+            meta = storage.head(key)
+        except Exception:
+            return None
+        if not meta or not meta.get("modified"):
+            return None
+        from email.utils import parsedate_to_datetime
+        try:
+            return parsedate_to_datetime(meta["modified"]).timestamp()
+        except Exception:
+            return None
+
+    def _pull_facemap_handoff(self, show, ep):
+        """Unpack the lip and library files the CPU uploaded so the GPU face map can start."""
+        from . import episode_cpu
+        key = storage.work_key(show, ep, episode_cpu.HANDOFF_NAME)
+        try:
+            if not storage.head(key):
+                return False
+        except Exception:
+            return False
+        dest = Path("/tmp") / f"handoff_{ep['id']}.tar.gz"
+        try:
+            storage.download(key, dest)
+        except Exception:
+            return False
+        work = Path(ep["work_dir"])
+        work.mkdir(parents=True, exist_ok=True)
+        import tarfile
+        try:
+            tar = tarfile.open(dest)
+        except Exception:
+            return False
+        with tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 80 * 1024 * 1024:
+                    continue
+                name = member.name.replace("\\", "/").lstrip("./")
+                parts = Path(name).parts
+                if not name or name.startswith("/") or ".." in parts:
+                    continue
+                allowed = name == "sentences_src.json" or name == "broll_library/broll_library.json" or name.startswith("lips_nets/")
+                if not allowed or not name.endswith(".json"):
+                    continue
+                target = work / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if not src:
+                    continue
+                target.write_bytes(src.read())
+                try:
+                    storage.put_file(target, storage.work_key(show, ep, name))
+                except Exception:
+                    pass
+        return (work / "lips_nets" / "ranges.json").is_file() and (work / "broll_library" / "broll_library.json").is_file()
+
+    def _pull_work_sync(self, show, ep):
+        """Unpack the small work files the CPU uploaded at the end of the last step."""
+        key = storage.work_key(show, ep, "work_sync.tar.gz")
+        try:
+            meta = storage.head(key)
+        except Exception:
+            return False
+        if not meta:
+            return False
+        work = Path(ep["work_dir"])
+        work.mkdir(parents=True, exist_ok=True)
+        stamp = work / ".work_sync_at"
+        mark = meta.get("modified") or ""
+        if stamp.is_file() and stamp.read_text(encoding="utf-8") == mark:
+            return True
+        dest = Path("/tmp") / f"work_sync_{ep['id']}.tar.gz"
+        try:
+            storage.download(key, dest)
+        except Exception:
+            return False
+        import tarfile
+        try:
+            tar = tarfile.open(dest)
+        except Exception:
+            return False
+        with tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 20 * 1024 * 1024:
+                    continue
+                name = member.name.replace("\\", "/").lstrip("./")
+                parts = Path(name).parts
+                if not name or name.startswith("/") or ".." in parts or name.startswith("input/"):
+                    continue
+                if not (name.endswith(".json") or name.endswith("spec.py")):
+                    continue
+                target = work / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if not src:
+                    continue
+                target.write_bytes(src.read())
+        stamp.write_text(mark, encoding="utf-8")
+        return (work / "manifest_groups.json").is_file() or (work / "rows.json").is_file()
+
+    def _pull_edit_list(self, show, ep):
+        """Copy the edit list off the CPU so the editor can open it while review waits."""
+        from . import episode_cpu
+        key = storage.work_key(show, ep, episode_cpu.EDIT_LIST_NAME)
+        try:
+            if not storage.head(key):
+                return False
+        except Exception:
+            return False
+        dest = Path("/tmp") / f"editlist_{ep['id']}.tar.gz"
+        try:
+            storage.download(key, dest)
+        except Exception:
+            return False
+        work = Path(ep["work_dir"])
+        work.mkdir(parents=True, exist_ok=True)
+        import tarfile
+        allow = set(episode_cpu.EDIT_LIST_FILES)
+        try:
+            tar = tarfile.open(dest)
+        except Exception:
+            return False
+        got = False
+        with tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 80 * 1024 * 1024:
+                    continue
+                name = member.name.replace("\\", "/").lstrip("./")
+                if name not in allow or ".." in Path(name).parts:
+                    continue
+                target = work / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if not src:
+                    continue
+                target.write_bytes(src.read())
+                got = True
+        return got and (work / "manifest_groups.json").is_file()
+
+    def _facemap_from_cpu(self, j, watch, show, ep, by, status_at):
+        """Start the GPU face map once the CPU's lip files are in R2.
+
+        A job packed before this upload never sends the files. After two minutes
+        on that wait, run the episode's CPU again so the new job uploads them.
+        """
+        work = Path(ep["work_dir"])
+        need = ("lips_nets/ranges.json", "broll_library/broll_library.json")
+        if not all((work / n).is_file() for n in need):
+            self._pull_facemap_handoff(show, ep)
+        fm = by.get("facemap")
+        if all((work / n).is_file() for n in need):
+            if fm and fm["status"] == "waiting":
+                self._set(fm, message="face map files are here; sending them to a GPU")
+            return None
+        waited = time.time() - status_at if status_at else 0
+        restarts = int((j.get("params") or {}).get("facemap_restarts") or 0)
+        if waited >= 120 and restarts < 1:
+            self._redo_cpu_for_facemap(j, watch)
+            return "restarted"
+        if fm and fm["status"] == "waiting":
+            self._set(fm, message="face map is waiting for the lip files from this CPU")
+        return None
+
+    def _redo_cpu_for_facemap(self, j, watch):
+        """The CPU is waiting for a face map it never handed the files for. Cancel it and run again."""
+        from . import cloud
+        kind = watch.get("kind") or "cpu"
+        ids = list(watch.get("ids") or [])
+        live = cloud.latest_running_job(j.get("log_path"), kind=kind)
+        if live and live not in ids:
+            ids.append(live)
+        for jid in ids:
+            try:
+                cloud.cancel(jid, kind=kind)
+            except Exception:
+                pass
+        rows = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))
+        for sj in rows:
+            if sj["id"] == j["id"]:
+                continue
+            if sj["status"] == "done" and "done on this episode's CPU" in (sj.get("message") or ""):
+                self._set(sj, status="waiting", progress=0, finished=None,
+                          message="running again so the face map can see the lip files")
+        restarts = int((j.get("params") or {}).get("facemap_restarts") or 0) + 1
+        self.retry(j["id"])
+        fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+        if fresh:
+            prm = dict(fresh.get("params") or {})
+            prm["facemap_restarts"] = restarts
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(fresh, message="lip files never reached the face map; running this episode's CPU again")
+
+    def _reap_one_cloud(self, j, watch):
+        show, ep, _ = self.episode_context(j["episode_id"])
+        if watch.get("visit_name") == "episode_cpu":
+            try:
+                if self._note_episode_cpu(j, watch) == "restarted":
+                    return
+            except Exception:
+                pass
+        mode = watch.get("mode") or "command"
+        kind = watch.get("kind") or cloud.kind_for(j["step"])
+        if mode == "lip_scan":
+            def _lip_log(m):
+                with open(j.get("log_path") or os.devnull, "a") as f:
+                    f.write(m + "\n")
+            out = cloud.lip_scan_tick(show, ep, watch, log=_lip_log)
+            if out.get("pending"):
+                self._save_cloud_watch(j, out["watch"])
+                info = out.get("info") or {}
+                done, total = info.get("done") or 0, info.get("total") or 1
+                self._set(j, progress=round(done / max(total, 1), 3),
+                          message=cloud.step_wait_message(f"{done} of {total} pieces", info))
+                return
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(j, status="done", progress=1, finished=now(),
+                      message=f"{out.get('files')} pieces scanned on {out.get('pieces')} machines in {out.get('seconds'):.0f} s")
+            return
+        snap = cloud.snapshot_jobs(watch.get("ids") or [], kind=kind)
+        if snap.get("pending"):
+            if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
+                prm = dict(j.get("params") or {})
+                prm.pop("cloud_watch", None)
+                self.db.update("jobs", j["id"], params=prm)
+                self._close_finished_orphan(j, release=True)
+                return
+            stalled = (cloud.stall_watch_if_queued(watch, snap, j.get("started"), kind=kind)
+                       or cloud.stall_watch_if_silent(watch, snap, j.get("started")))
+            self._save_cloud_watch(j, watch)
+            if not stalled:
+                # The one-CPU job posts its own step (STEP lip_gpu, STEP wait_facemap).
+                # The generic "on a machine" line used to hide that.
+                if watch.get("visit_name") != "episode_cpu":
+                    self._set(j, message=cloud.step_wait_message("this step", snap))
+                return
+            for jid in list(watch.get("ids") or []):
+                try:
+                    cloud.cancel(jid, kind=kind)
+                except Exception:
+                    pass
+            snap = {"done": {}, "failed": {(watch.get("ids") or ["stalled"])[0]: stalled},
+                    "pending": [], "on_machine": 0, "waiting": 0}
+        if snap.get("failed") and not snap.get("done"):
+            if cloud.step_outputs_ready(show, ep, watch.get("name") or j["step"]):
+                prm = dict(j.get("params") or {})
+                prm.pop("cloud_watch", None)
+                self.db.update("jobs", j["id"], params=prm)
+                self._close_finished_orphan(j, release=True)
+                return
+            tries = int(watch.get("tries") or 0)
+            reason = list(snap["failed"].values())[0]
+            idle_ignored = "idle workers ignored the queue" in str(reason).lower()
+            # One-CPU used to raise here, so packing Whisper failed the episode
+            # instead of sending another ticket. Idle-ignore stays retryable with
+            # no try cap — keep sending until a box takes it, like run_command.
+            if idle_ignored or (
+                    tries < 8 and (cloud._transient_cloud_error(reason) or "gone" in str(reason).lower())):
+                watch = cloud.resubmit_command(watch)
+                self._save_cloud_watch(j, watch)
+                self._set(j, message="this step: waiting for a free machine")
+                return
+            raise RuntimeError(reason)
+        done = snap.get("done") or {}
+        if not done:
+            self._set(j, message=cloud.step_wait_message("this step", snap))
+            return
+        st = list(done.values())[0]
+        with open(j.get("log_path") or os.devnull, "a", encoding="utf-8") as f:
+            def log(m):
+                f.write(str(m).rstrip() + "\n"); f.flush()
+            cloud.apply_command_result(self.db, show, ep, watch, st, log)
+        prm = dict(j.get("params") or {})
+        prm.pop("cloud_watch", None)
+        self.db.update("jobs", j["id"], params=prm)
+        if j["step"] == "groups":
+            snapshot_latest_groups(ep["work_dir"])
+        self._finish_cloud_watch(j, watch)
+
+    def _qc_fail_line(self, log_path):
+        if not log_path or not Path(log_path).is_file():
+            return ""
+        try:
+            lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+        except Exception:
+            return ""
+        qc = [ln.strip() for ln in lines if ln.startswith("QC ") and "FAIL" in ln]
+        return "; ".join(qc)[:180]
+
+    def _finish_cloud_watch(self, j, watch):
+        ids = watch.get("to_mark") or []
+        if ids:
+            rows = [self.db.one("SELECT * FROM jobs WHERE id=?", (i,)) for i in ids]
+            rows = [r for r in rows if r]
+            qc_note = self._qc_fail_line(j.get("log_path"))
+            if qc_note:
+                failed_qc = [r for r in rows if r.get("step") == "qc"]
+                for r in failed_qc:
+                    self._set(r, status="failed", finished=now(), message=qc_note)
+                rows = [r for r in rows if r.get("step") != "qc"]
+            msg = "done on a rented machine"
+            self._mark_visit(rows, msg)
+            self._copy_chain_logs(j.get("log_path"), rows)
+            return
+        self._set(j, status="done", progress=1, finished=now(), message="done on a rented machine")
+
     def _run_job(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-        prm = j["params"]
-        Path(j["log_path"]).parent.mkdir(parents=True, exist_ok=True)
+        if not j:
+            return
+        prm = j["params"] or {}
+        log_path = j.get("log_path") or ""
+        if log_path:
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write("worker started\n")
+                    f.flush()
+            except Exception:
+                pass
+        self._set(j, message="packing files")
         timed = prm.get("fn") not in self.UNTIMED
         t_start = time.time(); s_start = self._spend() if timed else "NA"
         try:
@@ -390,16 +2467,57 @@ class Runner:
             # a step killed from outside (memory pressure, sleep, a crash: exit by signal) is retried once by itself
             m = re.search(r"exit code (-?\d+)", str(e)); rc = int(m.group(1)) if m else None
             cur = self.db.one("SELECT attempt FROM jobs WHERE id=?", (job_id,))
-            if rc is not None and (rc < 0 or rc in (137, 143)) and job_id not in self.cancelled and (cur["attempt"] or 0) < 1:
+            once = job_id not in self.cancelled and (cur["attempt"] or 0) < 1
+            if rc is not None and (rc < 0 or rc in (137, 143)) and once:
                 with open(j["log_path"], "a") as f:
                     f.write(f"\n(stopped by signal, exit {rc}: trying again once)\n")
                 self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
                           message=f"stopped unexpectedly (exit {rc}); trying again")
+            elif once and (getattr(e, "errno", None) == 28 or "No space left" in str(e)):
+                try:
+                    show, ep, _ = self.episode_context(j["episode_id"])
+                    storage.free_disk(ep["work_dir"], db=self.db, keep_episode_id=j["episode_id"])
+                except Exception:
+                    pass
+                with open(j["log_path"], "a") as f:
+                    f.write("\n(disk full: made room, trying again once)\n")
+                self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
+                          message="disk full; made room, trying again")
+            elif once and is_key_limit_error(e):
+                # OpenRouter 403 spend cap — not a Claude empty-reply. One job retry, one call, after the cap can move.
+                with open(j["log_path"], "a") as f:
+                    f.write("\n(OpenRouter key limit: trying again once)\n")
+                self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
+                          message="OpenRouter key limit; trying again once")
+            elif (("idle workers ignored the queue" in str(e).lower()
+                   or "the rented worker is gone" in str(e).lower()
+                   or "the machine job is gone" in str(e).lower())
+                  and (cur["attempt"] or 0) < 12):
+                with open(j["log_path"], "a") as f:
+                    f.write(f"\n({e}: sending a new machine ticket, not failing the episode)\n")
+                self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
+                          message="rented machine ticket is gone; sending a new one")
+            elif once and self.missing_work_retry(j["step"], e, cur["attempt"]):
+                try:
+                    show, ep, _ = self.episode_context(j["episode_id"])
+                    storage.fetch_work_files(show, ep, force=True)
+                except Exception:
+                    pass
+                with open(j["log_path"], "a") as f:
+                    f.write("\n(work file missing on this box: fetched from the cloud, trying again once)\n")
+                self._set(j, status="waiting", attempt=(cur["attempt"] or 0) + 1, progress=0,
+                          message="work file missing on this box; fetched, trying again")
             else:
-                self._set(j, status="failed", finished=now(), message=f"{type(e).__name__}: {e}")
+                curj = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+                if curj and self._step_already_finished(curj):
+                    self._close_finished_orphan(curj, release=False)
+                else:
+                    self._set(j, status="failed", finished=now(),
+                              message=self._user_fail_message(j, f"{type(e).__name__}: {e}"))
         finally:
             with self.lock:
                 self.procs.pop(job_id, None)
+                self._job_threads.pop(job_id, None)
             if timed:
                 st = (self.db.one("SELECT status FROM jobs WHERE id=?", (job_id,)) or {}).get("status")
                 if st in ("done", "failed"):
@@ -407,14 +2525,99 @@ class Runner:
             self.wake.set()
 
     @staticmethod
-    def _expand(cmd):
-        """{py} = the pipeline python, {fpy} = the face map's python, {scripts} = the tools' scripts folder."""
-        return [str(cfg.pipeline_python) if c == "{py}" else str(cfg.face_python) if c == "{fpy}"
-                else c.replace("{scripts}", str(cfg.scripts)) for c in cmd]
+    def _local_cwd():
+        """Where a local command starts. The tools' scripts folder on the Mac; the website does not have that
+        folder, and Popen refuses to start if the folder is missing."""
+        return str(cfg.scripts) if cfg.scripts.is_dir() else None
 
-    def _run_cmd(self, j, cmd=None):
+    @staticmethod
+    def _expand(cmd):
+        """{py} = the pipeline python, {fpy} = the face map's python, {scripts} = the tools' scripts folder.
+        Whisper wants `it` / `fr`, so `--lang IT` stored from an old plan is rewritten here."""
+        from . import presets
+        out = [str(cfg.pipeline_python) if c == "{py}" else str(cfg.face_python) if c == "{fpy}"
+               else c.replace("{scripts}", str(cfg.scripts)) for c in cmd]
+        for i, a in enumerate(out[:-1]):
+            if a in ("--lang", "--sl", "--tl"):
+                out[i + 1] = presets.asr_lang(out[i + 1])
+        return out
+
+    @staticmethod
+    def _app_pipeline_script(name):
+        """A pipeline script that ships in the API image, not the Mac Desktop folder."""
+        here = Path(__file__).resolve()
+        for p in (here.parent / "pipeline" / name, here.parents[1] / "pipeline_tools" / name,
+                  here.parents[3] / "pipeline_tools" / name if len(here.parents) > 3 else None):
+            if p is not None and p.is_file():
+                return p
+        s = cfg.scripts / name
+        return s if s.is_file() else None
+
+    @staticmethod
+    def _use_app_script(cmd, name, script):
+        out = []
+        for c in cmd or []:
+            if str(c).endswith(name) or str(c).endswith("{scripts}/" + name):
+                out.append(str(script))
+            else:
+                out.append(c)
+        return out
+
+    @staticmethod
+    def _lipmerge_local_cmd(cmd):
+        """Point lip_merge at this image's lipmerge.py and this process's Python (stdlib only)."""
+        script = str(Path(__file__).resolve().parent / "pipeline" / "lipmerge.py")
+        out = []
+        for c in cmd or []:
+            if c in ("{py}", "{PY}"):
+                out.append(sys.executable)
+            elif str(c).endswith("lipmerge.py"):
+                out.append(script)
+            else:
+                out.append(c)
+        return out
+
+    def _run_cmd(self, j, cmd=None, force_local=False):
         prm = j["params"]
-        if cloud.enabled_for(j["step"]):                   # CLOUD_STEPS: run it on a rented machine instead
+        if (not force_local and cloud.stretch("cut") and j["step"] in cloud.CUT_CHAIN
+                and not (j["step"] == "library" and not cloud.ai_key_allowed())):
+            return self._run_cut(j)
+        if j["step"] in ("groups", "lipsync"):
+            # Clash trim + last-piece lip coverage live in our dubstitch.py. Never the Mac Desktop path on Render.
+            # Tests point DUBSTUDIO_TOOLS at a fake dubstitch.py — keep that, do not swap in the real script.
+            script = self._app_pipeline_script("dubstitch.py")
+            tools_script = cfg.scripts / "dubstitch.py" if cfg.scripts else None
+            tools_s = str(tools_script or "")
+            desktop = "france-team" in tools_s or "/Desktop/" in tools_s
+            if script and (desktop or not (tools_script and tools_script.is_file())):
+                force_local = True
+                cmd = self._use_app_script(cmd or prm["cmd"], "dubstitch.py", script)
+        if j["step"] == "lip_merge" and not cloud.enabled_for("lip_merge"):
+            # No rented machine: run this box's lipmerge. The rented image still drops a 1-frame gap.
+            force_local = True
+            cmd = self._lipmerge_local_cmd(cmd or prm["cmd"])
+        if not force_local and j["step"] == "lip_mesh" and cloud.enabled_for("lip_mesh"):
+            return self._run_lips(j)
+        # library is not force_local: W/_app carries this box's ai.py (truncated-JSON closer) with the cloud job.
+        if not force_local and j["step"] in cloud.SCRIPT_CHAIN and cloud.stretch("match"):
+            if j["step"] == "translate" and self._translate_needs_dynsrt(j):
+                by = self._jobs_by_step(j)
+                if (by.get("render") or {}).get("status") not in DONE:
+                    return
+                return self._run_cloud_tail(j)
+            return self._run_match(j)
+        if (not force_local and j["step"] in ("use_scene", "fast_trim")
+                and cloud.stretch("scene") and cloud.ai_key_allowed()):
+            ctx = (j["params"] or {}).get("ctx") or {}
+            return self._run_scene_visit(j, Path(ctx["W"]), ctx.get("library_dir"))
+        if not force_local and cloud.chain_wanted() and j["step"] in cloud.CHAIN:
+            return self._run_cloud_tail(j)
+        # A step that already rode in a visit is not sent again on its own. A retry of one of those steps
+        # (the visit is already done) still has to run on a rented machine: this server has no pipeline.
+        if (not force_local and cloud.claimed_by_stretch(j["step"]) and j["step"] not in cloud.CHAIN
+                and (j["step"] != "qc" or cloud.ai_key_allowed())):
+            return self._run_cmd_cloud(j, cmd or prm["cmd"])
+        if not force_local and cloud.enabled_for(j["step"]):  # CLOUD_STEPS: run it on a rented machine instead
             return self._run_cmd_cloud(j, cmd or prm["cmd"])
         cmd = self._expand(cmd or prm["cmd"])
         if cfg.step_max_seconds and any(x in cmd for x in ("render", "transitions", "subs", "words")) or \
@@ -427,7 +2630,7 @@ class Runner:
             log.write(f"\n$ {' '.join(cmd)}\n")
             while True:
                 rounds += 1
-                p = subprocess.Popen(cmd, cwd=str(cfg.scripts), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                p = subprocess.Popen(cmd, cwd=self._local_cwd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, env=env, start_new_session=True)
                 with self.lock:
                     self.procs[j["id"]] = p
@@ -459,30 +2662,889 @@ class Runner:
                     tail = self.log_tail(j["log_path"], 6)
                     raise RuntimeError(f"exit code {rc}: {tail[-1] if tail else ''}")
                 break
+        if j["step"] == "groups":
+            snapshot_latest_groups((j.get("params") or {}).get("ctx", {}).get("W") or "")
+        if j["step"] in ("groups", "lipsync", "scene_edit", "use_scene"):
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                storage.publish_outputs(self.db, show, ep, [], work_dir=ep["work_dir"], log=lambda m: None)
+            except Exception:
+                pass
         self._set(j, status="done", progress=1, finished=now(), eta=0,
                   message=f"done in {time.time() - t0:.0f} s" + (f" ({rounds} rounds)" if rounds > 1 else ""))
+
+    def _worker_cmd(self, j, cmd, defer_wait=True):
+        """Run this command on a rented machine when the step is in CLOUD_STEPS. The caller marks the job done.
+        -> True when it ran there. -> 'watch' when the RunPod id is stored and the tick will finish it."""
+        if not (cloud.enabled_for(j["step"]) or cloud.claimed_by_stretch(j["step"])):
+            return False
+        show, ep, _ = self.episode_context(j["episode_id"])
+        with open(j["log_path"], "a", encoding="utf-8") as f:
+            def log(msg):
+                f.write(str(msg).rstrip() + "\n"); f.flush()
+            self._set(j, message="sending the files to a rented machine")
+            def prog(done, total, info):
+                self._set(j, message=cloud.step_wait_message("this step", info))
+            res = cloud.run_command(self.db, show, ep, j["step"], cmd, cfg, log=log, on_progress=prog,
+                                    timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
+                                    release_log=j["log_path"], defer_wait=defer_wait)
+            if isinstance(res, dict) and res.get("pending"):
+                self._save_cloud_watch(j, res["watch"])
+                self._set(j, message="this step: waiting for a free machine")
+                return "watch"
+        return True
 
     def _run_cmd_cloud(self, j, cmd):
         """The same step, on a rented machine (dubstudio/cloud.py). The command is the one this machine would have
         run; only the paths differ. Its log is written to the job's log file, so the screens look the same."""
         t0 = time.time()
         show, ep, _ = self.episode_context(j["episode_id"])
+        need = cloud.required_work_files(j["step"])
+        if need and not self._wait_for_work_files(j, need):
+            return
         with open(j["log_path"], "a", encoding="utf-8") as f:
             def log(msg):
                 f.write(str(msg).rstrip() + "\n"); f.flush()
 
-            def prog(done, total, workers):
-                busy = (workers or {}).get("running", 0)
-                self._set(j, message=f"running on a rented machine ({busy} working)")
+            def prog(done, total, info):
+                self._set(j, message=cloud.step_wait_message("this step", info))
 
             self._set(j, message="sending the files to a rented machine")
             res = cloud.run_command(self.db, show, ep, j["step"], self._expand(cmd), cfg,
                                     log=log, on_progress=prog,
-                                    timeout=cfg.step_max_seconds or 7200)
+                                    timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
+                                    release_log=j["log_path"], defer_wait=True)
+        if isinstance(res, dict) and res.get("pending"):
+            self._save_cloud_watch(j, res["watch"])
+            self._set(j, message="this step: waiting for a free machine")
+            return
         if res.get("rc") == 3:                             # "not finished -- run again (it resumes)"
             return self._run_cmd_cloud(j, cmd)
+        if j["step"] == "groups":
+            snapshot_latest_groups(ep["work_dir"])
         self._set(j, status="done", progress=1, finished=now(), eta=0,
                   message=f"done on a rented machine in {time.time() - t0:.0f} s")
+
+    def _jobs_by_step(self, j):
+        """One row per step. A leftover waiting duplicate must not hide a finished copy (WBT 101 run 8)."""
+        rows = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord",
+                         (j["episode_id"], j["run"]))
+        out = {}
+        for x in rows:
+            prev = out.get(x["step"])
+            if prev is None:
+                out[x["step"]] = x
+            elif prev["status"] in DONE:
+                continue
+            elif x["status"] in DONE:
+                out[x["step"]] = x
+        return out
+
+    @staticmethod
+    def _work_has(work, rel):
+        p = Path(work) / rel
+        if p.is_file():
+            return True
+        if p.is_dir():
+            try:
+                next(p.iterdir())
+                return True
+            except StopIteration:
+                return False
+        return False
+
+    def _missing_work(self, work, rels):
+        return [n for n in (rels or []) if not self._work_has(work, n)]
+
+    def _work_dir_for(self, j):
+        w = (j.get("params") or {}).get("ctx", {}).get("W")
+        if w:
+            return Path(w)
+        ep = self.db.one("SELECT work_dir FROM episodes WHERE id=?", (j["episode_id"],))
+        return Path((ep or {}).get("work_dir") or "")
+
+    def _work_ready_to_start(self, j):
+        """True when this step may start. If a previous step in this run is supposed to have written
+        files we need, wait until those files are here (fetch from R2) instead of failing on the worker."""
+        need = list(cloud.required_work_files(j["step"]))
+        if j["step"] == "analyze":
+            need = list(dict.fromkeys([*need, *cloud.required_work_files("match")]))
+        by = {row["step"]: row["status"] for row in self.db.q(
+            "SELECT step, status FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))}
+        # Only wait for a file when the step that writes it exists in this run and is already done.
+        need = [n for n in need if cloud.FILE_PRODUCER.get(n) in by and by[cloud.FILE_PRODUCER[n]] in DONE]
+        if not need:
+            return True
+        work = self._work_dir_for(j)
+        missing = self._missing_work(work, need)
+        if not missing:
+            return True
+        now_ts = time.time()
+        first = j["id"] not in self._file_wait_at
+        if now_ts - self._file_wait_at.get(j["id"], 0) >= 5:
+            self._file_wait_at[j["id"]] = now_ts
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                storage.fetch_work_files(show, ep, force=True)
+            except Exception:
+                pass
+            missing = self._missing_work(work, need)
+            if not missing:
+                return True
+            if not first:
+                self._retry_missing_producers(j, missing, by)
+        self._set(j, message="waiting for " + ", ".join(missing) + " from the previous step")
+        return False
+
+    def _retry_missing_producers(self, j, missing, by):
+        """Previous step said done but its file is gone: run that step again. Do not start the later step empty."""
+        for rel in missing:
+            prod = cloud.FILE_PRODUCER.get(rel)
+            if not prod or by.get(prod) not in DONE:
+                continue
+            row = self.db.one(
+                "SELECT id, attempt FROM jobs WHERE episode_id=? AND run=? AND step=?",
+                (j["episode_id"], j["run"], prod))
+            if not row or (row.get("attempt") or 0) >= 3:
+                continue
+            stamp = (row["id"], row.get("attempt") or 0)
+            if stamp in self._retried_producer:
+                continue
+            self._retried_producer.add(stamp)
+            self.retry(row["id"])
+            self._set(j, message=f"waiting for {rel}: running {prod} again")
+
+    def _wait_for_work_files(self, j, rels, timeout=1800):
+        """Hold this running job until these work files exist. -> False if cancelled."""
+        work = self._work_dir_for(j)
+        show, ep, _ = self.episode_context(j["episode_id"])
+        t0 = time.time()
+        while not self.stop.is_set():
+            if j["id"] in self.cancelled:
+                self._set(j, status="cancelled", finished=now(), message="cancelled")
+                return False
+            missing = self._missing_work(work, rels)
+            if not missing:
+                return True
+            try:
+                storage.fetch_work_files(show, ep, force=True)
+            except Exception:
+                pass
+            missing = self._missing_work(work, rels)
+            if not missing:
+                return True
+            if time.time() - t0 > timeout:
+                raise RuntimeError("waiting for " + ", ".join(missing)
+                                   + " from the previous step (not on this box or in R2 yet)")
+            self._set(j, message="waiting for " + ", ".join(missing) + " from the previous step")
+            time.sleep(2.0)
+        return False
+
+    def _wait_for_step(self, j, step):
+        """True when `step` is already finished. Do not sleep here: a wait-loop holds Running for hours
+        (IMTS FR-DE 320: manifest waited for lip_merge while merge stayed waiting). The tick starts this
+        job again when the dependency is done."""
+        if j["id"] in self.cancelled:
+            self._set(j, status="cancelled", finished=now(), message="cancelled")
+            return False
+        other = self.db.one("SELECT status FROM jobs WHERE episode_id=? AND run=? AND step=?",
+                            (j["episode_id"], j["run"], step))
+        if not other or other["status"] in DONE:
+            return True
+        if other["status"] in ("failed", "cancelled", "blocked"):
+            raise RuntimeError(f"{step} did not finish ({other['status']})")
+        self._set(j, status="waiting", progress=0,
+                  message=f"waiting for {step} before renting a machine")
+        return False
+
+    def _mark_visit(self, jobs, message):
+        """Mark the visit's jobs done, leaves first, so a dependent cannot start in the gap."""
+        for sj in reversed(jobs):
+            self._set(sj, status="done", progress=1, finished=now(), eta=0, message=message)
+
+    def _run_lips(self, j):
+        """Lip opening and the merge, on the one CPU that already has the scan. The merge is a JSON join."""
+        if not self._wait_for_work_files(j, cloud.required_work_files("lips")):
+            return
+        t0 = time.time()
+        by = self._jobs_by_step(j)
+        named = [("lip_mesh", self._expand((j["params"] or {})["cmd"]))]
+        to_mark = [j]
+        merge = by.get("lip_merge")
+        if merge and merge["status"] not in DONE:
+            cmd = (merge["params"] or {}).get("cmd")
+            if cmd:
+                named.append(("lip_merge", self._expand(cmd)))
+                to_mark.append(merge)
+        self._send_visit(j, "lips", named, to_mark, t0, "lip mesh on one rented machine")
+
+    def _proxy_visit_cmds(self, j, assets):
+        """Same ffmpeg the website used to send alone, so preview rides the matching CPU after Whisper."""
+        work = Path(((j.get("params") or {}).get("ctx") or {}).get("W") or "")
+        src = assets.get("src_video") or ""
+        dub = assets.get("dub_audio")
+        cmds = [("proxy", ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                           "-vf", "scale=-2:'min(540,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+                           "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*0.5)",
+                           "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart",
+                           str(work / timeline.PROXY)])]
+        if dub:
+            cmds.append(("proxy", ["ffmpeg", "-v", "error", "-y", "-i", str(dub), "-map", "0:a:0", "-c:a", "aac",
+                                   "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
+                                   str(work / timeline.DUB_PREVIEW)]))
+        return cmds
+
+    def _sharpness_visit_cmd(self, j):
+        work = Path(((j.get("params") or {}).get("ctx") or {}).get("W") or "")
+        tool = cloud.stage_sharpness_tool(work)
+        py = getattr(cfg, "pipeline_python", None) or "{py}"
+        return ("sharpness", [py, str(tool), "--video", str(work / timeline.PROXY),
+                              "--out", str(work / timeline.SHARPNESS)])
+
+    def _translate_visit_cmd(self, j, cmd):
+        """Google first, Claude for leftover sentences. 429 must not fail the matching visit."""
+        work = Path(((j.get("params") or {}).get("ctx") or {}).get("W") or "")
+        wrapper = cloud.stage_translate_fallback(work)
+        py = getattr(cfg, "pipeline_python", None) or "{py}"
+        return ("translate", [py, str(wrapper)] + list(cmd))
+
+    @staticmethod
+    def _dynamic_srt_args(cmd):
+        return [str(c) for c in (cmd or []) if str(c).endswith("_dynamic.srt")]
+
+    @classmethod
+    def _translate_needs_dynsrt(cls, j):
+        """HIH / dynamic-strip shows: English cards are translated from *_dynamic.srt, which
+        exists only after review. Packing that on the match visit FileNotFound IMTSITDE 36–43."""
+        if not j:
+            return False
+        if "dynsrt" in (j.get("needs") or []):
+            return True
+        cmd = (j.get("params") or {}).get("cmd") or []
+        return bool(cls._dynamic_srt_args(cmd))
+
+    def _match_already_finished(self, j):
+        """True when a leftover match retry would have nothing to send (render/check already passed)."""
+        rows = {x["step"]: x["status"] for x in self.db.q(
+            "SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
+            (j["episode_id"], j["run"]))}
+        return rows.get("check") in DONE or rows.get("publish") in DONE or rows.get("render") in DONE
+
+    def _match_visit_has_work(self, j):
+        """False when a match visit would bounce immediately (Whisper done, story-beat still blocking)."""
+        by = self._jobs_by_step(j)
+        beat_ok = self._story_beat_allows(j)
+        for step in cloud.SCRIPT_CHAIN:
+            sj = by.get(step)
+            if not sj or sj["status"] in DONE:
+                continue
+            if step in ("analyze", "merged", "translate") and not beat_ok:
+                continue
+            if step in ("merged", "proxy", "sharpness"):
+                return True, beat_ok
+            cmd = (sj["params"] or {}).get("cmd")
+            if not cmd:
+                continue
+            if self._dynamic_srt_args(self._expand(cmd)):
+                continue
+            return True, beat_ok
+        return False, beat_ok
+
+    def _park_story_beat_gate(self, j):
+        """Story-beat is a person gate (same as Check matching): needs_input, not a processing slot."""
+        sj = self._jobs_by_step(j).get("story_beat")
+        if not sj or sj.get("status") in ("skipped", "needs_input", "running"):
+            return
+        work = ((j.get("params") or {}).get("ctx") or {}).get("W")
+        if not work:
+            work = ((sj.get("params") or {}).get("ctx") or {}).get("W")
+        data = story_beat.load(work) if work else None
+        msg = story_beat.warning_message(data) if data else "waiting for story-beat before analyze"
+        item = None
+        if data and data.get("matching_pct") is not None:
+            item = f"{data.get('matching_pct')}/{data.get('unmatching_pct')}"
+        vals = {"status": "needs_input", "message": msg}
+        if item:
+            vals["item"] = item
+        self._set(sj, **vals)
+
+    def _story_beat_allows(self, j):
+        """Analyze only after the story-beat gate is done (ok, or the user said make the matching part).
+
+        Job status `done` is not enough: IMTS 261 had story_beat marked done with
+        proceed=False, matching ran the whole dub, then Check matching stopped on the missing half.
+        """
+        by = self._jobs_by_step(j)
+        sj = by.get("story_beat")
+        if not sj:
+            return True
+        if sj.get("status") not in DONE | {"needs_input"}:
+            return False
+        # Rematch-from-analyze skips story_beat ("matching already ran"). That is not a veto.
+        if sj.get("status") == "skipped":
+            return True
+        # Retry / rerun-from analyze already incremented attempt. The editor asked for matching
+        # again; do not empty the visit because an old story-beat file still says proceed=False.
+        if (j.get("attempt") or 0) >= 1:
+            return True
+        work = ((j.get("params") or {}).get("ctx") or {}).get("W")
+        return bool(work and story_beat.allows_analyze(work))
+
+    def _run_match(self, j):
+        """Whisper through matching, then preview, sharpness, translation, on one CPU.
+        The decision pause stays on the website."""
+        t0 = time.time()
+        show, ep, assets = self.episode_context(j["episode_id"])
+        by = self._jobs_by_step(j)
+        named, to_mark = [], []
+        beat_ok = self._story_beat_allows(j)
+        for step in cloud.SCRIPT_CHAIN:
+            sj = by.get(step)
+            if not sj or sj["status"] in DONE:
+                continue
+            if step in ("analyze", "merged", "translate") and not beat_ok:
+                continue
+            if step == "merged":
+                named.append(("merged", list(cloud.MERGED_CMD)))
+                to_mark.append(sj)
+                continue
+            if step == "proxy":
+                named.extend(self._proxy_visit_cmds(sj, assets))
+                to_mark.append(sj)
+                continue
+            if step == "sharpness":
+                named.append(self._sharpness_visit_cmd(sj))
+                to_mark.append(sj)
+                continue
+            cmd = (sj["params"] or {}).get("cmd")
+            if not cmd:
+                continue
+            expanded = self._expand(cmd)
+            # Any Whisper/match command that still points at the post-review
+            # dynamic SRT must wait. Translate is the usual case; keep it
+            # off this visit even if a leftover file is sitting in work/.
+            if self._dynamic_srt_args(expanded):
+                continue
+            if step == "translate":
+                named.append(self._translate_visit_cmd(sj, expanded))
+            else:
+                named.append((step, expanded))
+            to_mark.append(sj)
+        if not named:
+            rows = {x["step"]: x["status"] for x in self.db.q(
+                "SELECT step, status FROM jobs WHERE episode_id=? AND run=?",
+                (j["episode_id"], j["run"]))}
+            if rows.get("check") in DONE or rows.get("publish") in DONE or rows.get("render") in DONE:
+                self._set(j, status="done", progress=1, finished=now(),
+                          message="matching already finished; leftover retry had no steps")
+                return
+            if not beat_ok:
+                self._park_story_beat_gate(j)
+                self._set(j, status="waiting", progress=0,
+                          message="waiting for story-beat before analyze")
+                return
+            raise RuntimeError("the match visit has no steps to run (story-beat may be blocking analyze)")
+        first = named[0][0]
+        need = [] if first in ("mksrt_dub", "mksrt_src") else cloud.required_work_files(first)
+        if need and not self._wait_for_work_files(j, need):
+            return
+        self._send_visit(j, "match", named, to_mark, t0, "script through matching on one rented machine")
+
+    def _run_cut(self, j):
+        """The mapping sheet through the shot library, on one CPU, after the decisions and the lip scan.
+
+        mkdec is first: it checks the decisions and does not need a video. Captions, when this episode has
+        them, ride along because they only read the source video. The face map is not here."""
+        if not self._wait_for_step(j, "lip_merge"):
+            return
+        if not self._wait_for_work_files(j, cloud.required_work_files("cut")):
+            return
+        t0 = time.time()
+        by = self._jobs_by_step(j)
+        work = Path(j["params"]["ctx"]["W"])
+        spec = self._write_spec(work)
+        named = [("mkdec", [str(cfg.pipeline_python), str(cfg.scripts / "mkdec.py"), str(work), str(spec)])]
+        to_mark = []
+        if j["step"] in ("lipsync", "groups"):
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                storage.fetch_work_files(show, ep, force=True, need_files=("rows.json", "manifest.json"))
+            except Exception:
+                pass
+        have_rows = (work / "rows.json").is_file()
+        have_manifest = (work / "manifest.json").is_file()
+        for step in cloud.CUT_CHAIN:
+            sj = by.get(step)
+            if not sj:
+                continue
+            cmd = (sj["params"] or {}).get("cmd")
+            if not cmd:
+                continue
+            done = sj["status"] in DONE
+            if done and sj["id"] != j["id"]:
+                if step == "sheet" and not have_rows:
+                    pass
+                elif step == "manifest" and not have_manifest:
+                    pass
+                else:
+                    continue
+            named.append((step, self._expand(cmd)))
+            to_mark.append(sj)
+        cap = by.get("captions")
+        if cap and cap["status"] not in DONE | ACTIVE:
+            cmd = (cap["params"] or {}).get("cmd")
+            if cmd:
+                named.append(("captions", self._expand(cmd)))
+                to_mark.append(cap)
+        if not any(sj["id"] == j["id"] for sj in to_mark):
+            raise RuntimeError("the cut has no steps to run")
+        self._send_visit(j, "cut", named, to_mark, t0, "the cut on one rented machine")
+
+    def _send_visit(self, j, name, named, to_mark, t0, progress, timeout=None):
+        show, ep, _ = self.episode_context(j["episode_id"])
+        with open(j["log_path"], "a", encoding="utf-8") as f:
+            def log(msg):
+                f.write(str(msg).rstrip() + "\n"); f.flush()
+
+            def prog(done, total, info):
+                self._set(j, message=cloud.step_wait_message(progress, info))
+
+            self._set(j, message=f"sending {name} to one rented machine")
+            res = cloud.run_chain(self.db, show, ep, named, cfg, log=log, on_progress=prog,
+                                  timeout=timeout or cfg.step_max_seconds or 7200, name=name,
+                                  release_log=j["log_path"], defer_wait=True)
+        if isinstance(res, dict) and res.get("pending"):
+            # Keeping an IN_PROGRESS ticket must not drop back_work from the first send
+            # (BOD ep2: reap then KeyError 'back_work' and the row sat running).
+            watch = dict(((j.get("params") or {}).get("cloud_watch") or {}))
+            watch.update(res["watch"])
+            watch["to_mark"] = [sj["id"] for sj in to_mark]
+            watch["visit_name"] = name
+            self._save_cloud_watch(j, watch)
+            self._set(j, message=f"{name}: waiting for a free machine")
+            return
+        if res.get("rc") == 3:
+            if name == "match":
+                return self._run_match(j)
+            if name == "lips":
+                return self._run_lips(j)
+            if name == "scene":
+                ctx = (j["params"] or {}).get("ctx") or {}
+                return self._run_scene_visit(j, Path(ctx["W"]), ctx["library_dir"])
+            if name in ("tail", "render_tail"):
+                return self._run_cloud_tail(j)
+            return self._run_cut(j)
+        want = cloud.produced_work_files(name)
+        if name == "match":
+            ran = {n for n, _ in named}
+            want = []
+            if ran & {"sentences_src", "words_src", "mksrt_src"}:
+                want.append("sentences_src.json")
+            if ran & {"sentences_dub", "words_dub", "mksrt_dub"}:
+                want.append("sentences_dub.json")
+            if "analyze" in ran:
+                want.extend(["prep.json", cloud.CONFIG])
+        missing = self._missing_work(ep["work_dir"], want)
+        if missing:
+            try:
+                storage.fetch_work_files(show, ep, force=True)
+            except Exception:
+                pass
+            missing = self._missing_work(ep["work_dir"], want)
+        if missing:
+            raise RuntimeError(f"{name} finished without " + ", ".join(missing)
+                               + " — not marking later steps done")
+        msg = f"done on one rented machine in {time.time() - t0:.0f} s ({', '.join(n for n, _ in named)})"
+        self._mark_visit(to_mark, msg)
+
+    def _scene_sheet_argv(self, j, show, ep):
+        """The scene-edit sheet command. Slowfix already wrote the xlsx; the old EDL sheet is only for sceneedit.py."""
+        ctx = j["params"]["ctx"]
+        out = ctx["name_scene_sheet"]
+        W = Path(ctx.get("W") or ep.get("work_dir") or "")
+        slow_xlsx = W / "scene_slowfix" / "scene_edit.xlsx"
+        if slow_xlsx.is_file():
+            cmd = ["{py}", "-c",
+                   "import os, shutil, sys\n"
+                   "src, dest = sys.argv[1], sys.argv[2]\n"
+                   "os.makedirs(os.path.dirname(dest) or '.', exist_ok=True)\n"
+                   "shutil.copy(src, dest)\n"
+                   "print('scene-edit sheet', dest)\n",
+                   str(slow_xlsx), out]
+            return cmd, out
+        edl = Path(ctx.get("scene_dir") or (W / "scene")) / "scene_manifest.edl.json"
+        if edl.is_file():
+            en = ctx.get("en_srt_burn") or ctx["name_en_srt"]
+            cmd = ["{py}", str(cfg.scene_dir / "sceneedit_sheet.py"),
+                   str(edl),
+                   str(Path(ctx["library_dir"]) / "broll_library.json"),
+                   en, out, f"{show['code'].upper()} ep{ep['number']}: scene edit"]
+            return cmd, out
+        # New flow never writes the EDL. Packing sceneedit_sheet.py FileNotFound the
+        # whole render tail (KOTU 34) after the videos were already cut.
+        cmd = ["{py}", "-c", "print('scene-edit sheet skipped: no slowfix xlsx and no EDL')\n"]
+        return cmd, out
+
+    @staticmethod
+    def _groups_review_argv(out):
+        """Point config.json at the sheet `check` looks for. Paths are filled in on the worker."""
+        return ["{py}", "-c",
+                "import json,sys\n"
+                "p,g=sys.argv[1],sys.argv[2]\n"
+                "c=json.load(open(p,encoding='utf-8'))\n"
+                "c['groups_review']=g\n"
+                "json.dump(c,open(p,'w'),indent=1)\n",
+                "{WORK}/config.json", out]
+
+    def _tail_closing(self, show, ep, by):
+        """After the subtitle burns, on the same machine: the scene-edit sheet, then the final check.
+
+        The check reads the videos and the sheet. `qc` asks Claude, so it stays off this visit unless
+        CLOUD_AI is on. -> (commands, jobs to mark done)"""
+        named, mark = [], []
+        sj = by.get("scene_sheet")
+        if sj and sj["status"] not in DONE:
+            cmd, out = self._scene_sheet_argv(sj, show, ep)
+            named.append(("scene_sheet", self._expand(cmd)))
+            named.append(("groups_review", self._expand(self._groups_review_argv(out))))
+            mark.append(sj)
+        qj = by.get("qc")
+        if cloud.ai_key_allowed() and qj and qj["status"] not in DONE and (qj["params"] or {}).get("cmd"):
+            named.append(("qc", self._cmd_without_en_subs("qc", self._expand(qj["params"]["cmd"]))))
+            mark.append(qj)
+        cj = by.get("check")
+        if cj and cj["status"] not in DONE and (cj["params"] or {}).get("cmd"):
+            if not cloud.ai_key_allowed() or not qj or qj["status"] in DONE or qj in mark:
+                named.append(("point_translation", self._expand(self._point_translation_cmd())))
+                named.append(("check", self._cmd_without_en_subs("check", self._expand(cj["params"]["cmd"]))))
+                mark.append(cj)
+        return named, mark
+
+    @staticmethod
+    def _point_translation_cmd():
+        """Put `translation.out` back on config.json if a later unpack wiped it (TAB EP31)."""
+        return ["{py}", "-c",
+                "import glob, json, os, shutil\n"
+                "p = '/work/config.json'\n"
+                "c = json.load(open(p, encoding='utf-8'))\n"
+                "cands = []\n"
+                "cur = (c.get('translation') or {}).get('out')\n"
+                "if cur: cands.append(cur)\n"
+                "for d in ('/out', '/work'):\n"
+                "    cands += glob.glob(os.path.join(d, '*english*.srt'))\n"
+                "    cands.append(os.path.join(d, 'english_translation_original.srt'))\n"
+                "for key in ('sheet_out', 'clean_final'):\n"
+                "    q = c.get(key)\n"
+                "    if q: cands += glob.glob(os.path.join(os.path.dirname(q), '*english*.srt'))\n"
+                "src = next((x for x in cands if x and os.path.isfile(x)), '')\n"
+                "if src:\n"
+                "    want = (c.get('translation') or {}).get('out') or src\n"
+                "    dest = os.path.abspath(want)\n"
+                "    if os.path.abspath(src) != dest:\n"
+                "        os.makedirs(os.path.dirname(dest) or '.', exist_ok=True)\n"
+                "        shutil.copy(src, dest)\n"
+                "    c.setdefault('translation', {})['out'] = dest\n"
+                "    json.dump(c, open(p, 'w'), indent=1)\n"
+                "    print('translated SRT', c['translation']['out'])\n"
+                "else:\n"
+                "    print('translated SRT not next to the videos')\n"]
+
+    @staticmethod
+    def _clean_master_cmd():
+        """Point the config at the clean video bookends just wrote.
+
+        When the episode has no opening and no ending, bookends copies the render and records it as
+        clean_final, and leaves clean_nofx alone. Transitions trusts clean_nofx first, even when that
+        file is not on the machine."""
+        return ["{py}", "-c",
+                "import json, os, sys\n"
+                "p, w = sys.argv[1], sys.argv[2]\n"
+                "c = json.load(open(p, encoding='utf-8'))\n"
+                "src_v = os.path.abspath(c.get('src_video') or '')\n"
+                "def ok(x):\n"
+                "    if not x or not os.path.isfile(x): return False\n"
+                "    a = os.path.abspath(x)\n"
+                "    if a.startswith('/files/'): return False\n"
+                "    if src_v and a == src_v: return False\n"
+                "    return True\n"
+                "cands = [os.path.join(w, 'clean_noglow.mp4'), c.get('clean_final') or '',\n"
+                "         c.get('video_out') or '', c.get('clean_nofx') or '']\n"
+                "src = next((x for x in cands if ok(x)), '')\n"
+                "if not src:\n"
+                "    raise SystemExit('no clean master after bookends')\n"
+                "want = os.path.abspath(os.path.join(w, 'clean_noglow.mp4'))\n"
+                "if os.path.abspath(src) != want:\n"
+                "    import shutil\n"
+                "    shutil.copyfile(src, want)\n"
+                "    src = want\n"
+                "c['clean_nofx'] = src\n"
+                "c['clean_final'] = src\n"
+                "json.dump(c, open(p, 'w'), indent=1)\n"
+                "print('clean master', c['clean_nofx'])\n",
+                "{WORK}/config.json", "{WORK}"]
+
+    @staticmethod
+    def _cmd_without_en_subs(step, cmd):
+        """Drop the English-subtitle master from an already-planned qc/check command."""
+        if not envfile.skip_en_subs() or not cmd:
+            return list(cmd)
+        out = [c for c in cmd if not (isinstance(c, str) and c.endswith("_final_en_subs.mp4"))]
+        if step == "check":
+            if "--expect-subs" in out:
+                i = out.index("--expect-subs")
+                if i + 1 < len(out):
+                    out[i + 1] = "1"
+            else:
+                out += ["--expect-subs", "1"]
+        return out
+
+    def _skip_en_subs_job(self, by):
+        if not envfile.skip_en_subs():
+            return
+        sj = by.get("subs_en")
+        if sj and sj["status"] not in DONE:
+            self._set(sj, status="skipped", progress=1, finished=now(),
+                      message="English subtitle video skipped")
+            fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
+            if fresh:
+                by["subs_en"] = fresh
+
+    def _skip_bookends_job(self, by):
+        if not envfile.skip_bookends():
+            return
+        sj = by.get("bookends")
+        if sj and sj["status"] not in DONE:
+            self._set(sj, status="skipped", progress=1, finished=now(),
+                      message="opening/ending skipped")
+            fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
+            if fresh:
+                by["bookends"] = fresh
+
+    @staticmethod
+    def _file_from_before(path, show=None, ep=None):
+        """True when a previous-step file is on this box or already in R2 (worker can GET it)."""
+        p = Path(path)
+        try:
+            if p.is_file():
+                return True
+        except OSError:
+            pass
+        if not (show and ep and storage.configured()):
+            return False
+        name = p.name
+        rel = name
+        work = ep.get("work_dir")
+        if work:
+            try:
+                rel = p.resolve().relative_to(Path(work).resolve()).as_posix()
+            except (ValueError, OSError):
+                rel = name
+        for key in (storage.work_key(show, ep, rel), storage.out_key(show, ep, name)):
+            try:
+                if storage.head(key):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _tail_from(self, step, work, show=None, ep=None):
+        """Where a render-tail retry has to start.
+
+        A failed visit does not send the videos back, so retrying Transitions alone arrives on an empty
+        machine and bookends has not run there. Rebuild from the render, or from bookends if the render
+        is already on disk or in the cloud."""
+        work = Path(work)
+        has_groups = self._file_from_before(work / "video_groups_nosubs.mp4", show, ep)
+        has_clean = self._file_from_before(work / "clean_noglow.mp4", show, ep)
+        if step in ("check", "qc", "scene_sheet", "dynsrt"):
+            return "render"
+        if step in ("bookends", "trans_plan", "transitions", "subs_dub", "subs_en") and not has_groups:
+            return "render"
+        if step in ("trans_plan", "transitions", "subs_dub", "subs_en") and not has_clean:
+            return "render" if envfile.skip_bookends() else "bookends"
+        return step
+
+    def _tail_commands(self, j, by, work):
+        """The commands for this visit, starting early enough that the clean master exists on that machine."""
+        show = ep = None
+        if j.get("episode_id") and hasattr(self, "episode_context"):
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+            except Exception:
+                pass
+        start = self._tail_from(j["step"], work, show, ep)
+        named, to_mark, started = [], [], False
+        for step in cloud.CHAIN:
+            sj = by.get(step)
+            if not sj:
+                continue
+            if step == start or sj["id"] == j["id"]:
+                started = True
+            if not started:
+                continue
+            cmd = (sj["params"] or {}).get("cmd")
+            if not cmd:
+                continue
+            if step == "bookends" and envfile.skip_bookends():
+                continue
+            if step == "transitions":
+                named.append(("clean_master", self._clean_master_cmd()))
+            # English burn needs the Google SRT on /out. Translate often wrote it; a retry after a
+            # failed unpack does not, so find and copy it before subs_en opens the path.
+            if step == "subs_en":
+                if envfile.skip_en_subs():
+                    continue
+                named.append(("point_translation", self._expand(self._point_translation_cmd())))
+            packed = self._expand(cmd)
+            if envfile.skip_en_subs():
+                packed = self._cmd_without_en_subs(step, packed)
+            named.append((step, packed))
+            to_mark.append(sj)
+        # The automatic cut (no B-roll, fast lines still fast) is rendered first, then the scene edit
+        # overwrites video_out so verify still checks the finished picture.
+        if any(n == "render" for n, _ in named) and (Path(work) / "manifest_groups.auto.json").is_file():
+            extra = self._before_picture_cmds(by, show, ep)
+            if extra:
+                at = next(i for i, (n, _) in enumerate(named) if n == "render")
+                named[at:at] = extra
+        return named, to_mark
+
+    def _before_picture_cmds(self, by, show=None, ep=None):
+        """Render manifest_groups.auto.json beside the finished video, then drop its segment cache.
+
+        That list is the cut after matching and groups, before the scene edit adds B-roll and trims
+        fast lines. The segment pieces are only needed to build this one file."""
+        render = ((by.get("render") or {}).get("params") or {}).get("cmd") or []
+        trans = ((by.get("transitions") or {}).get("params") or {}).get("cmd") or []
+        if "render" not in render or "--out" not in trans:
+            return []
+        clean = trans[trans.index("--out") + 1]
+        out = clean.replace("_final_clean.mp4", "_before.mp4")
+        if self._file_from_before(out, show, ep):
+            return []
+        py = render[0]
+        picture = self._expand(list(render) + ["--manifest", "manifest_groups.auto.json", "--out", out])
+        drop = self._expand([py, "-c",
+                             "import json, os, shutil\n"
+                             "shutil.rmtree('/work/segs_groups.auto', True)\n"
+                             "for n in ('silent_groups.auto.mp4', 'concat_groups.auto.txt'):\n"
+                             "    p = '/work/' + n\n"
+                             "    if os.path.isfile(p):\n"
+                             "        os.remove(p)\n"
+                             "cfgp = '/work/config.json'\n"
+                             "if os.path.isfile(cfgp):\n"
+                             "    c = json.load(open(cfgp, encoding='utf-8'))\n"
+                             "    c['manifest'] = 'manifest_groups.json'\n"
+                             "    c.pop('video_out', None)\n"
+                             "    c.pop('video_manifest', None)\n"
+                             "    json.dump(c, open(cfgp, 'w'), indent=1)\n"])
+        return [("before_render", picture), ("before_cleanup", drop)]
+
+    def _run_cloud_tail(self, j):
+        """render → verify → bookends → transitions → both subtitle burns, on ONE rented machine.
+
+        Each of those reads the previous step's multi-GB video, so one step per machine cannot work
+        (docs/09 §8). Dynamic cards, the transition plan, the scene-edit sheet, QC and the final check
+        stay on that machine too so Render never looks for the three videos on its own disk."""
+        if self._tail_already_finished(j):
+            self._close_leftover_render(j)
+            return
+        t0 = time.time()
+        show, ep, _ = self.episode_context(j["episode_id"])
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord",
+                         (j["episode_id"], j["run"]))
+        by = {x["step"]: x for x in jobs}
+        self._skip_en_subs_job(by)
+
+        work = (j["params"] or {}).get("ctx", {}).get("W") or ep["work_dir"]
+        if not Path(work, "config.json").exists() or not Path(work, "manifest_groups.json").exists():
+            Path(j["log_path"]).parent.mkdir(parents=True, exist_ok=True)
+            with open(j["log_path"], "a", encoding="utf-8") as f:
+                storage.fetch_work_files(show, ep, log=lambda m: (f.write(str(m).rstrip() + "\n"), f.flush()),
+                                         force=True)
+        ctx = (j["params"] or {}).get("ctx") or {}
+        for key in ("en_srt_burn", "name_en_srt"):
+            path = ctx.get(key)
+            if not path:
+                continue
+            got = storage.ensure_out_local(show, ep, Path(path).name, dest=path) if storage.configured() else None
+            if got and Path(got).is_file():
+                break
+            if Path(path).is_file():
+                break
+            for cand in Path(work).glob("*english*.srt"):
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(cand, path)
+                break
+        named, to_mark = self._tail_commands(j, by, work)
+        dyn = by.get("dynsrt")
+        if dyn and dyn["status"] not in DONE and (dyn["params"] or {}).get("cmd"):
+            named.insert(0, ("dynsrt", self._expand(dyn["params"]["cmd"])))
+            to_mark.insert(0, dyn)
+        tr = by.get("translate")
+        if tr and tr["status"] not in DONE and self._translate_needs_dynsrt(tr) and (tr["params"] or {}).get("cmd"):
+            item = self._translate_visit_cmd(tr, self._expand(tr["params"]["cmd"]))
+            at = next((i + 1 for i, (n, _) in enumerate(named) if n == "dynsrt"), 0)
+            named.insert(at, item)
+            to_mark.insert(min(at, len(to_mark)), tr)
+        if any(n in ("subs_en", "render", "dynsrt") for n, _ in named):
+            extra, extra_jobs = self._tail_closing(show, ep, by)
+            named.extend(extra)
+            to_mark.extend(extra_jobs)
+        if not named:
+            raise RuntimeError("the render tail has no commands to send")
+
+        with open(j["log_path"], "a", encoding="utf-8") as f:
+            def log(msg):
+                f.write(str(msg).rstrip() + "\n"); f.flush()
+
+            def prog(done, total, info):
+                self._set(j, message=cloud.step_wait_message("render tail", info))
+
+            self._set(j, message="sending the render tail to one rented machine")
+            res = cloud.run_chain(self.db, show, ep, named, cfg, log=log, on_progress=prog,
+                                  timeout=cfg.step_max_seconds or 7200, release_log=j["log_path"],
+                                  defer_wait=True)
+        if isinstance(res, dict) and res.get("pending"):
+            watch = dict(res["watch"])
+            watch["to_mark"] = [sj["id"] for sj in to_mark]
+            watch["visit_name"] = "render_tail"
+            self._save_cloud_watch(j, watch)
+            self._set(j, message="render tail: waiting for a free machine")
+            return
+        if res.get("rc") == 3:
+            return self._run_cloud_tail(j)
+        msg = f"done on one rented machine in {time.time() - t0:.0f} s ({', '.join(n for n, _ in named)})"
+        self._mark_visit(to_mark, msg)
+        self._copy_chain_logs(j["log_path"], to_mark)
+
+    def _copy_chain_logs(self, chain_log, jobs):
+        """The visit writes one log. Copy each `=== step ===` section into that job's log so check/qc
+        Deliverables can read FINAL CHECK PASSED from the check job after a rented-machine tail."""
+        try:
+            text = Path(chain_log).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return
+        by_name, cur, buf = {}, "_head", []
+        for ln in text.splitlines():
+            m = re.match(r"^=== ([a-z_]+) ===\s*$", ln)
+            if m:
+                by_name[cur] = "\n".join(buf)
+                cur, buf = m.group(1), [ln]
+            else:
+                buf.append(ln)
+        by_name[cur] = "\n".join(buf)
+        for sj in jobs or []:
+            chunk = by_name.get(sj["step"])
+            if not chunk:
+                continue
+            p = Path(sj["log_path"])
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(chunk.rstrip() + "\n")
+            except Exception:
+                continue
 
     @staticmethod
     def _parse_progress(line, dur):
@@ -507,15 +3569,53 @@ class Runner:
         except FileNotFoundError:
             return []
 
+    @staticmethod
+    def final_check_result(jobs):
+        """Whether the package check passed, and the OK/BAD/FINAL lines.
+
+        The render tail writes those lines into the *render* job log (`=== check ===`), not the check
+        job's own file. Looking only at check.log then shows a red empty banner on a finished episode."""
+        by = {j["step"]: j for j in jobs or []}
+        tails = []
+        for step, n in (("check", 80), ("render", 150)):
+            j = by.get(step)
+            if not j or not j.get("log_path"):
+                continue
+            tails.extend(Runner.log_tail(j["log_path"], n))
+        lines = [ln for ln in tails if ln.startswith(("OK ", "BAD", "FINAL"))]
+        if any("FINAL CHECK PASSED" in ln for ln in tails):
+            return {"passed": True, "lines": lines[-20:]}
+        if any("FINAL CHECK FAILED" in ln for ln in tails):
+            return {"passed": False, "lines": lines[-20:]}
+        return {"passed": None, "lines": lines[-20:]}
+
     # ---------- internal steps ----------
     # ---------- the three storage steps (docs/09 §3): get the files, put the results back, clean up ----------
     def _fn_fetch_inputs(self, j):
-        """Uploaded episodes keep their files in R2: bring them down to the work folder before anything runs.
-        A show whose files are on this Mac has nothing to fetch."""
+        """Small inputs can land here. Masters stay in R2 when a CPU factory is on (workers GET them).
+
+        The website used to download every episode's video before lip/Whisper — that filled the disk."""
         show, ep, _ = self.episode_context(j["episode_id"])
         todo = storage.inputs_to_fetch(self.db, ep) if storage.configured() else []
+        factory = cloud.available("cpu")
+        skipped = []
+        if factory:
+            keep, skipped = [], []
+            for a in todo:
+                if a.get("kind") in storage.MEDIA_KINDS and a.get("r2_key"):
+                    skipped.append(a)
+                else:
+                    keep.append(a)
+            todo = keep
+            missing = []
+            for a in skipped:
+                if not storage.head(a["r2_key"]):
+                    missing.append(a.get("name") or Path(a.get("path") or "?").name)
+            if missing:
+                raise RuntimeError("not in the cloud: " + ", ".join(missing) + " — Retry this step, not Process again")
         if not todo:
-            self._set(j, status="done", progress=1, finished=now(), message="the files are here already")
+            msg = "masters stay in R2; workers will get them" if skipped else "the files are here already"
+            self._set(j, status="done", progress=1, finished=now(), message=msg)
             return
         total = sum(a["size"] or 0 for a in todo) or 1
         done_bytes = [0]; last = [0.0]
@@ -531,8 +3631,9 @@ class Runner:
             for a in todo:
                 storage.fetch_inputs(self.db, show, ep, kinds=[a["kind"]], log=log, on_progress=prog)
                 done_bytes[0] += a["size"] or 0
+        extra = f"; {len(skipped)} master(s) left in R2" if skipped else ""
         self._set(j, status="done", progress=1, finished=now(),
-                  message=f"{len(todo)} file(s) brought down ({total / 1e6:.0f} MB)")
+                  message=f"{len(todo)} file(s) brought down ({total / 1e6:.0f} MB){extra}")
 
     def _fn_publish(self, j):
         """The delivered files (and the small work files) go up to R2."""
@@ -552,6 +3653,12 @@ class Runner:
         if not storage.configured():
             self._set(j, status="skipped", progress=1, finished=now(), message="cloud storage is off")
             return
+        blocked = storage.blocking_failed_uploads(self.db, ep["id"])
+        if blocked:
+            for row in blocked:
+                storage.retry_upload(self.db, row["id"])
+            storage.start_worker(self.db)
+            self._set(j, message=f"retrying {len(blocked)} latest failed upload(s) once")
         waiting = self.db.one("SELECT COUNT(*) AS n FROM uploads WHERE episode_id=? AND status IN ('waiting','sending')",
                               (ep["id"],))
         for _ in range(600):                      # the files must be up there before the local ones go
@@ -561,9 +3668,19 @@ class Runner:
             waiting = self.db.one("SELECT COUNT(*) AS n FROM uploads WHERE episode_id=? AND status IN ('waiting','sending')",
                                   (ep["id"],))
             self._set(j, message=f"waiting for {waiting['n']} file(s) to finish going up")
-        failed = self.db.one("SELECT COUNT(*) AS n FROM uploads WHERE episode_id=? AND status='failed'", (ep["id"],))
-        if (failed or {}).get("n"):
-            raise RuntimeError(f"{failed['n']} file(s) could not be sent to the cloud: nothing was deleted")
+        blocked = storage.blocking_failed_uploads(self.db, ep["id"])
+        if blocked:
+            names = ", ".join(sorted({(r.get("kind") or r.get("name") or "?") for r in blocked}))
+            raise RuntimeError(
+                f"{len(blocked)} latest upload(s) still failed ({names}): nothing was deleted. "
+                "Retry those uploads, then Retry cleanup — do not Process again")
+        missing = storage.masters_missing_from_cloud(show, ep)
+        if missing:
+            storage.queue_uploads(self.db, show, ep, deliver.deliverables(show, ep, None),
+                                  user_id=show.get("owner_id"))
+            raise RuntimeError(
+                f"{len(missing)} master video(s) not in the cloud yet ({', '.join(missing)}): "
+                "nothing was deleted. The upload is queued — Retry cleanup when it finishes")
         with open(j["log_path"], "a") as f:
             out = storage.clean_scratch(self.db, ep, keep_work=not envfile.flag("CLEAN_WORK", False),
                                         log=lambda m: f.write(m + "\n"))
@@ -573,6 +3690,14 @@ class Runner:
         """The lip scan on rented machines: the episode is split into pieces that scan side by side and come back
         as the same `lips_nets` files the local step writes (proved identical to this Mac: docs/03, 2026-11-01)."""
         from . import cloud
+        existing = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        if existing.get("mode") == "lip_scan" and existing.get("ids"):
+            n = int(existing.get("n_pieces") or len(existing.get("ids")) or 8)
+            done = len(existing.get("collected") or [])
+            self._set(j, message=cloud.step_wait_message(
+                f"{done} of {n} pieces",
+                {"waiting": len(existing["ids"]), "done": done, "total": n}))
+            return
         show, ep, assets = self.episode_context(j["episode_id"])
         dur = assets.get("_dur_src_video")
         if not dur:
@@ -581,10 +3706,24 @@ class Runner:
             def log(m):
                 f.write(m + "\n"); f.flush()
 
-            def progress(done, total, workers):
+            def progress(done, total, info):
                 self._set(j, progress=round(done / max(total, 1), 3),
-                          message=f"{done} of {total} pieces; {workers.get('running', 0)} machines working")
-            out = cloud.lip_scan(self.db, show, ep, float(dur), log=log, on_progress=progress)
+                          message=cloud.step_wait_message(f"{done} of {total} pieces", info))
+            out = cloud.lip_scan(self.db, show, ep, float(dur), log=log, on_progress=progress,
+                                 release_log=j["log_path"], defer_wait=True)
+        if isinstance(out, dict) and out.get("pending"):
+            self._save_cloud_watch(j, out["watch"])
+            n = int((out.get("watch") or {}).get("n_pieces") or 8)
+            self._set(j, message=cloud.step_wait_message(
+                f"0 of {n} pieces", {"waiting": n, "done": 0, "total": n}))
+            return
+        if not self._work_has(ep["work_dir"], "lips_nets/ranges.json"):
+            try:
+                storage.fetch_work_files(show, ep, force=True)
+            except Exception:
+                pass
+        if not self._work_has(ep["work_dir"], "lips_nets/ranges.json"):
+            raise RuntimeError("lip scan finished without lips_nets/ranges.json; not starting lip mesh or face map")
         self._set(j, status="done", progress=1, finished=now(),
                   message=f"{out['files']} pieces scanned on {out['pieces']} machines in {out['seconds']:.0f} s")
 
@@ -594,10 +3733,26 @@ class Runner:
         for k, a in enumerate(rows):
             self._set(j, progress=k / max(len(rows), 1), message=f"checking {Path(a['path']).name}")
             info, probs = scan.check_asset(a["kind"], a["path"])
+            # R2 fallback is for "file not on this box". Do not wipe a real probe
+            # problem (KOTU Black 18: local/R2 video has duration but no audio).
+            if probs and not Path(a["path"]).exists() and a.get("r2_key") and storage.configured():
+                head = storage.head(a["r2_key"])
+                old = a.get("probe") if isinstance(a.get("probe"), dict) else {}
+                if head and old.get("duration"):
+                    info, probs = {"size": head.get("size") or a.get("size"), "probe": old,
+                                   "fingerprint": a.get("fingerprint"), "mtime": a.get("mtime")}, []
+                elif head:
+                    url = storage.presign(a["r2_key"], 600)
+                    info, probs = scan.check_asset(a["kind"], a["path"], url=url)
+                    if info and not info.get("size"):
+                        info["size"] = head.get("size")
+                else:
+                    probs = [f"{a['kind']}: not on this box and not in the cloud"]
             problems += probs
             if info:
-                self.db.update("assets", a["id"], size=info.get("size"), fingerprint=info.get("fingerprint"),
-                               mtime=info.get("mtime"), probe=info.get("probe"))
+                self.db.update("assets", a["id"], size=info.get("size") or a.get("size"),
+                               fingerprint=info.get("fingerprint") or a.get("fingerprint"),
+                               mtime=info.get("mtime") or a.get("mtime"), probe=info.get("probe") or a.get("probe"))
         with open(j["log_path"], "a") as f:
             f.write("\n".join(problems or ["all input files readable"]) + "\n")
         if problems:
@@ -609,14 +3764,55 @@ class Runner:
                         (j["episode_id"],))
         dur = ((a or {}).get("probe") or {}).get("duration") if isinstance((a or {}).get("probe"), dict) else None
         work = j["params"]["ctx"]["W"]; last = [0.0]
-        def prog(x):
-            if time.time() - last[0] > 0.5:
-                last[0] = time.time(); self._set(j, progress=round(x, 4), message=f"making the preview copy {x:.0%}")
-        with open(j["log_path"], "a") as f:
-            p = timeline.make_proxy(work, a["path"], dur, prog, log=lambda m: f.write(m + "\n"))
-            d = self.db.one("SELECT path FROM assets WHERE episode_id=? AND kind='dub_audio' AND role='input'", (j["episode_id"],))
-            if d:                                          # the editor's exact copy of the dub audio
-                timeline.dub_preview(work, d["path"], log=lambda m: f.write(m + "\n"))
+        out = Path(work) / timeline.PROXY
+        d = self.db.one("SELECT path FROM assets WHERE episode_id=? AND kind='dub_audio' AND role='input'", (j["episode_id"],))
+        # enabled_for("proxy") is False when proxy rides the match visit, so the old
+        # gate fell through to ffmpeg on Render. Masters are not on this disk (P1) →
+        # "No such file" on /app/output/library/work/…/src_video/….mp4 (WBT 103).
+        if cloud.enabled_for("proxy") or cloud.claimed_by_stretch("proxy"):
+            # The website server has no ffmpeg. Same flags as timeline.make_proxy / dub_preview.
+            if not out.exists():
+                self._worker_cmd(j, ["ffmpeg", "-v", "error", "-y", "-i", a["path"], "-map", "0:v:0", "-map", "0:a:0?",
+                                     "-vf", "scale=-2:'min(540,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+                                     "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*0.5)",
+                                     "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", str(out)],
+                                 defer_wait=False)
+            dub_out = Path(work) / timeline.DUB_PREVIEW
+            if d and not dub_out.exists():
+                self._worker_cmd(j, ["ffmpeg", "-v", "error", "-y", "-i", d["path"], "-map", "0:a:0", "-c:a", "aac",
+                                     "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(dub_out)],
+                                 defer_wait=False)
+            if d:
+                # Masters stay in R2. Do not stat the local path — that is what failed WBT 101–104
+                # after ffmpeg already ran on the rented machine.
+                pth = Path(d["path"])
+                if pth.is_file():
+                    st = pth.stat()
+                    timeline.record_dub_preview(work, d["path"], st.st_size, st.st_mtime)
+                else:
+                    row = self.db.one(
+                        "SELECT size, mtime FROM assets WHERE episode_id=? AND kind='dub_audio' AND role='input'",
+                        (j["episode_id"],)) or {}
+                    timeline.record_dub_preview(work, d["path"], row.get("size"), row.get("mtime"))
+            show, ep, _ = self.episode_context(j["episode_id"])
+            def _in_cloud(rel):
+                try:
+                    return bool(storage.head(storage.work_key(show, ep, rel)))
+                except Exception:
+                    return False
+            if not out.exists() and not _in_cloud(timeline.PROXY):
+                raise RuntimeError("the preview copy did not come back from the rented machine")
+            if d and not dub_out.exists() and not _in_cloud(timeline.DUB_PREVIEW):
+                raise RuntimeError("the dub preview copy did not come back from the rented machine")
+            p = out if out.exists() else Path(work) / timeline.PROXY
+        else:
+            def prog(x):
+                if time.time() - last[0] > 0.5:
+                    last[0] = time.time(); self._set(j, progress=round(x, 4), message=f"making the preview copy {x:.0%}")
+            with open(j["log_path"], "a") as f:
+                p = timeline.make_proxy(work, a["path"], dur, prog, log=lambda m: f.write(m + "\n"))
+                if d:                                      # the editor's exact copy of the dub audio
+                    timeline.dub_preview(work, d["path"], log=lambda m: f.write(m + "\n"))
         if storage.configured():                           # so an editor on another machine can play this episode
             show, ep, _ = self.episode_context(j["episode_id"])
             storage.mirror(show, ep, timeline.PROXY, background=False)
@@ -627,8 +3823,15 @@ class Runner:
         work = j["params"]["ctx"]["W"]
         a = self.db.one("SELECT path FROM assets WHERE episode_id=? AND kind='src_video' AND role='input'", (j["episode_id"],))
         video = timeline.proxy_path(work) or a["path"]
-        with open(j["log_path"], "a") as f:
-            timeline.make_sharpness(work, video, cfg.pipeline_python, log=lambda m: f.write(m + "\n"))
+        out = Path(work) / timeline.SHARPNESS
+        tool = Path(timeline.__file__).with_name("sharpness_tool.py")
+        cmd = [str(cfg.pipeline_python), str(tool), "--video", str(video), "--out", str(out)]
+        ran = self._worker_cmd(j, cmd)
+        if ran == "watch":
+            return
+        if not ran:
+            with open(j["log_path"], "a") as f:
+                timeline.make_sharpness(work, video, cfg.pipeline_python, log=lambda m: f.write(m + "\n"))
         self._set(j, status="done", progress=1, finished=now(), message="sharpness measured")
 
     def ensure_steps(self, ep_id):
@@ -673,6 +3876,14 @@ class Runner:
     def _fn_translate(self, j):
         """The pipeline's translate (Google). If it fails and the AI gateway is set up, Claude translates the
         sentences Google left (translate --export-todo -> translate_ai -> translate --engine file --import)."""
+        show, ep, _ = self.episode_context(j["episode_id"])
+        W = Path((j.get("params") or {}).get("ctx", {}).get("W") or ep["work_dir"])
+        if not self._wait_for_work_files(j, ["config.json"]):
+            return
+        if not (W / "config.json").is_file():
+            with open(j["log_path"], "a", encoding="utf-8") as log:
+                storage.fetch_work_files(show, ep, log=lambda m: (log.write(str(m).rstrip() + "\n"), log.flush()),
+                                         force=True)
         try:
             self._run_cmd(j); return
         except RuntimeError as ex:
@@ -691,8 +3902,20 @@ class Runner:
             say = lambda m: (log.write(m + "\n"), log.flush(), self._set(j, message=m[-300:]))
             say(f"Google translation failed ({first[-160:]}); translating with the AI instead")
             def run(extra):
-                log.write("\n$ " + " ".join(cmd + extra) + "\n"); log.flush()
-                p = subprocess.run(cmd + extra, cwd=str(cfg.scripts), capture_output=True, text=True)
+                full = cmd + extra
+                log.write("\n$ " + " ".join(full) + "\n"); log.flush()
+                if not (W / "config.json").is_file():
+                    storage.fetch_work_files(show, ep, log=say, force=True)
+                # This image has dubstitch.py, so the old path ran Google's fallback on Render without
+                # config.json (WBT 101–109). Keep the fallback on a rented machine when the file is gone.
+                if (not (W / "config.json").is_file()) or not (cfg.scripts / "dubstitch.py").is_file():
+                    ran = self._worker_cmd(j, full)
+                    if ran == "watch":
+                        return
+                    if not ran:
+                        raise RuntimeError("translate needs config.json and the pipeline scripts; Retry after they are in R2")
+                    return
+                p = subprocess.run(full, cwd=self._local_cwd(), capture_output=True, text=True)
                 log.write(p.stdout + p.stderr); log.flush()
                 if p.returncode != 0:
                     raise RuntimeError(f"translate {' '.join(extra)}: exit {p.returncode}: {(p.stdout + p.stderr).strip()[-200:]}")
@@ -712,8 +3935,11 @@ class Runner:
             return
         try:
             prev = json.loads((w / ai_match.AUTO).read_text())
-            if prev.get("prep_mtime") == (w / "prep.json").stat().st_mtime:
-                return                                             # already tried for this matching result
+            # A failed try writes the same file with an error. Only a finished one is skipped, so a deploy
+            # that can now run the check does not leave the rows waiting.
+            if (prev.get("prep_mtime") == (w / "prep.json").stat().st_mtime and not prev.get("error")
+                    and prev.get("rows") is not None):
+                return
         except Exception:
             pass
         ep = self.db.one("SELECT show_id FROM episodes WHERE id=?", (j["episode_id"],))
@@ -738,36 +3964,121 @@ class Runner:
         cur = self.db.one("SELECT status, attempt FROM jobs WHERE id=?", (j["id"],))
         return not cur or (cur["attempt"] or 0) != (j["attempt"] or 0) or cur["status"] in ("done", "cancelled", "failed", "skipped")
 
+    def _fn_story_beat(self, j):
+        """After both sentence lists: pause if start/middle/end of the dub is not in this source video."""
+        work = j["params"]["ctx"]["W"]
+        if not self._wait_for_work_files(j, ["sentences_src.json", "sentences_dub.json"]):
+            return
+        existing = story_beat.load(work)
+        if existing and (existing.get("ok") or existing.get("proceed")):
+            self._set(j, status="done", progress=1, finished=now(),
+                      message=story_beat.warning_message(existing))
+            return
+        chat = None
+        try:
+            from . import ai
+            if ai.available():
+                chat = lambda prompt: ai.chat(prompt, model="claude-sonnet-5-5", max_tokens=1200)
+        except Exception:
+            chat = None
+        data = story_beat.check(work, chat=chat)
+        try:
+            show, ep, _ = self.episode_context(j["episode_id"])
+            storage.put_file(story_beat.path(work), storage.work_key(show, ep, story_beat.FILE))
+        except Exception:
+            pass
+        msg = story_beat.warning_message(data)
+        with open(j["log_path"], "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+        if data.get("ok"):
+            self._set(j, status="done", progress=1, finished=now(), message=msg)
+            return
+        self._set(j, status="needs_input", message=msg,
+                  item=f"{data.get('matching_pct')}/{data.get('unmatching_pct')}")
+
     def _fn_decisions_gate(self, j):
         work = j["params"]["ctx"]["W"]
-        self._auto_ai(j, work)
+        show, ep, _ = self.episode_context(j["episode_id"])
         while not self.stop.is_set():
             if j["id"] in self.cancelled:
                 self._set(j, status="cancelled", finished=now(), message="cancelled"); return
             if self._stale(j):
                 return
             miss = dec.missing(work)
+            if miss is None:
+                # Not a person. prep.json / decisions.json are not on this box (R2-only factory).
+                self._set(j, status="running",
+                          message="fetching matching files from the cloud (not waiting for a person)")
+                try:
+                    storage.fetch_work_files(show, ep, force=True)
+                except Exception:
+                    pass
+                time.sleep(1.0)
+                continue
+            if envfile.flag("DUBSTUDIO_AUTO_GATES", False):
+                self._auto_ai(j, work)
+                try:
+                    dec.cover_flagged(work)
+                except Exception:
+                    pass
+                miss = dec.missing(work)
             if miss == []:
+                self._write_spec(work)
+                try:
+                    dec.resolve_overlaps(work)
+                except Exception:
+                    pass
+                try:
+                    for rel in ("decisions.json", "spec.py", "ai_auto.json", "prep.json",
+                                "spec_ai.py", "ai_proposals.json", "spec_ai_failed.py"):
+                        p = Path(work) / rel
+                        if p.is_file():
+                            storage.put_file(p, storage.work_key(show, ep, rel))
+                except Exception:
+                    pass
+                if cloud.stretch("cut"):
+                    # mkdec checks the decisions. It runs as the first command of the cut visit, on the
+                    # rented machine: this server does not have the pipeline scripts.
+                    self._set(j, status="done", progress=1, finished=now(),
+                              message="every flagged row has a decision; the cut continues on one machine")
+                    return
                 n = self._mkdec(j, work)
+                if ((j.get("params") or {}).get("cloud_watch") or {}).get("ids"):
+                    return
                 self._set(j, status="done", progress=1, finished=now(),
                           message=f"every flagged row has a decision (mkdec.py: {n})")
                 return
-            msg = (f"{len(miss)} rows need a decision: import decisions or accept the automatic matches"
-                   if miss else "waiting for the matching files")
+            msg = f"{len(miss)} rows need a decision: import decisions or accept the automatic matches"
             cur = self.db.one("SELECT status, message FROM jobs WHERE id=?", (j["id"],))
             if cur["status"] != "needs_input" or cur["message"] != msg:
                 self._set(j, status="needs_input", message=msg, item=str(len(miss or [])))
             time.sleep(1.0)
 
-    def _mkdec(self, j, work):
-        """Step 2 ends as the skill says: W/spec.py -> `mkdec.py W W/spec.py` -> decisions.json (every index checked
-        against its text by the skill's own tool). Decisions imported or accepted without a spec get one first."""
-        w = Path(work); spec = w / "spec.py"
+    def _write_spec(self, work):
+        """Always rebuild spec.py from current sentences. An old spec after JP resplit fails mkdec."""
+        w = Path(work)
+        if (w / "prep.json").is_file() and (w / "decisions.json").is_file():
+            dec.refresh_spec(w)
+        spec = w / "spec.py"
         if not spec.exists():
             p = json.loads((w / "prep.json").read_text()); D = json.loads((w / "decisions.json").read_text())
             spec.write_text(dec.to_spec(p, D, "# Step 2 decisions (Dub Studio: imported or accepted)"))
-        r = subprocess.run([str(cfg.pipeline_python), str(cfg.scripts / "mkdec.py"), str(w), str(spec)],
-                           capture_output=True, text=True, cwd=str(cfg.scripts), timeout=300)
+        return spec
+
+    def _mkdec(self, j, work):
+        """Step 2 ends as the skill says: W/spec.py -> `mkdec.py W W/spec.py` -> decisions.json (every index checked
+        against its text by the skill's own tool)."""
+        w = Path(work); spec = self._write_spec(work)
+        mkdec = cfg.scripts / "mkdec.py"
+        ran = self._worker_cmd(j, [str(cfg.pipeline_python), str(mkdec), str(w), str(spec)])
+        if ran == "watch":
+            return "mkdec watching a rented machine"
+        if ran:
+            return "mkdec on a rented machine"
+        if not mkdec.is_file():
+            raise RuntimeError("mkdec.py is not on this machine")
+        r = subprocess.run([str(cfg.pipeline_python), str(mkdec), str(w), str(spec)],
+                           capture_output=True, text=True, cwd=self._local_cwd(), timeout=300)
         with open(j["log_path"], "a", encoding="utf-8") as log:
             log.write(f"$ mkdec.py {w} {spec}\n{r.stdout}{r.stderr}")
         if r.returncode:
@@ -775,10 +4086,21 @@ class Runner:
         return (r.stdout.strip().splitlines() or [""])[-1]
 
     def _fn_merged(self, j):
-        """`merged.py W 95 > W/merged.txt`: the reading view for Step 2 (the dub rows with their source lines)."""
+        """`merged.py W 95 > W/merged.txt`: the reading view. Always on this Mac — it is one script over
+        prep.json. It only rides to the cloud as part of the match visit (`_run_match`). Sending it alone
+        used to hang (TGS ep31: status stayed 'starting' while the work folder was packed for a rented machine)."""
         w = Path(j["params"]["ctx"]["W"])
-        r = subprocess.run([str(cfg.pipeline_python), str(cfg.scripts / "merged.py"), str(w), "95"],
-                           capture_output=True, text=True, cwd=str(cfg.scripts), timeout=300)
+        if not self._wait_for_work_files(j, ["prep.json"]):
+            return
+        if not (w / "prep.json").is_file():
+            raise RuntimeError("cannot build the reading view: prep.json is not on this box or in the cloud. "
+                               "Retry matching after that file is in R2 — do not Process again")
+        merged = self._app_pipeline_script("merged.py")
+        if not merged:
+            raise RuntimeError("merged.py is not on this machine")
+        r = subprocess.run([sys.executable, str(merged), str(w), "95"],
+                           capture_output=True, text=True, cwd=self._local_cwd(), timeout=300)
+        Path(j["log_path"]).parent.mkdir(parents=True, exist_ok=True)
         with open(j["log_path"], "a", encoding="utf-8") as log:
             log.write(f"$ merged.py {w} 95 > {w / 'merged.txt'}\n{r.stderr}")
         if r.returncode:
@@ -825,10 +4147,11 @@ class Runner:
             t = f"{x['finished'] - x['started']:.0f} s" if x["started"] and x["finished"] else ""
             L.append(f"| {x['step']} | {x['status']} | {t} |")
         out.mkdir(parents=True, exist_ok=True)
-        if (w / "run_times.tsv").exists():           # the owner's time + Claude-cost table (run_report.py, as run_episode.sh)
+        report = cfg.scripts / "run_report.py"
+        if (w / "run_times.tsv").exists() and report.is_file():
             rt = out / f"{show['code'].lower()}_ep{ep['number']}_run_times.md"
-            r = subprocess.run([str(cfg.pipeline_python), str(cfg.scripts / "run_report.py"), str(w), str(rt)],
-                               capture_output=True, text=True, cwd=str(cfg.scripts), timeout=120)
+            r = subprocess.run([str(cfg.pipeline_python), str(report), str(w), str(rt)],
+                               capture_output=True, text=True, cwd=self._local_cwd(), timeout=120)
             if r.returncode == 0 and rt.exists():
                 L += ["", "## Time and Claude cost of every step", "", rt.read_text(encoding="utf-8").strip()]
         (out / "run_notes.md").write_text("\n".join(L) + "\n", encoding="utf-8")
@@ -836,37 +4159,114 @@ class Runner:
 
     # ---------- the scene edit (docs/06; the same as run_episode.sh) ----------
     def _fn_scene_edit(self, j):
-        """Copy the inputs into W/scene/ (the automatic edit: manifest_groups.auto.json if kept, else manifest_groups.json),
-        then sceneedit.py over the whole episode, 8 Claude calls at a time. A retry reuses Claude's cached answers."""
-        ctx = j["params"]["ctx"]; W = Path(ctx["W"]); SW = Path(ctx["scene_dir"]); LIB = ctx["library_dir"]
-        SW.mkdir(parents=True, exist_ok=True)
-        for f in ("sentences_dub.json", "sentences_src.json", "lipsync.json"):
-            shutil.copy(W / f, SW / f)
+        """EP69-71 local scene edit: keep the grouping cut, Opus only fixes slow leftover units with ranked B-roll."""
+        ctx = j["params"]["ctx"]; W = Path(ctx["W"]); LIB = ctx["library_dir"]
+        g = W / "manifest_groups.json"
+        keep = W / "manifest_groups.grouping.json"
+        if g.exists() and not keep.exists():
+            shutil.copy(g, keep)
         auto = W / "manifest_groups.auto.json"
-        src = auto if auto.exists() else W / "manifest_groups.json"
-        shutil.copy(src, SW / "manifest_groups.json")
-        tot = ctx.get("scene_until_s") or json.load(open(src))["total_ms"] / 1000     # a test window (e.g. 5 min) or all
-        PL = cfg.scene_dir
-        self._run_cmd(j, ["{py}", str(PL / "sceneedit.py"), str(SW), str(LIB), "0", str(tot), str(SW / "scene_manifest.json"),
-                          "--parallel", str(ctx.get("scene_parallel") or 8)])
+        src_auto = keep if keep.exists() else g
+        if src_auto.exists() and not auto.exists():
+            shutil.copy(src_auto, auto)
+        from . import config as config_mod
+        PL = config_mod.cfg.scene_dir
+        cmd = ["{py}", str(PL / "slowfix_edit.py"), str(W), str(LIB)]
+        until = ctx.get("scene_until_s")
+        env_extra = {}
+        if until:
+            env_extra["SLOWFIX_UNTIL"] = str(until)
+        from . import cloud
+        if not until and cloud.stretch("scene") and cloud.ai_key_allowed():
+            return self._run_scene_visit(j, W, LIB)
+        if env_extra:
+            old = os.environ.get("SLOWFIX_UNTIL")
+            os.environ["SLOWFIX_UNTIL"] = env_extra["SLOWFIX_UNTIL"]
+            try:
+                self._run_cmd(j, cmd, force_local=True)
+            finally:
+                if old is None:
+                    os.environ.pop("SLOWFIX_UNTIL", None)
+                else:
+                    os.environ["SLOWFIX_UNTIL"] = old
+        else:
+            self._run_cmd(j, cmd, force_local=True)
+
+    def _run_scene_visit(self, j, work, library):
+        """Scene edit, apply the cut, fast trim — one CPU after the face map. Scripts travel with the job."""
+        from . import cloud
+        by = self._jobs_by_step(j)
+        se = by.get("scene_edit")
+        # Leftover fast_trim does not need lip nets on this box (IMTS DE 84/89–95).
+        if se and se["status"] not in DONE:
+            need = list(cloud.required_work_files("facemap"))
+        else:
+            need = ["manifest_groups.json"]
+        if not self._wait_for_work_files(j, need):
+            return
+        t0 = time.time()
+        script = cloud.stage_scene(work)
+        named, to_mark = [], []
+        if se and se["status"] not in DONE:
+            named.append(("scene_edit", [str(cfg.pipeline_python), str(script), str(work), str(library)]))
+            to_mark.append(se)
+        use = by.get("use_scene")
+        if use and use["status"] not in DONE:
+            app_root = Path(work) / "_app"
+            named.append(("use_scene", [
+                str(cfg.pipeline_python), "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from dubstudio.pipeline.apply_scene import apply; "
+                "n = apply(sys.argv[2]); "
+                "print(f'the scene edit is the edit list: {n} pieces')",
+                str(app_root), str(work)]))
+            to_mark.append(use)
+        ft = by.get("fast_trim")
+        if ft and ft["status"] not in DONE and (ft["params"] or {}).get("cmd"):
+            named.append(("fast_trim", self._expand(ft["params"]["cmd"])))
+            to_mark.append(ft)
+        if not named:
+            raise RuntimeError("the scene visit has no leftover command")
+        self._send_visit(j, "scene", named, to_mark, t0, "scene edit through fast trim on one rented machine")
 
     @staticmethod
     def use_scene(W):
         """Keep the automatic edit as manifest_groups.auto.json (once) and write the scene edit as manifest_groups.json,
-        its last piece stretched to the end of the dub (run_episode.sh's use_scene, the same Python). -> pieces"""
+        its last piece stretched to the end of the dub. Prefers scene_slowfix (EP69-71) over sceneedit.py."""
         W = str(W)
-        if not os.path.exists(f"{W}/manifest_groups.auto.json"):
-            shutil.copy(f"{W}/manifest_groups.json", f"{W}/manifest_groups.auto.json")
-        a = json.load(open(f"{W}/manifest_groups.auto.json")); s = json.load(open(f"{W}/scene/scene_manifest.json"))
-        s["total_ms"] = a["total_ms"]; L = s["segments"][-1]
-        if L["it_end_ms"] < a["total_ms"] - 1:
-            k = (a["total_ms"] - L["it_start_ms"]) / (L["it_end_ms"] - L["it_start_ms"])
-            L["us_end_ms"] = L["us_start_ms"] + (L["us_end_ms"] - L["us_start_ms"]) * k; L["it_end_ms"] = a["total_ms"]
+        grouping = f"{W}/manifest_groups.grouping.json"
+        auto = f"{W}/manifest_groups.auto.json"
+        if not os.path.exists(auto):
+            src = grouping if os.path.exists(grouping) else f"{W}/manifest_groups.json"
+            shutil.copy(src, auto)
+        slow = f"{W}/scene_slowfix/manifest_slowfix.json"
+        scene = f"{W}/scene/scene_manifest.json"
+        src_scene = slow if os.path.exists(slow) else scene
+        a = json.load(open(f"{W}/manifest_groups.auto.json")); s = json.load(open(src_scene))
+        # Claude may leave a hole or a placeholder with no footage. If matching already had a clip there, use it
+        # (TAB EP11/12: 26–32 s black after a "placeholder" piece). Matching-not-found stays a hole.
+        from . import timeline as tlm
+        s["segments"] = tlm.fill_scene_from_matching(s.get("segments") or [], a.get("segments") or [],
+                                                     a["total_ms"])
+        s["total_ms"] = a["total_ms"]
+        if not s["segments"]:
+            s["segments"] = list(a.get("segments") or [])
+        L = s["segments"][-1]
+        span = L["it_end_ms"] - L["it_start_ms"]
+        # Claude writes seconds to 2 decimals (prompt is {T1:.2f}), so the last piece is often 1–10 ms
+        # short or long of the dub. Stretch a short tail; trim a long one. Same speed either way.
+        if span > 0 and abs(L["it_end_ms"] - a["total_ms"]) > 1:
+            k = (a["total_ms"] - L["it_start_ms"]) / span
+            L["us_end_ms"] = L["us_start_ms"] + (L["us_end_ms"] - L["us_start_ms"]) * k
+            L["it_end_ms"] = a["total_ms"]
         json.dump(s, open(f"{W}/manifest_groups.json", "w"), indent=1, ensure_ascii=False)
         return len(s["segments"])
 
     def _fn_use_scene(self, j):
-        n = self.use_scene(j["params"]["ctx"]["W"])
+        ctx = j["params"]["ctx"]
+        if cloud.stretch("scene") and cloud.ai_key_allowed():
+            return self._run_scene_visit(j, Path(ctx["W"]), ctx.get("library_dir"))
+        n = self.use_scene(ctx["W"])
         with open(j["log_path"], "a", encoding="utf-8") as f:
             f.write(f"{n} pieces\n")
         self._set(j, status="done", progress=1, finished=now(), message=f"the scene edit is the edit list: {n} pieces")
@@ -884,20 +4284,28 @@ class Runner:
     def _fn_scene_sheet(self, j):
         """The scene-edit sheet in the output folder (and the review sheet `check` looks for)."""
         ctx = j["params"]["ctx"]; W = Path(ctx["W"])
-        ep = self.db.one("SELECT number, show_id FROM episodes WHERE id=?", (j["episode_id"],))
-        code = self.db.one("SELECT code FROM shows WHERE id=?", (ep["show_id"],))["code"].upper()
-        PL = cfg.scene_dir; out = ctx["name_scene_sheet"]
-        en = ctx.get("en_srt_burn") or ctx["name_en_srt"]
-        self._run_cmd(j, ["{py}", str(PL / "sceneedit_sheet.py"), str(Path(ctx["scene_dir"]) / "scene_manifest.edl.json"),
-                          str(Path(ctx["library_dir"]) / "broll_library.json"), en, out, f"{code} ep{ep['number']}: scene edit"])
+        ep = self.db.one("SELECT * FROM episodes WHERE id=?", (j["episode_id"],))
+        show = self.db.one("SELECT * FROM shows WHERE id=?", (ep["show_id"],))
+        cmd, out = self._scene_sheet_argv(j, show, ep)
+        slow_xlsx = W / "scene_slowfix" / "scene_edit.xlsx"
+        if slow_xlsx.is_file():
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(slow_xlsx, out)
+            Path(j["log_path"]).parent.mkdir(parents=True, exist_ok=True)
+            with open(j["log_path"], "a", encoding="utf-8") as f:
+                f.write(f"copied {slow_xlsx} -> {out}\n")
+            self._set(j, status="done", progress=1, finished=now(), message=f"scene-edit sheet {out}")
+        else:
+            self._run_cmd(j, cmd)
         cp = W / "config.json"; c = json.load(open(cp)) if cp.exists() else {}
         c["groups_review"] = out                          # `check` looks for the review sheet here
         json.dump(c, open(cp, "w"), indent=1)
 
     def _fn_review_gate(self, j):
-        """Waits until the editor presses Render (timeline.request_render); the editor wrote manifest_groups.json."""
+        """Waits until Render is pressed, or auto-renders a first draft when there is no black gap."""
         work = j["params"]["ctx"]["W"]
         msg = "ready for review: open the editor, check the clips, then press Render"
+        auto_tried = False
         while not self.stop.is_set():
             if j["id"] in self.cancelled:
                 self._set(j, status="cancelled", finished=now(), message="cancelled"); return
@@ -906,18 +4314,77 @@ class Runner:
             if timeline.take_render_request(work):
                 self._set(j, status="done", progress=1, finished=now(), message="the editor pressed Render")
                 return
+            if not auto_tried:
+                auto_tried = True
+                if envfile.flag("DUBSTUDIO_AUTO_GATES", False):
+                    try:
+                        show, ep, _ = self.episode_context(j["episode_id"])
+                        if not (Path(work) / "manifest_groups.json").is_file():
+                            storage.fetch_work_files(show, ep, force=True)
+                        v1 = timeline.build_v1(work)
+                        fill = bool(v1 and timeline.needs_editor_fill(v1))
+                        if v1 and not fill:
+                            timeline.request_render(work, v1.get("version") or 1)
+                            self._set(j, message="no middle gap: first draft render started")
+                            continue
+                        if fill:
+                            self._set(j, status="needs_input",
+                                      message="black gap in the cut: fill it in the editor, then press Render")
+                            self.db.update("episodes", j["episode_id"], status="review",
+                                           queued=None, resume=None, updated=now())
+                            bus.publish("episode_status", j["episode_id"], status="review")
+                            self.start_next()
+                    except Exception:
+                        pass
             cur = self.db.one("SELECT status, message FROM jobs WHERE id=?", (j["id"],))
+            if (cur.get("message") or "").startswith("black gap"):
+                time.sleep(1.0)
+                continue
             if cur["status"] != "needs_input" or cur["message"] != msg:
                 self._set(j, status="needs_input", message=msg)
             time.sleep(1.0)
 
+    def _insert_missing_plan_jobs(self, ep_id, run):
+        """A newer plan (e.g. sentences_dub) can be added to this run without Process from scratch."""
+        show, ep, assets = self.episode_context(ep_id)
+        ctx, plan = pipeline_steps.plan(show, ep, assets)
+        have = {j["step"] for j in self.db.q("SELECT step FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))}
+        added = []
+        for k, s in enumerate(plan):
+            if s["step"] in have:
+                continue
+            self.db.insert("jobs", episode_id=ep_id, run=run, step=s["step"], ord=k, status="waiting",
+                           needs=s["needs"], resource=s["resource"],
+                           params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"], "duration": s["duration"],
+                                   "ai": s.get("ai", False), "ctx": ctx},
+                           log_path=str(Path(ep["work_dir"]) / "logs" / f"run{run}_{k:02d}_{s['step']}.log"),
+                           created=now())
+            added.append(s["step"])
+        if "story_beat" in added:
+            aj = self.db.one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='analyze'",
+                             (ep_id, run))
+            sb = self.db.one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='story_beat'",
+                             (ep_id, run))
+            if aj and aj["status"] in DONE | {"running"}:
+                if sb and sb["status"] == "waiting":
+                    self._set(sb, status="skipped", message="matching already ran on this run")
+            elif aj and aj["status"] in ("waiting", "blocked"):
+                needs = list(aj.get("needs") or [])
+                if "story_beat" not in needs:
+                    self.db.update("jobs", aj["id"], needs=needs + ["story_beat"])
+        return added
+
     def rerun_from(self, ep_id, step):
         """Run `step` and every step after it again (in the latest run), e.g. render after an edit."""
         run = self.latest_run(ep_id)
+        self._insert_missing_plan_jobs(ep_id, run)
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
         by = {j["step"]: j for j in jobs}
         if step not in by:
             raise ValueError(f"this run has no step {step}")
+        self._refresh_params([j["id"] for j in jobs], ep_id)
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
+        by = {j["step"]: j for j in jobs}
         todo = {step}; grew = True
         while grew:
             grew = False
@@ -926,14 +4393,20 @@ class Runner:
                     todo.add(j["step"]); grew = True
         if any(by[s]["status"] in ACTIVE for s in todo):
             raise ValueError("these steps are running now")
+        if todo & {"lipsync", "groups"}:
+            _, ep, _ = self.episode_context(ep_id)
+            drop_stale_edit_files(ep["work_dir"])
         ids = [by[s]["id"] for s in todo]
         self._refresh_params(ids, ep_id)
         for s in todo:
             j = by[s]; self.cancelled.discard(j["id"])
             self._set(j, status="waiting", attempt=(j["attempt"] or 0) + 1, progress=0, finished=None, message="")
-        self.db.update("episodes", ep_id, status="processing", updated=now())
-        bus.publish("episode_status", ep_id, status="processing")
-        self.wake.set()
+        if self._room_for(ep_id):
+            self.db.update("episodes", ep_id, status="processing", queued=None, resume=None, updated=now())
+            bus.publish("episode_status", ep_id, status="processing")
+            self.wake.set()
+        else:
+            self._park(ep_id)
         return sorted(todo, key=lambda s: by[s]["ord"])
 
     @staticmethod

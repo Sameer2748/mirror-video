@@ -16,13 +16,35 @@ export type Job = {
   log_path?: string; check_passed?: boolean; check_lines?: string[];
 };
 export type Episode = {
-  id: number; show_id: number; number: number; status: string; work_dir: string; output_dir: string;
-  updated?: number; progress?: number; assets: Asset[]; jobs: Job[]; run?: number; show: Show;
+  id: number; show_id: number; number: number | string; stored_number?: number; status: string; work_dir: string; output_dir: string;
+  updated?: number; progress?: number; display_status?: string | null;
+  assets: Asset[]; jobs: Job[]; run?: number; show: Show;
   output_existing: string[]; candidates?: Record<string, string[]>; queue_position?: number;
+  batch_id?: number | null; have?: string[]; ready?: boolean;
+  step?: string | null; step_label?: string | null; step_message?: string | null;
+  steps_done?: number; steps?: number;
+  story_beat?: {
+    ok?: boolean; proceed?: boolean; start?: string; middle?: string; end?: string;
+    matching_pct?: number; unmatching_pct?: number; reason?: string;
+    need_other_source?: string | null;
+    overlap_dub_start_ms?: number; overlap_dub_end_ms?: number;
+  } | null;
+};
+export type BatchEpisode = {
+  id: number; show_id: number; number: number | string; status: string; display_status?: string | null; progress?: number | null;
+  queue_position?: number; have?: string[]; ready?: boolean; step?: string | null; step_label?: string | null;
+  step_message?: string | null; steps_done?: number; steps?: number; run?: number | null; batch_id?: number | null; updated?: number;
+};
+export type Batch = {
+  id: number; show_id: number; start_num: number; end_num: number; status: string;
+  created?: number; updated?: number; show?: Show; episodes?: BatchEpisode[];
+  counts?: Record<string, number>;
+  results?: { id: number; number: number; ok: boolean; error?: string; skipped?: string; version?: number }[];
 };
 export type QueueItem = {
-  id: number; number: number; status: string; code: string; name: string; working: boolean;
-  step?: string | null; step_label?: string | null; steps_done: number; steps: number; progress: number; position?: number;
+  id: number; number: number; status: string; display_status?: string | null; code: string; name: string; working: boolean;
+  step?: string | null; step_label?: string | null; step_message?: string | null;
+  steps_done: number; steps: number; progress: number; position?: number;
 };
 export type QueueView = { max_active: number; working: QueueItem[]; waiting: QueueItem[] };
 export type FlaggedRow = {
@@ -49,6 +71,10 @@ export type User = {
   id: number | null; username: string; name?: string; email?: string | null; role: string; active?: number;
   created?: number; last_login?: number; shows?: number;
 };
+/** Render queue + Accounts screens: Manas only (live ADMIN_USERNAME). */
+export function isManas(user?: User | null) {
+  return (user?.username || "").toLowerCase() === "manas";
+}
 export type Upload = {
   id: number; episode_id: number; kind: string; name: string; path: string; key: string; size: number; sent: number;
   status: string; error?: string | null; created?: number; finished?: number;
@@ -68,13 +94,21 @@ async function call<T>(method: string, url: string, body?: any): Promise<T> {
   }
   const r = await fetch(url, init);
   const text = await r.text();
+  const ct = (r.headers.get("content-type") || "").toLowerCase();
   let data: any = null;
-  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (text && (ct.includes("json") || text.startsWith("{") || text.startsWith("["))) {
+    try { data = JSON.parse(text); } catch { data = text; }
+  } else if (text) {
+    data = text;
+  }
   if (r.status === 401 && !url.startsWith("/api/auth/")) signedOut?.();
   if (!r.ok) {
     const d = data && data.detail;
     throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : `${r.status} ${r.statusText}`);
   }
+  // An unknown /api path on an old server falls through to the SPA and returns HTML 200.
+  // Treating that as JSON used to crash the show page (string.map is not a function).
+  if (typeof data === "string") throw new Error(`${r.status} unexpected response`);
   return data as T;
 }
 
@@ -113,6 +147,13 @@ export function useLive(fn: Listener) {
 }
 
 export const reveal = (path: string) => api.post("/api/reveal", { path });
+
+/** Stored keys stay box / strip / dynamic. These are the names shown in the UI. */
+export const SUB_STYLE_LABEL: Record<string, string> = {
+  box: "Transparent style",
+  strip: "White box",
+  dynamic: "White box (follows source caption)",
+};
 
 // ---------------- accounts ----------------
 export type Me = { user: User | null; required: boolean; ttl_seconds?: number };

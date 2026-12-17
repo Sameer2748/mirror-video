@@ -31,12 +31,12 @@ function Queue() {
   if (!q || (!q.working.length && !q.waiting.length)) return null;
   const row = (e: QueueItem, place: string) => (
     <tr key={e.id}>
-      <td style={{ width: 90 }}><span className={`chip ${e.working ? "chip-blue" : "chip-grey"}`}>{place}</span></td>
+      <td style={{ width: 90 }}><span className={`chip ${(e.display_status || (e.working ? "processing" : "queued")) === "processing" ? "chip-blue" : (e.display_status === "failed" ? "chip-red" : "chip-grey")}`}>{e.display_status === "failed" ? "failed" : e.display_status === "waiting" ? "waiting" : place}</span></td>
       <td><b>{e.code} · EP {e.number}</b></td>
       <td style={{ width: 300 }}>
         {e.working ? <>
           <div className="bar"><div className="bar-fill" style={{ width: `${Math.round(e.progress * 100)}%` }} /></div>
-          <div className="muted small-text">{e.step_label || e.step || "starting"} · step {e.steps_done + 1} of {e.steps}</div>
+          <div className="muted small-text">{e.step_label || e.step || "starting"}{e.step_message ? ` — ${e.step_message}` : ""} · {e.steps_done}/{e.steps}</div>
         </> : <span className="muted small-text">waiting for the machine</span>}
       </td>
       <td className="right"><Link className="button small ghost" to={`/episodes/${e.id}`}>Open</Link></td>
