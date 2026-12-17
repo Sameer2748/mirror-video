@@ -547,6 +547,64 @@ def test_pack_limit_fills_idle_when_runpod_queue_is_empty(monkeypatch):
     assert cloud.pack_limit("other") == 3
 
 
+def test_yield_does_not_park_ghost_match_ticket(tmp_path, monkeypatch):
+    """Ghost 'waiting for a machine' is already sent. Parking it to queued hid it from rearm."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 15, "running": 21}, "jobs": {"inQueue": 0}})
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    ghost = _ep(db, sid, tmp_path, 19)
+    _job(db, ghost, "analyze", "running", message="match: waiting for a free machine")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._farm_in_flight(r._jobs_for_run(ghost)) is False
+    r._yield_unsent_visits()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (ghost,))["status"] == "processing"
+
+
+def test_tick_fills_idle_from_queued_ghost_match(tmp_path, monkeypatch):
+    """Live: analyze ghost + episode queued, 15 idle, 0 IN_QUEUE, Working was only 3 lips."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 15, "running": 21}, "jobs": {"inQueue": 0}})
+    monkeypatch.setattr(cloud, "factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr(cloud, "stretch", lambda name: False)
+    monkeypatch.setattr(cloud, "chain_wanted", lambda: False)
+    monkeypatch.setattr(cloud, "allow_cpu_send", lambda *a, **k: True)
+    monkeypatch.setattr(cloud, "cancel", lambda *a, **k: None)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running", message="0 of 8 pieces: 8 on a machine")
+    ghosts = []
+    for n in range(19, 22):
+        eid = _ep(db, sid, tmp_path, n, "queued")
+        db.update("episodes", eid, queued=float(n), resume=1)
+        ghosts.append(_job(db, eid, "analyze", "running",
+                           message="match: waiting for a free machine"))
+    waiter = _ep(db, sid, tmp_path, 42, "queued")
+    db.update("episodes", waiter, queued=42.0, resume=1)
+    wait_job = _job(db, waiter, "mksrt_dub", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r._tick()
+    ghost_st = [db.one("SELECT status, message FROM jobs WHERE id=?", (jid,)) for jid in ghosts]
+    assert all(row["status"] == "running" for row in ghost_st), ghost_st
+    assert all("waiting for a free machine" not in (row["message"] or "") for row in ghost_st), ghost_st
+    assert db.one("SELECT status FROM jobs WHERE id=?", (wait_job,))["status"] == "running"
+    for jid in ghosts:
+        ep = db.one("SELECT episode_id FROM jobs WHERE id=?", (jid,))["episode_id"]
+        assert db.one("SELECT status FROM episodes WHERE id=?", (ep,))["status"] == "processing"
+    assert db.one("SELECT status FROM episodes WHERE id=?", (waiter,))["status"] == "processing"
+
+
 def test_tick_sends_queued_whisper_onto_idle_cpus_same_tick(tmp_path, monkeypatch):
     """Live: 15 idle, 0 RunPod queued, 343 website waiters, Working was only 3 lips."""
     _split(monkeypatch)

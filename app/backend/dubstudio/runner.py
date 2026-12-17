@@ -525,10 +525,23 @@ class Runner:
             return False
         return True
 
+    def _farm_job_running(self, jobs):
+        """True when a farm visit row is still running, including a ghost RunPod ticket.
+
+        Ghosts are excluded from occupancy so they do not fill max_active, but they must
+        not be parked to queued — rearm only looks at processing episodes."""
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            if cloud.farm_lane(j.get("step"), j.get("resource")):
+                return True
+        return False
+
     def _should_park_unsent(self, jobs):
         """Empty farm chips must not sit in Working. Website-only visits may keep processing."""
         from . import cloud
-        if self._person_gate_kind(jobs) or self._farm_in_flight(jobs):
+        if self._person_gate_kind(jobs) or self._farm_in_flight(jobs) or self._farm_job_running(jobs):
             return False
         nxt = self._next_startable(jobs)
         if nxt and nxt.get("step") in cloud.WEBSITE_ONLY:
@@ -543,23 +556,25 @@ class Runner:
         return not jobs
 
     def _rearm_ghost_waits(self):
-        """RunPod idle + 0 IN_QUEUE: the chip is lying. Drop the dead ticket and send again."""
+        """RunPod idle + 0 IN_QUEUE: the chip is lying. Drop the dead ticket and send again.
+
+        Must include queued episodes. Yield used to park ghosts to queued while the job
+        stayed running, so a processing-only scan never saw them and idle boxes sat empty."""
         from . import cloud
-        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
-            for j in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],)):
-                kind = cloud.kind_for(j.get("step"))
-                if not cloud.ghost_wait_for_machine(j.get("message"), kind):
-                    continue
-                watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
-                for jid in watch.get("ids") or []:
-                    try:
-                        cloud.cancel(jid, kind=watch.get("kind") or kind)
-                    except Exception:
-                        pass
-                prm = dict(j.get("params") or {})
-                prm.pop("cloud_watch", None)
-                self.db.update("jobs", j["id"], params=prm)
-                self._set(j, status="waiting", progress=0, message="idle boxes are free; sending again")
+        for j in self.db.q("SELECT * FROM jobs WHERE status='running'"):
+            kind = cloud.kind_for(j.get("step"))
+            if not cloud.ghost_wait_for_machine(j.get("message"), kind):
+                continue
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            for jid in watch.get("ids") or []:
+                try:
+                    cloud.cancel(jid, kind=watch.get("kind") or kind)
+                except Exception:
+                    pass
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(j, status="waiting", progress=0, message="idle boxes are free; sending again")
 
     def _yield_unsent_visits(self):
         """Park processing episodes with no in-flight farm visit so they do not fill max_active empty."""
