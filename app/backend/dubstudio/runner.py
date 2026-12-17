@@ -514,7 +514,8 @@ class Runner:
         step = nxt.get("step")
         if step in cloud.WEBSITE_ONLY:
             return True
-        if step == "lip_gpu" and self._lip_budget_full():
+        from . import episode_cpu
+        if step == "lip_gpu" and self._lip_budget_full() and not episode_cpu.one_cpu_on():
             return False
         lane = cloud.farm_lane(step, nxt.get("resource"))
         if lane and not self._lane_has_room(lane):
@@ -543,6 +544,9 @@ class Runner:
     def _should_park_unsent(self, jobs):
         """Empty farm chips must not sit in Working. Website-only visits may keep processing."""
         from . import cloud
+        from . import episode_cpu
+        if episode_cpu.one_cpu_on():
+            return False
         if self._person_gate_kind(jobs) or self._farm_in_flight(jobs) or self._farm_job_running(jobs):
             return False
         nxt = self._next_startable(jobs)
@@ -821,9 +825,7 @@ class Runner:
                 return
             from . import episode_cpu
             hold_the_line = episode_cpu.one_cpu_on()
-            if self._lip_budget_full() and self._lip_only_episode(nxt["id"]):
-                if hold_the_line:
-                    return
+            if self._lip_budget_full() and self._lip_only_episode(nxt["id"]) and not hold_the_line:
                 skipped.add(nxt["id"])
                 continue
             if not self._visit_admit_ok(nxt["id"], packing):
@@ -1417,6 +1419,9 @@ class Runner:
         # Admit from the website line BEFORE send so idle RunPod boxes get /run this tick.
         # Send-then-admit left Whisper queued while health showed 15 idle and 0 IN_QUEUE.
         self.start_next()
+        # Admit first, then pack. Kick used to run before start_next, so a full
+        # idle pool never saw the episodes that had just left the queue.
+        self._kick_one_cpu()
         queued = {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='queued'")}
         # Skip Review leftovers. Failed/needs_input still have real work this tick.
         processing = [r["id"] for r in self.db.q(
