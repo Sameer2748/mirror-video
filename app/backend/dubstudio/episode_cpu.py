@@ -271,8 +271,8 @@ def _tail(runner, j, by, work, show, ep):
 def finished_names(order, covered, status_text):
     """Steps the CPU has already passed, from the status line it uploads."""
     cur = (status_text or "").strip()
-    if cur.startswith("STEP "):
-        cur = cur[5:].strip()
+    if cur.startswith("STEP ") or cur.startswith("FAIL "):
+        cur = cur.split(" ", 1)[1].strip()
     if cur not in order:
         return []
     before = order[:order.index(cur)]

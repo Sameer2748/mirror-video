@@ -77,6 +77,7 @@ def test_finished_names_are_the_steps_before_the_status_line():
     assert finished_names(order, covered, "STEP wait_story_beat") == ["mksrt_dub", "mksrt_src"]
     assert finished_names(order, covered, "STEP analyze") == ["mksrt_dub", "mksrt_src"]
     assert finished_names(order, covered, "STEP wait_facemap") == ["mksrt_dub", "mksrt_src", "analyze"]
+    assert finished_names(order, covered, "FAIL analyze") == ["mksrt_dub", "mksrt_src"]
     assert finished_names(order, covered, "") == []
 
 

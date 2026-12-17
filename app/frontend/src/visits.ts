@@ -41,7 +41,30 @@ function reviewHold(j: Job) {
   return msg === "STEP wait_review" || msg.startsWith("ready for review");
 }
 
+const CPU_MARK = /^(STEP|FAIL) (\S+)/;
+
+/** The one-CPU job stores its real step on the anchor row: "STEP lip_gpu" or "FAIL qc". */
+export function cpuMarker(jobs: Job[]) {
+  for (const j of jobs) {
+    const m = (j.message || "").match(CPU_MARK);
+    if (m) return { fail: m[1] === "FAIL", step: m[2] };
+  }
+  return null;
+}
+
+function withCpuStep(j: Job, marker: { fail: boolean; step: string } | null): Job {
+  if (!marker) return j;
+  if (j.step === marker.step && j.status !== "done" && j.status !== "skipped") {
+    return { ...j, status: marker.fail || j.status === "failed" ? "failed" : "running" };
+  }
+  const own = (j.message || "").match(CPU_MARK);
+  if (own && own[2] !== j.step) return { ...j, status: "done" };
+  return j;
+}
+
 export function groupJobs(jobs: Job[]): { groups: VisitGroup[]; rest: Job[] } {
+  const marker = cpuMarker(jobs);
+  jobs = jobs.map((j) => withCpuStep(j, marker));
   const byStep = new Map<string, Job>();
   for (const j of jobs) {
     const prev = byStep.get(j.step);
