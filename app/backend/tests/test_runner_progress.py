@@ -274,6 +274,26 @@ def test_retrying_transitions_rebuilds_the_video_first(tmp_path):
     assert names[names.index("subs_en") - 1] == "point_translation"
 
 
+def test_skip_bookends_omits_opening_from_the_render_tail(tmp_path, monkeypatch):
+    """Owner: no source opening/ending on the finished video. Bookends used to fail the
+    whole tail looking for the English sentences SRT."""
+    monkeypatch.setenv("DUBSTUDIO_SKIP_BOOKENDS", "1")
+    from dubstudio import cloud
+    from dubstudio.runner import Runner
+    r = Runner.__new__(Runner)
+    by = {s: {"id": i, "step": s, "status": "waiting", "params": {"cmd": ["{py}", s]}}
+          for i, s in enumerate(cloud.CHAIN)}
+    named, marked = r._tail_commands({"id": 1, "step": "render"}, by, tmp_path)
+    names = [n for n, _ in named]
+    assert "render" in names
+    assert "verify" in names
+    assert "bookends" not in names
+    assert "transitions" in names
+    assert names[names.index("transitions") - 1] == "clean_master"
+    (tmp_path / "video_groups_nosubs.mp4").write_bytes(b"v")
+    assert r._tail_from("transitions", tmp_path) == "render"
+
+
 def test_skip_en_subs_omits_the_english_burn_from_the_render_tail(tmp_path, monkeypatch):
     monkeypatch.setenv("DUBSTUDIO_SKIP_EN_SUBS", "1")
     from dubstudio import cloud

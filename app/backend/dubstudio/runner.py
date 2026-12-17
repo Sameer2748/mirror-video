@@ -1402,6 +1402,11 @@ class Runner:
             run = self.latest_run(eid)
             jobs = self.db.q(
                 "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
+            by = {row["step"]: row for row in jobs}
+            self._skip_en_subs_job(by)
+            self._skip_bookends_job(by)
+            jobs = self.db.q(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
             if any(row["status"] == "running" for row in jobs):
                 continue
             if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids")
@@ -1888,6 +1893,8 @@ class Runner:
         if watch:
             return j["step"] in (watch.get("covered") or [])
         by = self._jobs_by_step(j)
+        self._skip_en_subs_job(by)
+        self._skip_bookends_job(by)
         ingest = by.get("ingest")
         if ingest and ingest["status"] not in DONE:
             return False
@@ -1910,7 +1917,9 @@ class Runner:
 
     def _start_episode_cpu(self, j, named, covered, order):
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))
-        self._skip_en_subs_job({row["step"]: row for row in jobs})
+        by = {row["step"]: row for row in jobs}
+        self._skip_en_subs_job(by)
+        self._skip_bookends_job(by)
         self._set(j, status="running", started=now(), message="packing this episode onto one CPU")
         self._send_visit(j, "episode_cpu", named, [j], time.time(),
                          "this episode on one CPU", timeout=4 * 3600)
@@ -3297,6 +3306,17 @@ class Runner:
             if fresh:
                 by["subs_en"] = fresh
 
+    def _skip_bookends_job(self, by):
+        if not envfile.skip_bookends():
+            return
+        sj = by.get("bookends")
+        if sj and sj["status"] not in DONE:
+            self._set(sj, status="skipped", progress=1, finished=now(),
+                      message="opening/ending skipped")
+            fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
+            if fresh:
+                by["bookends"] = fresh
+
     @staticmethod
     def _tail_from(step, work):
         """Where a render-tail retry has to start.
@@ -3310,7 +3330,7 @@ class Runner:
         if step in ("bookends", "trans_plan", "transitions", "subs_dub", "subs_en") and not (work / "video_groups_nosubs.mp4").is_file():
             return "render"
         if step in ("trans_plan", "transitions", "subs_dub", "subs_en") and not (work / "clean_noglow.mp4").is_file():
-            return "bookends"
+            return "render" if envfile.skip_bookends() else "bookends"
         return step
 
     def _tail_commands(self, j, by, work):
@@ -3327,6 +3347,8 @@ class Runner:
                 continue
             cmd = (sj["params"] or {}).get("cmd")
             if not cmd:
+                continue
+            if step == "bookends" and envfile.skip_bookends():
                 continue
             if step == "transitions":
                 named.append(("clean_master", self._clean_master_cmd()))

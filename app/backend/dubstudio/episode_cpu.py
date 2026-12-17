@@ -309,6 +309,8 @@ def commands(runner, j):
         if step == "translate":
             # Already packed before wait_review, or it needs dynsrt and rides the tail.
             continue
+        if step == "bookends" and envfile.skip_bookends():
+            continue
         if step == "subs_en" and envfile.skip_en_subs():
             continue
         packed = runner._expand(cmd)
