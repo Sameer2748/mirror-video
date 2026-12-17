@@ -445,15 +445,14 @@ class Runner:
         return (n or {}).get("n", 0) + 1
 
     def _episode_lane(self, ep_id):
-        """other / render / gpu from the live step. None if this row is only a person gate or publish.
-
-        Must follow pipeline order. A queued sheet run still has waiting lip/facemap/render
-        rows; picking those first parked Odyssey behind a full GPU cap.
-        """
+        """other / render / gpu from the next startable visit. None = website / gate / publish."""
         jobs = self._jobs_for_run(ep_id)
         if self._person_gate_kind(jobs):
             return None
         from . import cloud
+        nxt = self._next_startable(jobs)
+        if nxt:
+            return cloud.farm_lane(nxt.get("step"), nxt.get("resource"))
         from .visits import live_for_jobs
         live = live_for_jobs(jobs)
         step = live.get("step")
@@ -461,6 +460,70 @@ class Runner:
             return None
         resource = next((j.get("resource") for j in jobs if j.get("step") == step), None)
         return cloud.farm_lane(step, resource)
+
+    def _visit_in_flight(self, jobs):
+        """True when a visit is packing, on a box, or already has a RunPod ticket."""
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            msg = j.get("message") or ""
+            if cloud.waiting_on_rented_cpu(msg):
+                return True
+            if (cloud.holds_cpu_machine(j.get("step")) or j.get("step") == "facemap"
+                    or j.get("resource") == "gpu"):
+                return True
+            if msg in ("starting", "packing files") or "sending the files" in msg:
+                return True
+            if j.get("step") in cloud.WEBSITE_ONLY:
+                return True
+        return False
+
+    def _packing_now(self):
+        from . import cloud
+        rows = self.db.q("SELECT step, status, message FROM jobs WHERE status='running'")
+        return cloud.packing_now(rows)
+
+    def _visit_admit_ok(self, ep_id, packing):
+        """Admit only a visit we can pack this tick. Unsent processing must not fill the farm."""
+        from . import cloud
+        jobs = self._jobs_for_run(ep_id)
+        nxt = self._next_startable(jobs)
+        if not nxt:
+            return True
+        step = nxt.get("step")
+        if step in cloud.WEBSITE_ONLY:
+            return True
+        if step == "lip_gpu" and self._lip_budget_full():
+            return False
+        lane = cloud.farm_lane(step, nxt.get("resource"))
+        if lane and not self._lane_has_room(lane):
+            return False
+        pk = cloud.pack_kind(step)
+        if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+            return False
+        if cloud.holds_cpu_machine(step) and cloud.factory_queue_full(cloud.kind_for(step)):
+            return False
+        return True
+
+    def _yield_unsent_visits(self):
+        """Park processing episodes with no in-flight visit so they do not fill max_active empty."""
+        from . import cloud
+        extra = []
+        for row in self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id"):
+            jobs = self._jobs_for_run(row["id"])
+            if self._person_gate_kind(jobs) or self._visit_in_flight(jobs):
+                continue
+            nxt = self._next_startable(jobs)
+            if not nxt or nxt.get("step") in cloud.WEBSITE_ONLY:
+                continue
+            extra.append(row)
+        if not extra:
+            return
+        ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
+        front = (ahead["q"] - len(extra) * 0.001) if ahead and ahead.get("q") is not None else now()
+        for i, r in enumerate(extra):
+            self._park(r["id"], queued_at=front + i * 0.001)
 
     def _lane_cap(self, lane):
         from . import cloud
@@ -641,11 +704,13 @@ class Runner:
         episodes in one tick blocked fetch on every Processing row (HIH 4-34, 0 running).
         Resume-into-processing is cheap and may fill several slots."""
         from . import spend_gate
+        from . import cloud
         if spend_gate.held():
             return
         skipped = set()
         new_runs = 0
         max_new = max(1, envfile.number("DUBSTUDIO_CREATE_RUNS_PER_TICK", 1))
+        packing = self._packing_now()
         while True:
             nxt = self._next_queued(skipped)
             if not nxt:
@@ -653,14 +718,21 @@ class Runner:
             if self._lip_budget_full() and self._lip_only_episode(nxt["id"]):
                 skipped.add(nxt["id"])
                 continue
-            lane = self._episode_lane(nxt["id"]) or "other"
-            if not self._lane_has_room(lane):
+            if not self._visit_admit_ok(nxt["id"], packing):
+                skipped.add(nxt["id"])
+                continue
+            lane = self._episode_lane(nxt["id"])
+            if lane and not self._lane_has_room(lane):
                 skipped.add(nxt["id"])
                 continue
             # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
             if self.latest_run(nxt["id"]) and (nxt.get("resume") or self._run_still_open(nxt["id"])):
                 self.db.update("episodes", nxt["id"], status="processing", queued=None, resume=None, updated=now())
                 bus.publish("episode_status", nxt["id"], status="processing")
+                sj = self._next_startable(self._jobs_for_run(nxt["id"]))
+                pk = cloud.pack_kind((sj or {}).get("step"))
+                if pk:
+                    packing[pk] = packing.get(pk, 0) + 1
                 self.wake.set()
                 continue
             if new_runs >= max_new:
@@ -673,6 +745,10 @@ class Runner:
                     pass
                 self.create_run(nxt["id"])
                 self.db.update("episodes", nxt["id"], queued=None, resume=None)
+                sj = self._next_startable(self._jobs_for_run(nxt["id"]))
+                pk = cloud.pack_kind((sj or {}).get("step"))
+                if pk:
+                    packing[pk] = packing.get(pk, 0) + 1
                 new_runs += 1
             except Exception as ex:
                 self.db.update("episodes", nxt["id"], status="failed", queued=None, resume=None, note=str(ex)[:200])
@@ -1147,6 +1223,7 @@ class Runner:
                 f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
+            self._yield_unsent_visits()
             self.start_next()
             self._episode_status()
             return
@@ -1301,7 +1378,9 @@ class Runner:
             with self.lock:
                 self._job_threads[j["id"]] = th
             th.start()
-        # After starting work already in flight: open at most one new from-scratch run.
+        # After starting work already in flight: park empty processing visits, then
+        # admit only as many as this tick can pack.
+        self._yield_unsent_visits()
         self.start_next()
         self._episode_status()
 

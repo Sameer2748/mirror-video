@@ -68,7 +68,7 @@ def test_farm_lane_names(monkeypatch):
 
 
 def test_empty_other_slots_fill_from_queued_sheet(tmp_path, monkeypatch):
-    """14-of-20 with 4 queued sheet (resume) must start all 4 in one start_next."""
+    """14-of-20 with queued sheet (resume) admits only this tick's pack budget (3)."""
     _split(monkeypatch)
     monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
         "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 1,
@@ -87,8 +87,8 @@ def test_empty_other_slots_fill_from_queued_sheet(tmp_path, monkeypatch):
     r = _runner(db, monkeypatch)
     r._enforce_cap = lambda: None
     r.start_next()
-    for eid in queued:
-        assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
+    got = [db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] for eid in queued]
+    assert got == ["processing", "processing", "processing", "queued"]
 
 
 def test_renders_do_not_block_queued_sheet_on_the_other_pool(tmp_path, monkeypatch):
@@ -370,3 +370,81 @@ def test_sheet_chip_blocked_on_lip_is_lip_only(tmp_path, monkeypatch):
     assert db.one("SELECT status FROM episodes WHERE id=?", (stuck,))["status"] == "queued"
     r.start_next()
     assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
+def test_start_next_admits_only_pack_limit_unsent_visits(tmp_path, monkeypatch):
+    """Unsent processing must not fill max_active; only this tick's pack budget starts."""
+    _split(monkeypatch)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    queued = []
+    for n in range(8):
+        eid = _ep(db, sid, tmp_path, n, "queued")
+        db.update("episodes", eid, queued=float(n), resume=1)
+        _job(db, eid, "mksrt_dub", "waiting")
+        queued.append(eid)
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r.start_next()
+    got = [db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] for eid in queued]
+    assert got.count("processing") == 3
+    assert got.count("queued") == 5
+
+
+def test_yield_parks_unsent_farm_visits_not_website_or_on_box(tmp_path, monkeypatch):
+    _split(monkeypatch)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 1,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    unsent = _ep(db, sid, tmp_path, 1)
+    _job(db, unsent, "mksrt_dub", "waiting")
+    on_box = _ep(db, sid, tmp_path, 2)
+    _job(db, on_box, "mksrt_dub", "running", message="this step: on a machine")
+    pub = _ep(db, sid, tmp_path, 3)
+    _job(db, pub, "publish", "waiting", resource="none")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r._yield_unsent_visits()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (unsent,))["status"] == "queued"
+    assert db.one("SELECT resume FROM episodes WHERE id=?", (unsent,))["resume"] == 1
+    assert db.one("SELECT status FROM episodes WHERE id=?", (on_box,))["status"] == "processing"
+    assert db.one("SELECT status FROM episodes WHERE id=?", (pub,))["status"] == "processing"
+
+
+def test_tick_parks_unsent_then_admits_pack_budget(tmp_path, monkeypatch):
+    """20 Working chips waiting for a box used to fill the cap; tick must park extras then pack 3."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr(cloud, "stretch", lambda name: False)
+    monkeypatch.setattr(cloud, "chain_wanted", lambda: False)
+    monkeypatch.setattr(cloud, "allow_cpu_send", lambda *a, **k: True)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    waiting_eps = []
+    waiting_jobs = []
+    for n in range(8):
+        eid = _ep(db, sid, tmp_path, n)
+        waiting_eps.append(eid)
+        waiting_jobs.append(_job(db, eid, "mksrt_dub", "waiting"))
+    extra_q = _ep(db, sid, tmp_path, 99, "queued")
+    db.update("episodes", extra_q, queued=1.0, resume=1)
+    _job(db, extra_q, "sheet", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r._tick()
+    running = sum(1 for jid in waiting_jobs
+                  if db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] == "running")
+    assert running == 3
+    processing = sum(1 for eid in waiting_eps
+                     if db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing")
+    assert processing == 3
+    assert db.one("SELECT status FROM episodes WHERE id=?", (extra_q,))["status"] == "queued"
