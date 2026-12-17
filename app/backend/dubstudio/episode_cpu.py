@@ -306,7 +306,12 @@ def commands(runner, j):
         if step == "translate":
             # Already packed before wait_review, or it needs dynsrt and rides the tail.
             continue
-        add(step, runner._expand(cmd))
+        if step == "subs_en" and envfile.skip_en_subs():
+            continue
+        packed = runner._expand(cmd)
+        if envfile.skip_en_subs() and step in ("qc", "check"):
+            packed = runner._cmd_without_en_subs(step, packed)
+        add(step, packed)
     return named, covered, order
 
 

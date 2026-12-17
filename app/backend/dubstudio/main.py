@@ -1621,6 +1621,32 @@ def restore_previous_run(eid: int):
     return {**_episode_full(eid), **out}
 
 
+@app.post("/api/episodes/{eid}/complete-from-cloud")
+def complete_from_cloud(eid: int):
+    """Mark this episode done when the masters are already in R2 (a Mac run uploaded them)."""
+    ep = _get("episodes", eid)
+    show = _get("shows", ep["show_id"])
+    names = presets.names(show["code"], ep["number"], show.get("profile") or {})
+    need = [("clean", names["clean"]), ("dub_subs", names["dub_subs"])]
+    if not envfile.skip_en_subs():
+        need.append(("en_subs", names["en_subs"]))
+    missing = [name for _, name in need if not storage.head(storage.out_key(show, ep, name))]
+    if missing:
+        raise HTTPException(409, "not in the cloud: " + ", ".join(missing))
+    files = deliver.deliverables(show, ep, None)
+    storage.record_existing_cloud_files(db(), show, ep, files)
+    run = runner().latest_run(eid)
+    if run:
+        for j in db().q(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? AND status NOT IN ('done','skipped')",
+                (eid, run)):
+            runner()._set(j, status="skipped", progress=1, finished=now(),
+                          message="closed: masters already in the cloud")
+    db().update("episodes", eid, status="done", queued=None, resume=None, updated=now())
+    bus.publish("episode_status", eid, status="done")
+    return _episode_full(eid)
+
+
 @app.post("/api/episodes/{eid}/cancel")
 def cancel_episode(eid: int):
     ep = _get("episodes", eid)

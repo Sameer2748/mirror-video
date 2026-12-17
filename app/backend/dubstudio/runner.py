@@ -290,6 +290,12 @@ class Runner:
                                log_path=str(Path(ep["work_dir"]) / "logs" / f"run{run}_{k:02d}_{s['step']}.log"),
                                created=now())
             self.db.update("episodes", ep_id, status="processing", queued=None, resume=None, updated=now())
+        if envfile.skip_en_subs():
+            row = self.db.one("SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='subs_en'",
+                              (ep_id, run))
+            if row:
+                self._set(row, status="skipped", progress=1, finished=now(),
+                          message="English subtitle video skipped")
         bus.publish("run_created", ep_id, run=run, steps=len(plan))
         self.wake.set()
         return run
@@ -957,7 +963,8 @@ class Runner:
         from .storage import latest_uploads, uploads_of
         latest = {u["kind"]: u for u in latest_uploads(uploads_of(self.db, ep_id) or [])}
         times = []
-        for kind in ("clean", "dub_subs", "en_subs"):
+        kinds = ("clean", "dub_subs") if envfile.skip_en_subs() else ("clean", "dub_subs", "en_subs")
+        for kind in kinds:
             u = latest.get(kind)
             if not u:
                 return False
@@ -1896,6 +1903,8 @@ class Runner:
         return True
 
     def _start_episode_cpu(self, j, named, covered, order):
+        jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))
+        self._skip_en_subs_job({row["step"]: row for row in jobs})
         self._set(j, status="running", started=now(), message="packing this episode onto one CPU")
         self._send_visit(j, "episode_cpu", named, [j], time.time(),
                          "this episode on one CPU", timeout=4 * 3600)
@@ -3183,13 +3192,13 @@ class Runner:
             mark.append(sj)
         qj = by.get("qc")
         if cloud.ai_key_allowed() and qj and qj["status"] not in DONE and (qj["params"] or {}).get("cmd"):
-            named.append(("qc", self._expand(qj["params"]["cmd"])))
+            named.append(("qc", self._cmd_without_en_subs("qc", self._expand(qj["params"]["cmd"]))))
             mark.append(qj)
         cj = by.get("check")
         if cj and cj["status"] not in DONE and (cj["params"] or {}).get("cmd"):
             if not cloud.ai_key_allowed() or not qj or qj["status"] in DONE or qj in mark:
                 named.append(("point_translation", self._expand(self._point_translation_cmd())))
-                named.append(("check", self._expand(cj["params"]["cmd"])))
+                named.append(("check", self._cmd_without_en_subs("check", self._expand(cj["params"]["cmd"]))))
                 mark.append(cj)
         return named, mark
 
@@ -3257,6 +3266,32 @@ class Runner:
                 "{WORK}/config.json", "{WORK}"]
 
     @staticmethod
+    def _cmd_without_en_subs(step, cmd):
+        """Drop the English-subtitle master from an already-planned qc/check command."""
+        if not envfile.skip_en_subs() or not cmd:
+            return list(cmd)
+        out = [c for c in cmd if not (isinstance(c, str) and c.endswith("_final_en_subs.mp4"))]
+        if step == "check":
+            if "--expect-subs" in out:
+                i = out.index("--expect-subs")
+                if i + 1 < len(out):
+                    out[i + 1] = "1"
+            else:
+                out += ["--expect-subs", "1"]
+        return out
+
+    def _skip_en_subs_job(self, by):
+        if not envfile.skip_en_subs():
+            return
+        sj = by.get("subs_en")
+        if sj and sj["status"] not in DONE:
+            self._set(sj, status="skipped", progress=1, finished=now(),
+                      message="English subtitle video skipped")
+            fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
+            if fresh:
+                by["subs_en"] = fresh
+
+    @staticmethod
     def _tail_from(step, work):
         """Where a render-tail retry has to start.
 
@@ -3292,8 +3327,13 @@ class Runner:
             # English burn needs the Google SRT on /out. Translate often wrote it; a retry after a
             # failed unpack does not, so find and copy it before subs_en opens the path.
             if step == "subs_en":
+                if envfile.skip_en_subs():
+                    continue
                 named.append(("point_translation", self._expand(self._point_translation_cmd())))
-            named.append((step, self._expand(cmd)))
+            packed = self._expand(cmd)
+            if envfile.skip_en_subs():
+                packed = self._cmd_without_en_subs(step, packed)
+            named.append((step, packed))
             to_mark.append(sj)
         # The automatic cut (no B-roll, fast lines still fast) is rendered first, then the scene edit
         # overwrites video_out so verify still checks the finished picture.
@@ -3349,6 +3389,7 @@ class Runner:
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord",
                          (j["episode_id"], j["run"]))
         by = {x["step"]: x for x in jobs}
+        self._skip_en_subs_job(by)
 
         work = (j["params"] or {}).get("ctx", {}).get("W") or ep["work_dir"]
         if not Path(work, "config.json").exists() or not Path(work, "manifest_groups.json").exists():
