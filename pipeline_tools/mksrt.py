@@ -44,6 +44,24 @@ def media_length(path):
     return float(r.stdout.strip())
 
 
+def media_has_audio(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                        "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return bool((r.stdout or "").strip())
+
+
+def refuse_empty_transcript(words, media):
+    """Whisper on a picture-only mp4 used to write a 0-row SRT and exit 0 (KOTU Black / BTR DE 18)."""
+    if words:
+        return
+    why = "no audio stream" if not media_has_audio(media) else "Whisper heard 0 words"
+    raise SystemExit(
+        f"mksrt: {why} in {os.path.basename(media)}; cannot make an SRT. "
+        "Upload a source video that includes the English soundtrack."
+    )
+
+
 def heard_words(a):
     """[(start, end, word)] for the whole media."""
     a.lang = str(a.lang or "en").strip().lower().replace("_", "-").split("-")[0] or "en"
@@ -310,6 +328,7 @@ def main():
     words = heard_words(a)
     words, gone = drop_hallucinations(words)
     if gone: print(f"dropped Whisper's invented credit line: {' '.join(gone)}")
+    refuse_empty_transcript(words, a.media)
     if a.script:
         import srtclean as P
         words, redone = listen_again(a, words, P.fix_script_spacing(P.extract_script_words(a.script, list(P.STAGE_TAG_RE_DEFAULT))))

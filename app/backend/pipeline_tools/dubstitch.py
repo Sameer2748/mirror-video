@@ -476,6 +476,11 @@ def cmd_words(a):
     sents = resegment_to_sentences(parse_srt(srt))
     two = [(c.index, c.text[:80]) for c in sents if re.search(r'[.!?…]["»«“”’›‹\']*\s+(?![a-zß\u00e0-\u00ff\u0101-\u017f])\S', c.text)]
     print(f"sentence check: {len(sents)} rows; rows that still hold two sentences: {two or 'none'}")
+    if not sents:
+        raise SystemExit(
+            f"{a.side} SRT has 0 sentences ({srt}); cannot time words from audio. "
+            "If this is the source side, the video likely has no English audio track."
+        )
     if a.first: sents = sents[:a.first]
     t_to = a.until or (sents[-1].end_ms / 1000 + 5.0)
     t_to = min(t_to, probe_duration_ms(media) / 1000)

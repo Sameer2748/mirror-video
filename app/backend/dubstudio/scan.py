@@ -169,6 +169,8 @@ def check_asset(kind, path, url=None):
             probs.append(f"{kind}: ffprobe could not read it")
         if kind == "src_video" and not pr.get("video"):
             probs.append("src_video: no video stream")
+        if kind == "src_video" and not pr.get("audio"):
+            probs.append("src_video: no audio stream (English matching needs the source soundtrack)")
         if kind == "dub_audio" and not pr.get("audio"):
             probs.append("dub_audio: no audio stream")
     elif kind.endswith("_srt"):
