@@ -340,6 +340,8 @@ class Runner:
         When DUBSTUDIO_FILL_CPUS is on, the cap is at least cpu_slots so queued episodes
         start instead of 20 boxes sitting idle (P8). Tests leave the flag off."""
         n = max(1, envfile.number("MAX_ACTIVE_EPISODES", 1))
+        if envfile.flag("DUBSTUDIO_ONE_CPU", False):
+            return max(n, 52)
         if not envfile.flag("DUBSTUDIO_FILL_CPUS", False):
             return n
         slots = int(getattr(cfg, "cpu_slots", 0) or 0)
@@ -760,7 +762,14 @@ class Runner:
         return bool(nxt) and nxt.get("step") == "lip_gpu"
 
     def _yield_lip_waiters(self):
-        """Park extra lip-only Working episodes so idle CPUs can take sheet/match from the line."""
+        """Park extra lip-only Working episodes so idle CPUs can take sheet/match from the line.
+
+        One-CPU mode does not do this. Skipping the lip episodes let a later show
+        (WOBMESP) take the slot while Odyssey stills was first in line.
+        """
+        from . import episode_cpu
+        if episode_cpu.one_cpu_on():
+            return
         budget = cloud.lip_episode_budget(getattr(cfg, "cpu_slots", 8))
         lip_running = int((self.db.one(
             "SELECT COUNT(*) AS n FROM jobs WHERE status='running' AND step='lip_gpu'") or {}).get("n") or 0)
@@ -810,14 +819,22 @@ class Runner:
             nxt = self._next_queued(skipped)
             if not nxt:
                 return
+            from . import episode_cpu
+            hold_the_line = episode_cpu.one_cpu_on()
             if self._lip_budget_full() and self._lip_only_episode(nxt["id"]):
+                if hold_the_line:
+                    return
                 skipped.add(nxt["id"])
                 continue
             if not self._visit_admit_ok(nxt["id"], packing):
+                if hold_the_line:
+                    return
                 skipped.add(nxt["id"])
                 continue
             lane = self._episode_lane(nxt["id"])
             if lane and not self._lane_has_room(lane):
+                if hold_the_line:
+                    return
                 skipped.add(nxt["id"])
                 continue
             # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
@@ -1332,7 +1349,7 @@ class Runner:
         from . import episode_cpu
         if episode_cpu.one_cpu_on():
             ids = [r["id"] for r in self.db.q(
-                "SELECT id FROM episodes WHERE status='processing' ORDER BY number, id")]
+                "SELECT id FROM episodes WHERE status='processing' ORDER BY queued, number, id")]
         else:
             ids = list(episode_cpu.episode_ids())
         room = cloud.pack_limit("cpu")
