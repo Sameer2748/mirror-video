@@ -186,7 +186,7 @@ function Sidebar({ me, onOut }: { me: User | null; onOut: () => void }) {
       <NavLink to="/shows/new" className="nav-item">＋ New show</NavLink>
       {manas && <NavLink to="/renders" className="nav-item">▤ Render queue{active ? <><span className="grow" /><span className="chip chip-blue" style={{ padding: "1px 7px" }}>{active}</span></> : null}</NavLink>}
       {manas && <NavLink to="/account" className="nav-item">◉ Accounts</NavLink>}
-      <NavLink to="/cleanup" className="nav-item">▣ Cleanup</NavLink>
+      {manas && <NavLink to="/cleanup" className="nav-item">▣ Cleanup</NavLink>}
       <NavLink to="/settings" className="nav-item">⚙ Settings</NavLink>
       {manas && <ProcessingSwitch />}
       {shows.length > 0 && <div className="side-label">Shows</div>}
@@ -241,8 +241,8 @@ export default function App() {
             <Route path="/shows/new" element={<NewShow />} />
             <Route path="/renders" element={isManas(me) ? <Renders /> : <Navigate to="/" replace />} />
             <Route path="/account" element={isManas(me) ? <Accounts me={me} onMe={setMe} /> : <Navigate to="/" replace />} />
-            <Route path="/cleanup" element={<Cleanup />} />
-            <Route path="/cleanup/episodes/:eid" element={<CleanupEpisode />} />
+            <Route path="/cleanup" element={isManas(me) ? <Cleanup /> : <Navigate to="/" replace />} />
+            <Route path="/cleanup/episodes/:eid" element={isManas(me) ? <CleanupEpisode /> : <Navigate to="/" replace />} />
             <Route path="/settings" element={<Settings me={me} />} />
             <Route path="/shows/:sid" element={<ShowPage />} />
             <Route path="/shows/:sid/new-episode" element={<NewEpisode />} />

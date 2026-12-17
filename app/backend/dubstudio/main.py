@@ -133,6 +133,10 @@ def me(request) -> dict:
 
 def _not_allowed(user, path, method):
     """None = allowed, else the message for a 403."""
+    if path.startswith("/api/cleanup"):
+        name = (user.get("username") or "").lower()
+        if name != "manas" and user.get("role") != "admin":
+            return "cleanup is only for Manas right now"
     if not auth.is_admin(user):
         for rx in ADMIN_API:
             if rx.match(path):

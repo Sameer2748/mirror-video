@@ -46,7 +46,8 @@ export default function Cleanup() {
   const [tab, setTab] = useState("");
   const [showId, setShowId] = useState("");
   const [allowFile, setAllowFile] = useState(false);
-  const [clipS, setClipS] = useState("3");
+  const [clipS, setClipS] = useState("10");
+  const [clipFiles, setClipFiles] = useState<File[]>([]);
   const [captionStyle, setCaptionStyle] = useState("auto");
   const [detected, setDetected] = useState<{ style: string; label: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -91,6 +92,26 @@ export default function Cleanup() {
       if (!r.ok) throw new Error(j.detail || `apply failed (${r.status})`);
       setNote(`Imported ${j.ok} episode${j.ok === 1 ? "" : "s"}${j.bad?.length ? `. Skipped ${j.bad.length}: ${j.bad.map((b: any) => `row ${b.row} ${b.error}`).join("; ")}` : ""}.`);
       setPreview(null); setFile(null);
+      const b = await api.get<Batch>(`/api/cleanup/batches/${j.batch_id}`);
+      setOpen(b); load();
+    } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
+  }
+
+  async function uploadClips() {
+    if (!clipFiles.length) return;
+    setBusy("clips"); setErr(null);
+    try {
+      const fd = new FormData();
+      clipFiles.forEach((f) => fd.append("files", f));
+      fd.append("caption_style", captionStyle || "auto");
+      fd.append("max_seconds", String(Number(clipS) || 10));
+      fd.append("show_code", showId || "LIVE");
+      fd.append("start", "1");
+      const r = await fetch("/api/cleanup/clips", { method: "POST", body: fd, credentials: "same-origin" });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.detail || `upload failed (${r.status})`);
+      setNote(`Queued ${j.ok} clip${j.ok === 1 ? "" : "s"} · auto-detect ${j.caption_style} · ${j.max_seconds}s each.`);
+      setClipFiles([]);
       const b = await api.get<Batch>(`/api/cleanup/batches/${j.batch_id}`);
       setOpen(b); load();
     } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
@@ -177,7 +198,21 @@ export default function Cleanup() {
       </div>
 
       <div className="card" style={{ marginBottom: 22 }}>
-        <h3 style={{ marginTop: 0 }}>1. Import a sheet</h3>
+        <h3 style={{ marginTop: 0 }}>1. Queue clips</h3>
+        <p className="muted small-text">Manas only. Auto-detect the burned-in look. Default 10 seconds per clip. One L40S per clip, up to the GPU cap.</p>
+        <div className="form" style={{ maxWidth: 520 }}>
+          <label>Videos
+            <input type="file" accept="video/*" multiple onChange={(e) => setClipFiles(Array.from(e.target.files || []))} />
+          </label>
+          {clipFiles.length > 0 && <p className="muted small-text">{clipFiles.map((f) => f.name).join(" · ")}</p>}
+          <button className="primary" disabled={!!busy || !clipFiles.length} onClick={uploadClips}>
+            {busy === "clips" ? "Queuing…" : "Queue and start (auto-detect)"}
+          </button>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 22 }}>
+        <h3 style={{ marginTop: 0 }}>2. Or import a sheet</h3>
         <p className="muted small-text">Required columns: <code>Episode number</code>, <code>Source video</code> (https link). Optional: SRT, show code.</p>
         <div className="form" style={{ maxWidth: 520 }}>
           <label>Show code (optional, written on every row)
@@ -215,7 +250,7 @@ export default function Cleanup() {
                 } catch (ex: any) { setErr(ex.message); } finally { setBusy(""); }
               }} />
           </div>
-          <label>Clip length in seconds (0 = whole file; use 3 for a GPU smoke test)
+          <label>Clip length in seconds (0 = whole file; 10 is the live default)
             <input value={clipS} onChange={(e) => setClipS(e.target.value)} />
           </label>
           <label className="check">

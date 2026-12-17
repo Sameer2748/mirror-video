@@ -120,6 +120,44 @@ def test_cleanup_schema_adds_message_to_old_table(tmp_path):
     assert row["state"] == "RUNNING" and row["message"] == "probing source"
 
 
+def test_upload_clips_auto_style_and_ten_seconds(env, tmp_path, monkeypatch):
+    pytest.importorskip("cv2")
+    import subprocess
+    vid = tmp_path / "a.mp4"
+    subprocess.check_call([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x160:rate=25:duration=1",
+        "-pix_fmt", "yuv420p", str(vid),
+    ])
+    monkeypatch.setenv("CLEANUP_WORK", str(tmp_path / "work"))
+    c = env["client"]
+    r = c.post(
+        "/api/cleanup/clips",
+        files=[("files", ("yellow.mp4", vid.read_bytes(), "video/mp4")),
+               ("files", ("card.mp4", vid.read_bytes(), "video/mp4"))],
+        data={"caption_style": "auto", "max_seconds": "10", "show_code": "STYLES", "start": "0"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] == 2 and body["caption_style"] == "auto" and body["max_seconds"] == 10
+    batch = c.get(f"/api/cleanup/batches/{body['batch_id']}").json()
+    assert batch["policy"]["caption_style"] == "auto"
+    assert len(batch["episodes"]) == 2
+    assert all(e["state"] == "IMPORTED" for e in batch["episodes"])
+
+
+def test_cleanup_forbidden_for_editor(env):
+    c = env["client"]
+    made = c.post("/api/users", json={"username": "edity", "password": "edity-pass", "role": "editor"})
+    assert made.status_code == 200, made.text
+    c.post("/api/auth/logout")
+    login = c.post("/api/auth/login", json={"username": "edity", "password": "edity-pass"})
+    assert login.status_code == 200, login.text
+    r = c.get("/api/cleanup/status")
+    assert r.status_code == 403
+    c.post("/api/auth/logout")
+    c.post("/api/auth/login", json={"username": env["admin"][0], "password": env["admin"][1]})
+
+
 def test_bad_sheet_is_rejected(env):
     c = env["client"]
     data = b"Name,Notes\na,b\n"

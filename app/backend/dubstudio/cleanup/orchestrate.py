@@ -7,6 +7,7 @@ Never target face-map or stitch CPU/GPU pools.
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -260,4 +261,59 @@ def ensure(*, create=True, max_new=1):
     name = f"subtitle-platform-auto-{stamp}"
     created = create_l40s(name)
     p = wait_runtime(created["id"])
+    bootstrap_minimax(p)
     return attach(p) | {"action": "created", "created": True, "gpu_type": created.get("gpu_type")}
+
+
+def _ssh_base(host, port, key):
+    return [
+        "ssh", "-i", key, "-p", str(port),
+        "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+        f"root@{host}",
+    ]
+
+
+def bootstrap_minimax(pod):
+    """Copy MiniMax env/weights from keep-1 onto a new subtitle-platform box. Never touches Dub pods."""
+    name = (pod.get("name") or "").strip()
+    if not name.startswith(gpu_pod.ALLOWED_PREFIX):
+        raise OrchestrateError(f"refusing bootstrap {name!r}")
+    ports = pod.get("ports") or []
+    if not ports:
+        raise OrchestrateError(f"{name} has no SSH yet")
+    key = gpu_pod.materialize_key()
+    if not key:
+        raise OrchestrateError("CLEANUP_GPU_KEY is not set")
+    dst_host, dst_port = ports[0]["ip"], ports[0]["port"]
+    probe = subprocess.run(
+        _ssh_base(dst_host, dst_port, key) + ["test -f /workspace/stills_batch/ready && echo READY || echo NEED"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if probe.returncode == 0 and "READY" in (probe.stdout or ""):
+        return {"ok": True, "action": "already"}
+    keep = next((p for p in list_cleanup_pods()
+                 if p.get("keep") and p.get("status") == "RUNNING" and p.get("ports")
+                 and p.get("id") != pod.get("id")), None)
+    if not keep:
+        raise OrchestrateError("keep-1 is not running; cannot copy MiniMax weights")
+    src_host, src_port = keep["ports"][0]["ip"], keep["ports"][0]["port"]
+    src = subprocess.Popen(
+        _ssh_base(src_host, src_port, key) + [
+            "tar czf - -C /workspace/stills_batch env model weights setup.sh motion_worker.py",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    dst = subprocess.Popen(
+        _ssh_base(dst_host, dst_port, key) + [
+            "mkdir -p /workspace/stills_batch && tar xzf - -C /workspace/stills_batch "
+            "&& touch /workspace/stills_batch/ready",
+        ],
+        stdin=src.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if src.stdout:
+        src.stdout.close()
+    out, err = dst.communicate(timeout=7200)
+    src.wait(timeout=60)
+    if dst.returncode:
+        raise OrchestrateError((err or out or b"bootstrap failed").decode()[-400:])
+    return {"ok": True, "action": "copied", "from": keep["name"], "to": name}

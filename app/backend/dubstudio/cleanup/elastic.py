@@ -9,7 +9,7 @@ KEEP = "subtitle-platform-keep-1"
 ALLOWED_PREFIX = "subtitle-platform-"
 DUB_PREFIXES = ("dubstudio-", "cpu-v3", "cpu-render")
 DEFAULT_IDLE_GRACE_S = 12 * 60
-DEFAULT_MAX_SLOTS = 1
+DEFAULT_MAX_SLOTS = 10
 
 
 def want_pods(queued, in_flight, max_slots):

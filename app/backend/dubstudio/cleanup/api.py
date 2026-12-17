@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, Response
 
 from ..db import now
 from .. import envfile, storage
-from . import engine, gpu_pod, gpu_run, orchestrate, results, scheduler, schema, sheet
+from . import elastic, engine, gpu_pod, gpu_run, orchestrate, results, scheduler, schema, sheet
 from .caption_style import normalize_style, style_choices
 
 router = APIRouter(prefix="/api/cleanup", tags=["cleanup"])
@@ -265,9 +265,21 @@ def _policy_clip(d, bid):
     return _policy(d, bid)["max_seconds"]
 
 
+def _policy_dict(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
 def _policy(d, bid):
     b = d.one("SELECT policy FROM cleanup_batches WHERE id=?", (bid,)) or {}
-    pol = b.get("policy") if isinstance(b.get("policy"), dict) else {}
+    pol = _policy_dict(b.get("policy"))
     try:
         clip = float(pol.get("max_seconds") or 0)
     except (TypeError, ValueError):
@@ -320,9 +332,9 @@ def gpu_ensure(body: dict = None):
     body = body or {}
     create = body.get("create", True)
     try:
-        max_new = int(body.get("max_new") if body.get("max_new") is not None else (_setting(db(), "max_gpu_slots") or 1) or 0)
+        max_new = int(body.get("max_new") if body.get("max_new") is not None else (_setting(db(), "max_gpu_slots") or elastic.DEFAULT_MAX_SLOTS) or 0)
     except (TypeError, ValueError):
-        max_new = 1
+        max_new = elastic.DEFAULT_MAX_SLOTS
     try:
         out = orchestrate.ensure(create=bool(create), max_new=max_new)
     except orchestrate.OrchestrateError as e:
@@ -368,6 +380,56 @@ def run_local(bid: int):
     d.update("cleanup_batches", bid, state="running", started=now())
     ran = _run_batch(bid, allow_local=True)
     return {"batch_id": bid, "ran": ran, "engine": "local"}
+
+
+@router.post("/clips")
+async def upload_clips(
+    files: list[UploadFile] = File(...),
+    caption_style: str = Form("auto"),
+    max_seconds: float = Form(10),
+    show_code: str = Form("LIVE"),
+    start: str = Form("0"),
+):
+    """Queue uploaded source clips. Default caption style is auto-detect; default clip is 10s."""
+    try:
+        style = normalize_style(caption_style or "auto", allow_auto=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    try:
+        clip = float(max_seconds or 0)
+    except (TypeError, ValueError):
+        clip = 10.0
+    if not files:
+        raise HTTPException(400, "attach at least one video")
+    d = db()
+    t = now()
+    root = Path(os.environ.get("CLEANUP_WORK") or "/tmp/cleanup-platform-work") / "uploads" / str(int(t))
+    root.mkdir(parents=True, exist_ok=True)
+    bid = d.insert(
+        "cleanup_batches", show_code=show_code or "LIVE",
+        policy={"caption_style": style, "max_seconds": clip},
+        state="imported", created=t,
+    )
+    n = 0
+    for i, f in enumerate(files, start=1):
+        raw = await f.read()
+        if not raw:
+            continue
+        suffix = Path(f.filename or "clip.mp4").suffix or ".mp4"
+        dest = root / f"ep{i}{suffix}"
+        dest.write_bytes(raw)
+        d.insert(
+            "cleanup_episodes", batch_id=bid, show_code=show_code or "LIVE", number=i,
+            workflow="motion", video_url=dest.resolve().as_uri(), state="IMPORTED",
+            created=t, updated=t, message=f.filename or dest.name,
+        )
+        n += 1
+    if n < 1:
+        raise HTTPException(400, "no video bytes")
+    _event(d, batch_id=bid, type="clips.uploaded", payload={"ok": n, "caption_style": style, "max_seconds": clip})
+    if str(start).strip().lower() in ("1", "true", "yes", "on"):
+        start_batch(bid)
+    return {"batch_id": bid, "ok": n, "caption_style": style, "max_seconds": clip}
 
 
 @router.post("/detect-style")

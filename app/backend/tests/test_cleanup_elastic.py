@@ -16,6 +16,10 @@ def _pod(name, status="RUNNING", pid=None, keep=None, ports=True):
     }
 
 
+def test_default_cap_is_ten():
+    assert elastic.DEFAULT_MAX_SLOTS == 10
+
+
 def test_want_is_min_queue_and_cap():
     assert elastic.want_pods(queued=10, in_flight=0, max_slots=3) == 3
     assert elastic.want_pods(queued=1, in_flight=1, max_slots=8) == 2
@@ -148,6 +152,68 @@ def test_tick_assigns_queued_episode_to_idle_keep_1(tmp_path, monkeypatch):
         time.sleep(0.05)
     assert got == [(eid, "k")]
     assert db.one("SELECT state FROM cleanup_episodes WHERE id=?", (eid,))["state"] == "DONE"
+
+
+def test_tick_creates_when_resume_fails(tmp_path, monkeypatch):
+    scheduler._busy.clear()
+    scheduler._idle_since.clear()
+    db = DB(tmp_path / "c.db")
+    ensure(db)
+    bid = db.insert("cleanup_batches", show_code="X", state="running", created=1)
+    for n in (1, 2):
+        db.insert(
+            "cleanup_episodes", batch_id=bid, show_code="X", number=n, workflow="motion",
+            video_url="file:///x.mp4", state="QUEUED", priority=100, created=1, updated=1,
+        )
+    db.ex("INSERT INTO cleanup_settings (key, value) VALUES ('max_gpu_slots', '10')")
+    keep = {
+        "id": "k", "name": "subtitle-platform-keep-1", "status": "RUNNING", "keep": True,
+        "ports": [{"ip": "1.1.1.1", "port": 22}],
+    }
+    dead = {
+        "id": "dead", "name": "subtitle-platform-auto-old", "status": "EXITED", "keep": False,
+        "ports": [],
+    }
+    fresh = {
+        "id": "new", "name": "subtitle-platform-auto-new", "status": "RUNNING", "keep": False,
+        "ports": [{"ip": "1.1.1.2", "port": 22}],
+    }
+    state = {"pods": [keep, dead], "created": 0}
+
+    def fake_list():
+        return list(state["pods"])
+
+    def boom_resume(pid, name):
+        raise orchestrate.OrchestrateError("There are not enough free GPUs on the host machine to start this pod.")
+
+    def fake_create(name):
+        state["created"] += 1
+        state["pods"] = [keep, dead, fresh]
+        return {"id": "new", "name": name}
+
+    monkeypatch.setattr(orchestrate, "list_cleanup_pods", fake_list)
+    monkeypatch.setattr(orchestrate, "resume", boom_resume)
+    monkeypatch.setattr(orchestrate, "create_l40s", fake_create)
+    monkeypatch.setattr(orchestrate, "wait_runtime", lambda pid: fresh)
+    monkeypatch.setattr(orchestrate, "bootstrap_minimax", lambda pod: {"ok": True, "action": "already"})
+    monkeypatch.setattr("dubstudio.cleanup.gpu_pod.config", lambda: {
+        "enabled": True, "name": "subtitle-platform-keep-1", "host": "1.1.1.1", "port": 22,
+        "user": "root", "key": str(tmp_path / "k"), "workdir": "/w",
+    })
+    (tmp_path / "k").write_text("x")
+    got = []
+
+    def fake_run(d, ep, pod):
+        got.append(pod["id"])
+        d.update("cleanup_episodes", ep["id"], state="DONE")
+
+    scheduler.tick(db, execute=True, run_one=fake_run)
+    for _ in range(40):
+        if len(got) >= 2:
+            break
+        time.sleep(0.05)
+    assert state["created"] == 1
+    assert set(got) == {"k", "new"}
 
 
 def test_recover_running_without_worker_goes_back_to_queue(tmp_path):

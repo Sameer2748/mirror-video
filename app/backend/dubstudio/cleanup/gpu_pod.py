@@ -1,6 +1,7 @@
 """Attach an existing subtitle-platform-* RunPod box. Never provision or target other pods."""
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from pathlib import Path
@@ -24,6 +25,22 @@ def _truthy(v):
     return str(v or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def materialize_key():
+    """Render has the PEM in CLEANUP_GPU_KEY_PEM; Mac has a file path in CLEANUP_GPU_KEY."""
+    pem = (envfile.get("CLEANUP_GPU_KEY_PEM") or "").replace("\\n", "\n").strip()
+    path = (envfile.get("CLEANUP_GPU_KEY") or "").strip()
+    if pem:
+        dest = Path(path) if path and not path.startswith("-----") else Path("/var/tmp/cleanup_gpu_ed25519")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        body = pem if pem.endswith("\n") else pem + "\n"
+        if not dest.is_file() or dest.read_text() != body:
+            dest.write_text(body)
+            os.chmod(dest, 0o600)
+        os.environ["CLEANUP_GPU_KEY"] = str(dest)
+        return str(dest)
+    return path
+
+
 def config():
     name = (envfile.get("CLEANUP_GPU_NAME") or "").strip()
     c = {
@@ -32,7 +49,7 @@ def config():
         "host": (envfile.get("CLEANUP_GPU_HOST") or "").strip(),
         "port": int(envfile.get("CLEANUP_GPU_PORT") or "22"),
         "user": (envfile.get("CLEANUP_GPU_USER") or "root").strip(),
-        "key": (envfile.get("CLEANUP_GPU_KEY") or "").strip(),
+        "key": materialize_key(),
         "workdir": (envfile.get("CLEANUP_GPU_WORKDIR") or "/workspace/stills_batch").strip(),
     }
     ov = getattr(_tls, "overlay", None) or {}
