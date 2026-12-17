@@ -110,6 +110,8 @@ def test_cover_cpu_decisions_puts_spec_for_the_waiting_sheet(tmp_path, monkeypat
     assert (w / "spec.py").is_file()
     assert dec.missing(w) == []
     assert "k/spec.py" in put
+    assert "k/decisions.json" in put
+    assert "k/prep.json" in put
 
 
 def test_cover_cpu_decisions_runs_claude_before_gap_cover(tmp_path, monkeypatch):

@@ -947,6 +947,9 @@ def test_sentences_job_ships_this_boxs_script_not_the_missing_image_path(tmp_pat
     assert staged.is_file()
     assert (work / "_app" / "dubstudio" / "pipeline" / "decisions.py").is_file()
     assert (work / "_app" / "dubstudio" / "pipeline" / "apply_scene.py").is_file()
+    assert (work / "_app" / "dubstudio" / "pipeline" / "story_beat.py").is_file()
+    assert (work / "_app" / "dubstudio" / "pipeline" / "ai_match.py").is_file()
+    assert (work / "_app" / "dubstudio" / "timeline.py").is_file()
     assert not cloud.missing_work_python(["{py}", str(staged)], work)
     # spec.py is the decisions wait, not a script. A new episode does not have it yet.
     assert not cloud.missing_work_python(["{py}", "-c", "x", "{WORK}/spec.py"], work)
@@ -1573,9 +1576,13 @@ def test_lip_merge_and_scene_edit_travel_with_the_cpu_job(tmp_path, monkeypatch)
     assert script.is_file() and script.name == "slowfix_edit.py"
     app = work / "_app"
     assert (app / "dubstudio" / "ai.py").is_file()
+    assert (app / "dubstudio" / "timeline.py").is_file()
     assert (app / "dubstudio" / "pipeline" / "keep_grouping.py").is_file()
     assert (app / "dubstudio" / "pipeline" / "broll_policy.py").is_file()
     assert (app / "dubstudio" / "pipeline" / "who_rows.py").is_file()
+    assert (app / "dubstudio" / "pipeline" / "decisions.py").is_file()
+    assert (app / "dubstudio" / "pipeline" / "ai_match.py").is_file()
+    assert (app / "dubstudio" / "pipeline" / "fast_trim.py").is_file()
     assert (app / "pipeline_tools" / "dubstitch.py").is_file()
 
 
