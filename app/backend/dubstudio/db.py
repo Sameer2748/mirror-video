@@ -124,7 +124,7 @@ ADDED_COLUMNS = (("shows", "owner_id", "INTEGER REFERENCES users(id)"),
                  ("episodes", "batch_id", "INTEGER REFERENCES batches(id)"))  # set when the episode was made in a bulk run
 
 JSON_COLS = {"profile", "probe", "needs", "params", "data", "body", "cues", "style", "outputs", "check_result", "clip", "frames",
-             "images", "result"}
+             "images", "result", "policy"}
 
 
 def database_url():
