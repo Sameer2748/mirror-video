@@ -162,17 +162,19 @@ function StepRow({ j, now, open, toggle, cancel, retry, nested, hideRetry }: {
   j: Job; now: number; open: boolean; toggle: () => void; cancel: () => void; retry: () => void; nested?: boolean; hideRetry?: boolean;
 }) {
   const took = j.started ? (j.finished || now) - j.started : null;
-  const color = j.status === "failed" ? "red" : j.status === "done" ? "green" : j.status === "needs_input" ? "yellow" : "";
+  const parked = j.step !== "review" && ((j.message || "").startsWith("ready for review") || j.message === "STEP wait_review");
+  const shown = parked ? "done" : j.status;
+  const color = shown === "failed" ? "red" : shown === "done" ? "green" : shown === "needs_input" ? "yellow" : "";
   return (
     <div className={`step ${j.status}${nested ? " nested" : ""}`}>
       <div className="step-head" onClick={toggle}>
         <span className="caret">{open ? "▾" : "▸"}</span>
         <span className="step-label">{j.label}{j.resource === "gpu" ? <span className="tag">GPU</span> : null}{(j.attempt || 0) > 0 ? <span className="tag">try {(j.attempt || 0) + 1}</span> : null}</span>
-        <span className="step-bar">{["running", "done", "failed"].includes(j.status) && <Bar value={j.status === "done" ? 1 : j.progress || 0} color={color} />}</span>
+        <span className="step-bar">{["running", "done", "failed"].includes(shown) && <Bar value={shown === "done" ? 1 : j.progress || 0} color={color} />}</span>
         <span className="step-time muted">
-          {j.status === "running" && j.eta ? `${fmtDur(j.eta)} left` : took != null && j.status !== "waiting" ? fmtDur(took) : ""}
+          {shown === "running" && j.eta ? `${fmtDur(j.eta)} left` : took != null && shown !== "waiting" && !parked ? fmtDur(took) : ""}
         </span>
-        <Chip status={j.status} map={JOB_STATUS} />
+        <Chip status={shown} map={JOB_STATUS} />
         <span className="step-btns" onClick={(e) => e.stopPropagation()}>
           {["running", "waiting", "needs_input"].includes(j.status) && <button className="small ghost" onClick={cancel}>Cancel</button>}
           {["failed", "cancelled", "blocked"].includes(j.status) && !hideRetry && <button className="small" onClick={retry}>Retry</button>}

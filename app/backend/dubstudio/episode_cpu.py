@@ -67,6 +67,17 @@ _HANDOFF_WAIT = (
     "raise SystemExit(1)\n"
 )
 HANDOFF_NAME = "facemap_handoff.tar.gz"
+EDIT_LIST_NAME = "edit_list_handoff.tar.gz"
+# The editor opens from these. They are written on the CPU and are not in the face-map upload.
+EDIT_LIST_FILES = (
+    "manifest_groups.json",
+    "manifest_groups.auto.json",
+    "manifest_groups.grouping.json",
+    "rows.json",
+    "manifest.json",
+    "config.json",
+    "prep.json",
+)
 
 
 def one_cpu_on():
@@ -104,6 +115,46 @@ def _wait(rel, url):
 def _wait_facemap(get_url, put_url):
     return ["{py}", "-c", _HANDOFF_WAIT, "{WORK}/broll_library/face_map.json",
             get_url, "10800", put_url, "{WORK}"]
+
+
+_EDIT_WAIT = (
+    "import os, sys, time, tarfile, urllib.request\n"
+    "path, url, secs, put, work = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5]\n"
+    "rels = sys.argv[6:]\n"
+    "buf = os.path.join(work, '_edit_list_handoff.tar.gz')\n"
+    "try:\n"
+    "    with tarfile.open(buf, 'w:gz') as tar:\n"
+    "        n = 0\n"
+    "        for rel in rels:\n"
+    "            src = os.path.join(work, rel)\n"
+    "            if os.path.isfile(src):\n"
+    "                tar.add(src, arcname=rel)\n"
+    "                n += 1\n"
+    "    data = open(buf, 'rb').read()\n"
+    "    req = urllib.request.Request(put, data=data, method='PUT')\n"
+    "    urllib.request.urlopen(req, timeout=180).read()\n"
+    "    print('EDITLIST uploaded %s files %s bytes' % (n, len(data)), flush=True)\n"
+    "except Exception as exc:\n"
+    "    print('EDITLIST ' + str(exc), flush=True)\n"
+    "end = time.time() + secs\n"
+    "print('WAITING ' + os.path.basename(path), flush=True)\n"
+    "while time.time() < end:\n"
+    "    if os.path.isfile(path) and os.path.getsize(path) > 2:\n"
+    "        raise SystemExit(0)\n"
+    "    try:\n"
+    "        urllib.request.urlretrieve(url, path)\n"
+    "    except Exception as exc:\n"
+    "        print('poll ' + str(exc), flush=True)\n"
+    "    if os.path.isfile(path) and os.path.getsize(path) > 2:\n"
+    "        raise SystemExit(0)\n"
+    "    time.sleep(20)\n"
+    "raise SystemExit(1)\n"
+)
+
+
+def _wait_review(get_url, put_url):
+    return ["{py}", "-c", _EDIT_WAIT, "{WORK}/review_ok.json", get_url, "10800", put_url, "{WORK}",
+            *EDIT_LIST_FILES]
 
 
 def commands(runner, j):
@@ -162,7 +213,8 @@ def commands(runner, j):
             continue
         if step == "review":
             url = storage.presign(storage.work_key(show, ep, "review_ok.json"), cloud.SIGN_S)
-            add("wait_review", _wait("review_ok.json", url))
+            put = storage.presign(storage.work_key(show, ep, EDIT_LIST_NAME), cloud.SIGN_S, method="PUT")
+            add("wait_review", _wait_review(url, put))
             continue
         if step == "facemap":
             url = storage.presign(storage.work_key(show, ep, "broll_library/face_map.json"), cloud.SIGN_S)

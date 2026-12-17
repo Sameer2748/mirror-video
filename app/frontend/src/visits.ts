@@ -34,6 +34,13 @@ function rank(status: string) {
   return ({ running: 0, needs_input: 1, failed: 2, waiting: 3, blocked: 4, cancelled: 5, done: 6, skipped: 7 } as Record<string, number>)[status] ?? 9;
 }
 
+/** The sheet row keeps the CPU job while a person reviews. That is not the sheet still running. */
+function reviewHold(j: Job) {
+  if (j.step === "review") return false;
+  const msg = j.message || "";
+  return msg === "STEP wait_review" || msg.startsWith("ready for review");
+}
+
 export function groupJobs(jobs: Job[]): { groups: VisitGroup[]; rest: Job[] } {
   const byStep = new Map<string, Job>();
   for (const j of jobs) {
@@ -50,10 +57,12 @@ export function groupJobs(jobs: Job[]): { groups: VisitGroup[]; rest: Job[] } {
     members.forEach((j) => used.add(j.step));
     const live = [...members].sort((a, b) => rank(a.status) - rank(b.status))[0];
     let status = "waiting";
-    if (members.some((j) => j.status === "running")) status = "running";
-    else if (members.some((j) => j.status === "needs_input")) status = "needs_input";
+    const busy = (j: Job) => j.status === "running" && !reviewHold(j);
+    const asking = (j: Job) => j.status === "needs_input" && !reviewHold(j);
+    if (members.some(busy)) status = "running";
+    else if (members.some(asking)) status = "needs_input";
     else if (members.some((j) => j.status === "failed")) status = "failed";
-    else if (members.every((j) => ["done", "skipped"].includes(j.status))) status = "done";
+    else if (members.every((j) => ["done", "skipped"].includes(j.status) || reviewHold(j))) status = "done";
     else if (members.some((j) => j.status === "blocked")) status = "blocked";
     else if (members.every((j) => j.status === "cancelled")) status = "cancelled";
     else if (members.some((j) => j.status === "waiting")) status = "waiting";
@@ -63,7 +72,7 @@ export function groupJobs(jobs: Job[]): { groups: VisitGroup[]; rest: Job[] } {
       jobs: members,
       status,
       live: ["running", "needs_input", "failed"].includes(status) ? members.find((j) => j.status === status) || live : live,
-      done: members.filter((j) => ["done", "skipped"].includes(j.status)).length,
+      done: members.filter((j) => ["done", "skipped"].includes(j.status) || reviewHold(j)).length,
     });
   }
   const rest = jobs.filter((j) => !used.has(j.step)).sort((a, b) => a.ord - b.ord);
