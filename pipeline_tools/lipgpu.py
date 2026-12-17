@@ -249,6 +249,9 @@ def main():
 
     def talk_dev(model_, head_, faces, audio16k, durations=(1, 2, 4)):
         import python_speech_features
+        audio16k = np.asarray(audio16k).reshape(-1)
+        if audio16k.size < 16:
+            return np.array([]), np.array([])
         mf = python_speech_features.mfcc(audio16k, 16000, numcep=13, winlen=0.025, winstep=0.010)
         Ln = min((mf.shape[0] - mf.shape[0] % 4) / 100, faces.shape[0] / FPS)
         mf = mf[:int(round(Ln * 100))]; vf = faces[:int(round(Ln * FPS))]

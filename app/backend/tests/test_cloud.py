@@ -257,6 +257,7 @@ def test_one_episode_does_not_hold_many_cpu_boxes_at_once(monkeypatch):
     assert cloud.cpu_send_weight("lip_gpu", "starting") == 8
     assert cloud.cpu_send_weight("lip_gpu", "0 of 8 pieces: waiting for a free machine") == 0
     assert cloud.cpu_send_weight("lip_gpu", "7 of 8 pieces: on a machine") == 0
+    assert cloud.cpu_send_weight("lip_gpu", "0 of 8 pieces: 8 on a machine") == 0
 
 
 def test_lip_max_is_not_clamped_by_slots(monkeypatch):
@@ -2495,3 +2496,25 @@ def test_lip_scan_tick_closes_when_ranges_are_already_on_disk(tmp_path, ep):
     (nets / "range_0_15.json").write_text("{}")
     out = cloud.lip_scan_tick(show, episode, {"n_pieces": 1, "ids": ["old"]})
     assert out.get("ok") and out["files"] == 1
+
+
+def test_step_wait_message_counts_lip_machines():
+    assert cloud.step_wait_message("0 of 8 pieces", {"on_machine": 8, "waiting": 0, "done": 0, "total": 8}) == \
+        "0 of 8 pieces: 8 on a machine"
+    assert cloud.step_wait_message("0 of 8 pieces", {"on_machine": 0, "waiting": 8}) == \
+        "0 of 8 pieces: waiting for a free machine"
+
+
+def test_lip_scan_tick_does_not_resubmit_empty_audio_crash(tmp_path, ep, monkeypatch):
+    """BTR FR 122/127: every piece IndexError on empty mfcc, UI sat at 0 of 8 while tickets piled up."""
+    show, episode = ep
+    reason = 'IndexError: index 0 is out of bounds for axis 0 with size 0'
+    monkeypatch.setattr(cloud, "snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {i: reason for i in ids}, "pending": [], "on_machine": 0, "waiting": 0})
+    sent = []
+    monkeypatch.setattr(cloud, "submit", lambda *a, **k: sent.append(1) or "new")
+    watch = {"n_pieces": 8, "ids": [f"j{i}" for i in range(8)],
+             "pieces": {f"j{i}": {"i": i, "ranges": [[i * 15, i * 15 + 15]], "ok": "k"} for i in range(8)}}
+    with pytest.raises(RuntimeError, match="no audio samples"):
+        cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
+    assert not sent

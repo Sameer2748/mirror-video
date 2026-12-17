@@ -560,8 +560,10 @@ def step_wait_message(label, info):
     waiting = int(info.get("waiting") or 0)
     if on_machine and waiting:
         return f"{label}: {on_machine} on a machine, {waiting} waiting for a free machine"
-    if on_machine:
+    if on_machine == 1:
         return f"{label}: on a machine"
+    if on_machine:
+        return f"{label}: {on_machine} on a machine"
     return f"{label}: waiting for a free machine"
 
 
@@ -933,14 +935,18 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
             log(f"lip piece {i}: sent to a rented cpu machine (job {jid})")
             jobs[jid] = (i, mine, ok)
         if defer_wait:
-            return {"pending": True, "watch": {
+            watch = {
                 "mode": "lip_scan", "kind": "cpu", "name": "lip_gpu",
                 "ids": list(jobs),
                 "pieces": {jid: {"i": i, "ranges": mine, "ok": ok} for jid, (i, mine, ok) in jobs.items()},
                 "send": send, "video_key": key, "duration_s": float(duration_s),
                 "n_pieces": len(shares), "cuts": cuts, "tries": tries, "hard_tries": hard_tries,
                 "t0": t0, "worker_s": worker_s, "retries": retries,
-            }}
+            }
+            if on_progress:
+                on_progress(0, len(shares), {"waiting": len(jobs), "on_machine": 0,
+                                             "done": 0, "total": len(shares)})
+            return {"pending": True, "watch": watch}
         # Lip pieces often sit IN_QUEUE longer than 45s while other CPU jobs run. Do not
         # cancel them as 'idle ignore' mid-scan — that is what failed KOTU 44–50.
         done, failed = wait(list(jobs), on_progress=on_progress, stuck_s=600,
@@ -1019,6 +1025,12 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
             "worker_seconds": round(worker_s, 1), "retries": retries}
 
 
+def _lip_empty_audio_crash(reason):
+    """TalkNet mfcc IndexError when the 15s window has zero audio samples (BTR FR 122/127)."""
+    r = str(reason or "")
+    return "IndexError" in r and ("size 0" in r or "out of bounds" in r)
+
+
 def lip_scan_tick(show, ep, watch, log=print):
     """One tick of a deferred lip scan: collect finished pieces, resubmit failures, close when ranges.json is whole."""
     nets = Path(ep["work_dir"]) / "lips_nets"
@@ -1054,7 +1066,11 @@ def lip_scan_tick(show, ep, watch, log=print):
         worker_s += (st.get("executionTime") or 0) / 1000
     new_ids = list(snap.get("pending") or [])
     new_pieces = {jid: pieces[jid] for jid in new_ids if jid in pieces}
+    empty_audio = []
     for jid, reason in (snap.get("failed") or {}).items():
+        if _lip_empty_audio_crash(reason):
+            empty_audio.append(reason)
+            continue
         meta = pieces.get(jid) or {}
         i, mine, ok = meta.get("i"), meta.get("ranges"), meta.get("ok")
         if i is None or mine is None:
@@ -1068,6 +1084,10 @@ def lip_scan_tick(show, ep, watch, log=print):
         new_pieces[nid] = {"i": i, "ranges": mine, "ok": ok}
         new_ids.append(nid)
         retries += 1
+    if empty_audio and not new_ids:
+        raise RuntimeError(
+            "lip scan crashed because a 15s window had no audio samples "
+            "(empty soundtrack slice). Re-upload the source video with a real soundtrack.")
     watch = dict(watch)
     watch["ids"] = new_ids
     watch["pieces"] = new_pieces
@@ -1076,8 +1096,10 @@ def lip_scan_tick(show, ep, watch, log=print):
     watch["retries"] = retries
     n_pieces = int(watch.get("n_pieces") or max(len(collected) + len(new_ids), 1))
     if new_ids:
+        extra = max(0, len(new_ids) - len(snap.get("pending") or []))
         return {"pending": True, "watch": watch,
-                "info": {"on_machine": snap.get("on_machine") or 0, "waiting": snap.get("waiting") or 0,
+                "info": {"on_machine": snap.get("on_machine") or 0,
+                         "waiting": int(snap.get("waiting") or 0) + extra,
                          "done": len(collected), "total": n_pieces}}
     cuts = watch.get("cuts") or []
     empty = _empty_lip_pieces(nets, cuts)
