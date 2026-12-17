@@ -2885,6 +2885,9 @@ def step_limit(name):
     # A normal render tail is 8-25 min. One hung ffmpeg used to sit until RunPod's hours-long cap.
     if name in ("before_render", "render", "transitions", "subs_dub", "subs_en", "bookends", "clean_master"):
         return 2400
+    # Whisper/mksrt on a 15-20 min dub needs more than 15 min (OOTS 49 died at 900 s after 0-300 s).
+    if name in ("mksrt_dub", "mksrt_src", "words_dub", "words_src", "analyze"):
+        return 3600
     return 900
 
 remember_files()

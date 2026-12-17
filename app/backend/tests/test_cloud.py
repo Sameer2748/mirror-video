@@ -1258,6 +1258,12 @@ def test_chain_driver_stops_after_two_resumes(tmp_path):
     assert "not finished after 3 resumes" in p.stdout
 
 
+def test_chain_driver_gives_whisper_an_hour():
+    """OOTS 49 mksrt_dub was killed at 900 s while still in the 0-300 s Whisper window."""
+    assert 'if name in ("mksrt_dub", "mksrt_src", "words_dub", "words_src", "analyze"):' in cloud.CHAIN_DRIVER
+    assert "return 3600" in cloud.CHAIN_DRIVER
+
+
 def test_the_runner_sends_each_visit_as_one_chain(tmp_path, monkeypatch):
     """The cut is one CPU visit: mkdec, the sheet, the edit list, lip-sync, groups, the shot library, then captions.
     The face map is not in that list. The final check is on the render machine, after the sheet it reads."""
