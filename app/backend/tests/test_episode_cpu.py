@@ -81,6 +81,32 @@ def test_finished_names_are_the_steps_before_the_status_line():
     assert finished_names(order, covered, "") == []
 
 
+def test_cover_cpu_decisions_puts_spec_for_the_waiting_sheet(tmp_path, monkeypatch):
+    """BOD DE-US 1: the CPU waited for spec.py, the website never wrote it, sheet failed on leftover Case A rows."""
+    import json
+    from pathlib import Path
+    from dubstudio.runner import Runner
+    from dubstudio.pipeline import decisions as dec
+    w = tmp_path / "ep1"
+    w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(3)]
+    src = [{"text": f"S{i} word extra"} for i in range(3)]
+    auto = {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "Case A reuse"}}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps(
+        {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}))
+    put = []
+    monkeypatch.setattr("dubstudio.storage.fetch_work_files", lambda *a, **k: None)
+    monkeypatch.setattr("dubstudio.storage.work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr("dubstudio.storage.put_file", lambda path, key: put.append(key))
+    r = Runner.__new__(Runner)
+    r._write_spec = lambda work: dec.refresh_spec(work) or (Path(work) / "spec.py")
+    r._cover_cpu_decisions({"code": "BODDEUS"}, {"id": 5183, "work_dir": str(w)})
+    assert (w / "spec.py").is_file()
+    assert dec.missing(w) == []
+    assert "k/spec.py" in put
+
+
 def test_stall_override_uses_the_watch_clock():
     from dubstudio import cloud
     watch = {"in_progress_since": 1, "stall_s": 10}

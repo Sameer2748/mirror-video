@@ -3283,7 +3283,6 @@ def storage_status():
 def storage_clean():
     """Drop leftover output, pack tars, and parked local copies on this box. Keep the episode that is running."""
     busy = [r["episode_id"] for r in db().q("SELECT DISTINCT episode_id FROM jobs WHERE status='running'")]
-    busy += [r["id"] for r in db().q("SELECT id FROM episodes WHERE status='processing'")]
     notes = []
     daily = storage.maybe_daily_cleanup(db(), cfg.library, keep_episode_ids=busy, force=True,
                                         log=lambda m: notes.append(str(m)))

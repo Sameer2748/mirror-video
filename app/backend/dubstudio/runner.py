@@ -1949,11 +1949,39 @@ class Runner:
             self._set(j, status="needs_input",
                       message="ready for review: open the editor, check the clips, then press Render")
             return None
+        if "wait_decisions" in text:
+            self._cover_cpu_decisions(show, ep)
         if j.get("status") == "needs_input":
             self._set(j, status="running")
             self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
         if "wait_facemap" in text:
             return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
+
+    def _cover_cpu_decisions(self, show, ep):
+        """The CPU is waiting for spec.py. Cover leftover Case A / unmatched rows and PUT that file."""
+        from .pipeline import decisions as dec
+        work = Path(ep["work_dir"])
+        try:
+            storage.fetch_work_files(show, ep, force=True)
+        except Exception:
+            pass
+        if not (work / "prep.json").is_file():
+            return
+        try:
+            if dec.missing(work) is None:
+                dec.cover_flagged(work)
+            elif dec.missing(work):
+                dec.cover_flagged(work)
+            self._write_spec(work)
+            spec = work / "spec.py"
+            if spec.is_file():
+                storage.put_file(spec, storage.work_key(show, ep, "spec.py"))
+            for rel in ("decisions.json", "prep.json"):
+                p = work / rel
+                if p.is_file():
+                    storage.put_file(p, storage.work_key(show, ep, rel))
+        except Exception:
+            pass
 
     def _paint_one_cpu_step(self, j, text, by):
         """The sheet row owns the CPU job. The step named in its status line is the one in progress or the one that failed."""
