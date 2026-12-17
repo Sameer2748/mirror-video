@@ -21,6 +21,7 @@ def _job(db, eid, step, status, resource="cpu", message="", ord=1, needs=None):
 
 def _split(monkeypatch):
     from dubstudio import cloud
+    cloud._health_memo.clear()
     settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu",
                 "RUNPOD_CPU_RENDER_ENDPOINT": "rnd", "RUNPOD_GPU_ENDPOINT": "gpu", "CLOUD_STEPS": "all"}
     monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))

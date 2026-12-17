@@ -556,18 +556,23 @@ def health_cached(kind="cpu", ttl=5):
     return h
 
 
-def idle_ignoring_queue(kind="cpu", snap=None):
-    """True when idle boxes exist and tickets are still sitting IN_QUEUE.
-
-    Serverless often picks a fresh /run and ignores an old id. Other jobs can be
-    running at the same time (KOTU FR US SUBS 16 sat IN_QUEUE while 20 boxes were idle).
-    Lip shares that are waiting for *capacity* (idle=0) are not this case — wait()
-    still uses a longer stuck_s for those."""
+def idle_workers(kind="cpu", snap=None):
+    """True when this farm has at least one idle box that could take a new /run."""
     h = snap if snap is not None else health_cached(kind)
     if not h:
         return False
-    w, j = h.get("workers") or {}, h.get("jobs") or {}
-    return int(w.get("idle") or 0) > 0 and int(j.get("inQueue") or 0) > 0
+    w = h.get("workers") or {}
+    return int(w.get("idle") or 0) > 0
+
+
+def idle_ignoring_queue(kind="cpu", snap=None):
+    """True when idle boxes exist, so an old IN_QUEUE ticket should be resent.
+
+    Serverless often picks a fresh /run and ignores an old id. Health inQueue can
+    be 0 while GET /status still says IN_QUEUE (TBK match sat next to 14 idle CPUs).
+    Lip shares waiting for *capacity* (idle=0) are not this case — wait() still
+    uses a longer stuck_s for those."""
+    return idle_workers(kind, snap=snap)
 
 
 def _pool_worker_cap(kind):
@@ -761,6 +766,26 @@ def snapshot_jobs(job_ids, kind="cpu"):
 def command_stall_seconds():
     """How long a render visit may sit IN_PROGRESS with no finish. Typical done tails are 8-25 min."""
     return float(envfile.number("DUBSTUDIO_PROGRESS_STUCK_SECONDS", 2400) or 0)
+
+
+def stall_watch_if_queued(watch, snap, started=None, kind="cpu"):
+    """Deferred visits never call wait(), so IN_QUEUE next to idle boxes sat forever.
+
+    Health inQueue is often 0 even while GET /status is IN_QUEUE. Clock from first
+    waiting snapshot (or job start) so a ticket that has already sat for minutes
+    is resent on the next tick."""
+    if not (snap or {}).get("waiting") or (snap or {}).get("on_machine"):
+        if watch is not None:
+            watch.pop("queued_since", None)
+        return None
+    if not idle_ignoring_queue(kind):
+        return None
+    stuck = max(0, int(envfile.number("DUBSTUDIO_QUEUE_STUCK_SECONDS", 45)))
+    if watch.get("queued_since") is None:
+        watch["queued_since"] = float(started if started is not None else time.time())
+    if time.time() - float(watch["queued_since"]) >= stuck:
+        return "idle workers ignored the queue"
+    return None
 
 
 def stall_watch_if_silent(watch, snap, started=None):
