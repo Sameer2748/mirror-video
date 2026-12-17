@@ -5,7 +5,7 @@
 # no GPU here. ffmpeg is still installed because a few small reads (probe, waveform) use it.
 FROM python:3.11-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app/backend

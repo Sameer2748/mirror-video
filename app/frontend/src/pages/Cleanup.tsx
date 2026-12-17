@@ -11,6 +11,7 @@ type Status = {
   engine: string;
   caption_styles?: { id: string; label: string }[];
   note?: string;
+  elastic?: { want?: number; queued?: number; in_flight?: number; max_gpu_slots?: number; idle_grace_s?: number };
 };
 type Episode = {
   id: number; number: number; state: string; show_code?: string; message?: string; reason?: string;
