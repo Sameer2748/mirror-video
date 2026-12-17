@@ -154,9 +154,40 @@ def test_signing_key_matches_the_published_example():
 def test_off_until_the_keys_are_there(env):
     from dubstudio import storage
     assert storage.configured() is False
-    assert env["client"].get("/api/storage/status").json()["configured"] is False
+    st = env["client"].get("/api/storage/status").json()
+    assert st["configured"] is False
+    assert "free_gb" in (st.get("disk") or {})
     with pytest.raises(RuntimeError):
         storage.put_bytes("x", b"y")
+
+
+def test_storage_clean_keeps_the_running_episode(env, tmp_path):
+    """The 200 GB Render disk is this box. Cleanup must not wipe the episode that is packing."""
+    import dubstudio.main as main
+    c = env["client"]
+    s = c.post("/api/shows", json={"name": "Disk", "code": "DISKCLN", "preset": "WBM"}).json()
+    work = tmp_path / "lib" / "work"
+    live = work / "DISKCLN_ep1"
+    parked = work / "DISKCLN_ep2"
+    live.mkdir(parents=True)
+    parked.mkdir(parents=True)
+    (live / "src.mp4").write_bytes(b"LIVE")
+    parked_vid = parked / "old.mp4"
+    parked_vid.write_bytes(b"OLD" * 40)
+    (parked / "segs").mkdir()
+    (parked / "segs" / "000.mp4").write_bytes(b"S" * 20)
+    e1 = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 1, "output_dir": str(tmp_path / "out1")}).json()
+    e2 = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 2, "output_dir": str(tmp_path / "out2")}).json()
+    main.db().update("episodes", e1["id"], status="processing", work_dir=str(live), output_dir=str(tmp_path / "out1"))
+    main.db().update("episodes", e2["id"], status="review", work_dir=str(parked), output_dir=str(tmp_path / "out2"))
+    main.db().insert("assets", episode_id=e2["id"], kind="src_video", path=str(parked_vid), role="input",
+                     r2_key="shows/DISKCLN/ep2/old.mp4", size=parked_vid.stat().st_size)
+    out = c.post("/api/storage/clean").json()
+    assert out["ok"] is True
+    assert e1["id"] in out["keep"]
+    assert (live / "src.mp4").exists()
+    assert not parked_vid.exists()
+    assert "free_gb" in (out.get("disk") or {})
 
 
 def test_put_get_head_list_and_delete(r2):
@@ -1067,6 +1098,20 @@ def test_daily_cleanup_drops_done_episode_leftovers_and_keeps_active(tmp_path, m
     assert fresh_tar.exists()
     assert (live_w / "segs" / "000.mp4").exists()
     assert (live_w / "src.mp4").exists()
+
+
+def test_disk_report_reads_this_box(tmp_path, monkeypatch):
+    import shutil
+    from dubstudio import storage
+    lib = tmp_path / "library"
+    lib.mkdir()
+    monkeypatch.setattr(shutil, "disk_usage",
+                        lambda p: type("U", (), {"free": 5.2e9, "used": 194.8e9, "total": 200e9})())
+    out = storage.disk_report(lib)
+    assert out["ok"] is True
+    assert out["free_gb"] == 5.2
+    assert out["used_gb"] == 194.8
+    assert out["total_gb"] == 200.0
 
 
 def test_maybe_daily_cleanup_runs_once_per_day(tmp_path, monkeypatch):
