@@ -2117,6 +2117,73 @@ def test_config_sentences_srt_is_a_signed_get_even_when_small_and_local(tmp_path
     assert any("/work/BODDEUS_EP2_DE_sentences.srt" in (d.get("dests") or []) for d in dests)
 
 
+def test_work_srt_names_from_profile_even_without_config(tmp_path):
+    """mksrt writes {SHOW}_EP{N}_{DE,EN}.srt and *_sentences.srt. Those names must be known
+    before config.json lists them, so the CPU can PUT them the moment that step finishes."""
+    show = {"code": "BODDEUS", "profile": {
+        "file_prefix": "{SHOW}_EP{N}_{D}", "labels": "DE,US", "dub_label": "DE", "src_lang": "en",
+    }}
+    ep = {"id": 5184, "number": 2, "work_dir": str(tmp_path / "w"), "output_dir": str(tmp_path / "o")}
+    (tmp_path / "w").mkdir()
+    names = cloud._work_srt_names(show, ep)
+    for want in ("BODDEUS_EP2_DE.srt", "BODDEUS_EP2_DE_sentences.srt",
+                 "BODDEUS_EP2_EN.srt", "BODDEUS_EP2_EN_sentences.srt"):
+        assert want in names
+    assert "BODDEUS_EP2_DE_english_google.srt" not in names
+
+
+def test_chain_driver_puts_srts_after_each_step():
+    """JSON used to ride in work_sync; SRTs stayed on the rented disk and vanished on a later fail."""
+    assert 'n.endswith(".srt")' in cloud.CHAIN_DRIVER
+    assert "srt_puts" in cloud.CHAIN_DRIVER
+    assert "SRT PUT" in cloud.CHAIN_DRIVER
+    assert "push_work()" in cloud.CHAIN_DRIVER
+
+
+def test_episode_cpu_chain_carries_srt_put_urls(tmp_path, monkeypatch):
+    """The chain JSON that travels with the job must include signed PUTs for the mksrt SRTs."""
+    work = tmp_path / "work/BOD_ep2"
+    out = tmp_path / "out/ep2"
+    work.mkdir(parents=True)
+    out.mkdir(parents=True)
+    (work / "config.json").write_text("{}")
+    (work / "manifest_groups.json").write_text("{}")
+    show = {"code": "BODDEUS", "profile": {
+        "file_prefix": "{SHOW}_EP{N}_{D}", "labels": "DE,US", "dub_label": "DE", "src_lang": "en",
+    }}
+    ep = {"id": 5184, "number": 2, "work_dir": str(work), "output_dir": str(out)}
+    cfg = FakeCfg(tmp_path)
+    bucket = tmp_path / "bucket"
+    sent = {}
+
+    def fake_wait(ids, **kw):
+        with tarfile.open(cloud_tar(bucket, "episode_cpu", "work_in")) as t:
+            sent["jobs"] = json.loads(t.extractfile("_cloud_chain.json").read())
+        back = cloud_tar(bucket, "episode_cpu", "work_out")
+        back.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(back, "w:gz") as t:
+            pass
+        return {"j": {"output": {"ok": True, "rc": 0, "seconds": 1, "sent": {}}}}, {}
+
+    monkeypatch.setattr(cloud, "submit", lambda *a, **k: "j")
+    monkeypatch.setattr(cloud, "wait", fake_wait)
+    monkeypatch.setattr(cloud.storage, "work_key", lambda s, e, rel: str(rel))
+    monkeypatch.setattr(cloud.storage, "presign", lambda key, *a, **k: f"https://r2/{key}")
+    monkeypatch.setattr(cloud.storage, "put_file", lambda p, key: (bucket / key).parent.mkdir(parents=True, exist_ok=True)
+                        or shutil.copy(p, bucket / key))
+    monkeypatch.setattr(cloud, "_file_in_cloud", lambda db, s, e, path: f"input/{Path(path).name}")
+    (cfg.scripts).mkdir(parents=True, exist_ok=True)
+    (cfg.scripts / "dubstitch.py").write_text("# stub\n")
+    cloud.run_chain({}, show, ep, [
+        ("mksrt_dub", [cfg.pipeline_python, str(cfg.scripts / "dubstitch.py"), "mksrt", "--work", str(work)]),
+    ], cfg, log=lambda m: None, name="episode_cpu")
+    puts = sent["jobs"].get("srt_puts") or {}
+    assert "BODDEUS_EP2_DE.srt" in puts
+    assert "BODDEUS_EP2_DE_sentences.srt" in puts
+    assert puts["BODDEUS_EP2_DE.srt"].startswith("https://r2/")
+    assert sent["jobs"].get("work_sync_put")
+
+
 def test_ensure_work_refuses_to_send_without_config(tmp_path, monkeypatch):
     """Wrong data: empty work dir and no R2 files. Fail this step; do not pack a tar and do not Process again."""
     show, ep = _episode(tmp_path)
