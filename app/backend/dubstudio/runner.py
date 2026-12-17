@@ -346,13 +346,19 @@ class Runner:
         return max(n, slots) if slots else n
 
     def active_episodes(self):
-        """Episodes using the machine now. An episode parked at a gate (Check matching, Ready for review) is not:
-        it is waiting for a person, so the next episode in the line may start."""
+        """Farm visits in Working. Website-only (publish, decisions, review) do not fill max_active."""
+        from . import cloud
         ids = []
         for r in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
-            if self._person_gate_kind(self._jobs_for_run(r["id"])):
+            jobs = self._jobs_for_run(r["id"])
+            if self._person_gate_kind(jobs):
                 continue
-            ids.append(r["id"])
+            if self._farm_in_flight(jobs):
+                ids.append(r["id"])
+                continue
+            nxt = self._next_startable(jobs)
+            if nxt and cloud.farm_lane(nxt.get("step"), nxt.get("resource")):
+                ids.append(r["id"])
         return ids
 
     def _jobs_for_run(self, ep_id):
@@ -445,11 +451,17 @@ class Runner:
         return (n or {}).get("n", 0) + 1
 
     def _episode_lane(self, ep_id):
-        """other / render / gpu from the next startable visit. None = website / gate / publish."""
+        """other / render / gpu from the in-flight farm visit, else the next startable. None = website."""
         jobs = self._jobs_for_run(ep_id)
         if self._person_gate_kind(jobs):
             return None
         from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            lane = cloud.farm_lane(j.get("step"), j.get("resource"))
+            if lane:
+                return lane
         nxt = self._next_startable(jobs)
         if nxt:
             return cloud.farm_lane(nxt.get("step"), nxt.get("resource"))
@@ -461,21 +473,23 @@ class Runner:
         resource = next((j.get("resource") for j in jobs if j.get("step") == step), None)
         return cloud.farm_lane(step, resource)
 
-    def _visit_in_flight(self, jobs):
-        """True when a visit is packing, on a box, or already has a RunPod ticket."""
+    def _farm_in_flight(self, jobs):
+        """True when a farm visit is packing, on a box, or already has a RunPod ticket."""
         from . import cloud
         for j in jobs or []:
             if j.get("status") != "running":
                 continue
-            msg = j.get("message") or ""
-            if cloud.waiting_on_rented_cpu(msg):
+            if cloud.farm_lane(j.get("step"), j.get("resource")):
                 return True
-            if (cloud.holds_cpu_machine(j.get("step")) or j.get("step") == "facemap"
-                    or j.get("resource") == "gpu"):
-                return True
-            if msg in ("starting", "packing files") or "sending the files" in msg:
-                return True
-            if j.get("step") in cloud.WEBSITE_ONLY:
+        return False
+
+    def _visit_in_flight(self, jobs):
+        """True when a visit is packing, on a box, or already has a RunPod ticket."""
+        from . import cloud
+        if self._farm_in_flight(jobs):
+            return True
+        for j in jobs or []:
+            if j.get("status") == "running" and j.get("step") in cloud.WEBSITE_ONLY:
                 return True
         return False
 
@@ -506,18 +520,29 @@ class Runner:
             return False
         return True
 
-    def _yield_unsent_visits(self):
-        """Park processing episodes with no in-flight visit so they do not fill max_active empty."""
+    def _should_park_unsent(self, jobs):
+        """Empty farm chips must not sit in Working. Website-only visits may keep processing."""
         from . import cloud
+        if self._person_gate_kind(jobs) or self._farm_in_flight(jobs):
+            return False
+        nxt = self._next_startable(jobs)
+        if nxt and nxt.get("step") in cloud.WEBSITE_ONLY:
+            return False
+        if nxt and cloud.farm_lane(nxt.get("step"), nxt.get("resource")):
+            return True
+        for j in jobs or []:
+            if j.get("status") != "waiting":
+                continue
+            if cloud.farm_lane(j.get("step"), j.get("resource")):
+                return True
+        return not jobs
+
+    def _yield_unsent_visits(self):
+        """Park processing episodes with no in-flight farm visit so they do not fill max_active empty."""
         extra = []
         for row in self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id"):
-            jobs = self._jobs_for_run(row["id"])
-            if self._person_gate_kind(jobs) or self._visit_in_flight(jobs):
-                continue
-            nxt = self._next_startable(jobs)
-            if not nxt or nxt.get("step") in cloud.WEBSITE_ONLY:
-                continue
-            extra.append(row)
+            if self._should_park_unsent(self._jobs_for_run(row["id"])):
+                extra.append(row)
         if not extra:
             return
         ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
@@ -534,8 +559,12 @@ class Runner:
         return self.max_active()
 
     def _lane_count(self, lane):
+        """In-flight farm visits only. Unsent chips and website-only must not fill the cap."""
         n = 0
         for r in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            jobs = self._jobs_for_run(r["id"])
+            if not self._farm_in_flight(jobs):
+                continue
             if self._episode_lane(r["id"]) == lane:
                 n += 1
         return n
@@ -549,7 +578,16 @@ class Runner:
         from . import spend_gate
         if spend_gate.held():
             return False
-        lane = self._episode_lane(ep_id) or "other"
+        from . import cloud
+        lane = self._episode_lane(ep_id)
+        if not lane:
+            jobs = self._jobs_for_run(ep_id)
+            nxt = self._next_startable(jobs)
+            if nxt and nxt.get("step") in cloud.WEBSITE_ONLY:
+                return True
+            if jobs:
+                return True
+            lane = "other"
         if ep_id in {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")} \
                 and self._episode_lane(ep_id) == lane:
             return True
@@ -594,7 +632,7 @@ class Runner:
         overflow = []
         for lane in lanes:
             cap = self._lane_cap(lane)
-            group = [r for r in rows if (self._episode_lane(r["id"]) or "other") == lane]
+            group = [r for r in rows if self._episode_lane(r["id"]) == lane]
             if lane != "other" and not cloud.cpu_pools_split():
                 continue
             if len(group) <= cap:
@@ -758,7 +796,6 @@ class Runner:
         d = db or self.db
         rows = d.q("SELECT e.id, e.number, e.status, e.queued, s.code, s.name, s.owner_id FROM episodes e "
                    "JOIN shows s ON s.id=e.show_id WHERE e.status IN ('queued','processing') ORDER BY e.queued, e.id")
-        active = set(self.active_episodes())
         jobs_by, agg_by = {}, {}
         if rows:
             ids = [r["id"] for r in rows]
@@ -771,7 +808,7 @@ class Runner:
                     f"GROUP BY j.episode_id", ids):
                 agg_by[r["episode_id"]] = r
             for j in d.q(
-                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message FROM jobs j "
+                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.resource, j.needs, j.ord FROM jobs j "
                     f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
                     f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
                     f"WHERE j.status IN ('running','needs_input','failed','waiting','blocked') "
@@ -779,6 +816,7 @@ class Runner:
                 jobs_by.setdefault(j["episode_id"], []).append(j)
         out = []
         from .visits import live_for_jobs, display_status
+        from . import cloud as _cloud
         for r in rows:
             jobs = jobs_by.get(r["id"]) or []
             live = live_for_jobs(jobs)
@@ -786,7 +824,14 @@ class Runner:
             steps = int(agg.get("steps") or 0)
             done = int(agg.get("steps_done") or 0)
             msg = live["message"] or ""
-            out.append({**r, "working": r["id"] in active, "step": live["step"],
+            working = False
+            if r["status"] == "processing" and not self._person_gate_kind(jobs):
+                if self._farm_in_flight(jobs):
+                    working = True
+                else:
+                    nxt = self._next_startable(jobs)
+                    working = bool(nxt and _cloud.farm_lane(nxt.get("step"), nxt.get("resource")))
+            out.append({**r, "working": working, "step": live["step"],
                         "step_label": live["label"], "step_message": msg[:400] if msg else live["message"],
                         "display_status": display_status(r["status"], jobs),
                         "steps_done": done, "steps": steps,
@@ -1378,8 +1423,7 @@ class Runner:
             with self.lock:
                 self._job_threads[j["id"]] = th
             th.start()
-        # After starting work already in flight: park empty processing visits, then
-        # admit only as many as this tick can pack.
+        # Park empty farm chips, then admit only as many as this tick can pack.
         self._yield_unsent_visits()
         self.start_next()
         self._episode_status()
