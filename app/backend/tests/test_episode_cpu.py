@@ -182,6 +182,57 @@ def test_one_cpu_packs_render_before_qc_when_head_is_whisper(monkeypatch, tmp_pa
     assert "wait_review" in names
 
 
+def test_one_cpu_skips_failed_whisper_when_packing_from_render(monkeypatch, tmp_path):
+    """QC-retry leaves mksrt_dub failed. Packing that failed Whisper job first made
+    covered[0] != render, so the kick never sent the episode."""
+    from dubstudio import episode_cpu, storage
+
+    monkeypatch.setattr(storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(storage, "presign", lambda *a, **k: "https://example/signed")
+    monkeypatch.setattr(episode_cpu.cloud, "stage_scene", lambda work: work / "slowfix_edit.py")
+
+    class DB:
+        def q(self, sql, args):
+            return rows
+
+    class Runner:
+        db = DB()
+
+        def episode_context(self, eid):
+            return ({"code": "BODDEUS"}, {"id": eid, "number": 2, "work_dir": str(tmp_path),
+                                          "output_dir": str(tmp_path)},
+                    {"src_video": "/src.mp4", "dub_audio": "/dub.mp3"})
+
+        def _expand(self, cmd):
+            return list(cmd)
+
+        def _translate_needs_dynsrt(self, j):
+            return False
+
+        def _tail_commands(self, j, by, work):
+            assert j["step"] == "render"
+            return ([("before_render", ["before"]), ("render", ["render"])], [])
+
+        def _tail_closing(self, *a, **k):
+            return ([("qc", ["qc"])], [])
+
+    rows = [
+        {"id": 1, "episode_id": 9, "run": 1, "step": "ingest", "status": "done", "params": {}},
+        {"id": 2, "episode_id": 9, "run": 1, "step": "mksrt_dub", "status": "failed",
+         "params": {"cmd": ["{py}", "{scripts}/mksrt.py"]}},
+        {"id": 3, "episode_id": 9, "run": 1, "step": "render", "status": "waiting",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "render"]}},
+        {"id": 4, "episode_id": 9, "run": 1, "step": "qc", "status": "waiting",
+         "params": {"cmd": ["{py}", "qc_final.py"]}},
+    ]
+    named, covered, order = episode_cpu.commands(Runner(), rows[2])
+    names = [n for n, _ in named]
+    assert "mksrt_dub" not in names
+    assert names[0] == "before_render"
+    assert "render" in covered and "qc" in covered
+    assert covered[0] != "render"
+
+
 def test_lipgpu_ships_this_repo_file(tmp_path):
     from dubstudio import cloud
     cmd = cloud.point_lipgpu_at_staged(["{py}", "/opt/dubstudio/scripts/lipgpu.py", "--video", "/v"], tmp_path)

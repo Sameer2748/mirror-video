@@ -661,6 +661,65 @@ def test_hold_does_not_start_a_second_pack(tmp_path, monkeypatch):
     assert started == []
 
 
+def test_hold_starts_render_when_covered_leads_with_before_render(tmp_path, monkeypatch):
+    """Packing from render inserts before_render first. That is not a job row; start render."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.wants", lambda episode_id: True)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=2, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="ingest", ord=1, status="done",
+              needs=[], resource="cpu", params={})
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=2, status="failed",
+              needs=[], resource="cpu", params={})
+    jid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=20, status="waiting",
+                    needs=[], resource="cpu", params={})
+    monkeypatch.setattr("dubstudio.episode_cpu.commands",
+                        lambda runner, j: ([("before_render", ["x"]), ("render", ["y"])],
+                                           ["before_render", "render"],
+                                           ["before_render", "render"]))
+    r = Runner(db)
+    started = []
+    r._start_episode_cpu = lambda *a, **k: started.append(a[0]["step"])
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._one_cpu_hold(row) is True
+    assert started == ["render"]
+
+
+def test_kick_sends_render_even_if_failed_whisper_has_watch_ids(tmp_path, monkeypatch):
+    """Leftover cloud_watch on failed mksrt_dub used to skip the whole episode."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.one_cpu_on", lambda: True)
+    monkeypatch.setattr("dubstudio.episode_cpu.wants", lambda episode_id: True)
+    monkeypatch.setattr("dubstudio.cloud.pack_limit", lambda kind: 8)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=2, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="ingest", ord=1, status="done",
+              needs=[], resource="cpu", params={})
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=2, status="failed",
+              needs=[], resource="cpu",
+              params={"cloud_watch": {"visit_name": "episode_cpu", "ids": ["old"]}})
+    jid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=20, status="waiting",
+                    needs=[], resource="cpu", params={})
+    db.insert("jobs", episode_id=eid, run=1, step="qc", ord=21, status="waiting",
+              needs=[], resource="cpu", params={})
+    monkeypatch.setattr("dubstudio.episode_cpu.commands",
+                        lambda runner, j: ([("before_render", ["x"]), ("render", ["y"]), ("qc", ["z"])],
+                                           ["before_render", "render", "qc"],
+                                           ["before_render", "render", "qc"]))
+    r = Runner(db)
+    started = []
+    r._start_episode_cpu = lambda *a, **k: started.append(a[0]["step"])
+    r._kick_one_cpu()
+    th = r._job_threads.get(jid)
+    if th is not None:
+        th.join(2)
+    assert started == ["render"]
+
+
 def test_skipped_story_beat_still_allows_analyze_rematch(tmp_path, monkeypatch):
     """Rerun-from analyze marks story_beat skipped. That must not empty the match visit."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
