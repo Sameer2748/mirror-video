@@ -292,6 +292,29 @@ def test_render_hungry_only_when_packing_or_on_a_machine(monkeypatch):
     assert cloud.cpu_send_weight("render", "sending the files to a rented machine") == 1
 
 
+def test_split_render_pool_does_not_block_other_work(monkeypatch):
+    """A dedicated render endpoint leaves the 40 other CPUs free even when 12 renders run."""
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu", "RUNPOD_CPU_RENDER_ENDPOINT": "rnd"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 40, "DUBSTUDIO_RENDER_MAX": 12,
+    }.get(k, d))
+    assert cloud.cpu_pools_split()
+    assert cloud.kind_for("render") == "cpu_render"
+    assert cloud.kind_for("check") == "cpu_render"
+    assert cloud.kind_for("mksrt_dub") == "cpu"
+    assert cloud.kind_for("facemap") == "gpu"
+    assert cloud.holds_cpu_machine("render")
+    f = cloud.cpu_farm()
+    assert f["split"] and f["other"] == 40 and f["render_max"] == 12
+    assert cloud.allow_cpu_send("mksrt_src", 12, 20, True, 1)
+    assert not cloud.allow_cpu_send("render", 12, 0, True, 1)
+    assert cloud.allow_cpu_send("render", 11, 40, True, 1)
+    assert not cloud.allow_cpu_send("lip_gpu", 0, 36, False, 8)
+    assert cloud.counts_against_cpu_slots("mksrt_src")
+    assert not cloud.counts_against_cpu_slots("render")
+
+
 def test_farm_has_no_workers():
     assert cloud.farm_has_no_workers(None) is False
     assert cloud.farm_has_no_workers({"workers": {"running": 0}, "jobs": {"inProgress": 0}}) is True

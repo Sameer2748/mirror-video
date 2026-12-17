@@ -7,7 +7,8 @@ A job is one step -- or one piece of a long step -- of one episode:
 
 Two images, and the app picks the endpoint rather than the image name:
 
-  sameer27488/dubstudio-worker:pipeline   CPU. Lip scan, Whisper, and the other CPU steps. On RUNPOD_CPU_ENDPOINT.
+  sameer27488/dubstudio-worker:pipeline   CPU. Lip scan, Whisper, match/cut on RUNPOD_CPU_ENDPOINT.
+  sameer27488/dubstudio-worker:pipeline   CPU render tail on RUNPOD_CPU_RENDER_ENDPOINT (optional second pool).
   sameer27488/dubstudio-worker:face-gpu    CUDA 13. Face map only (InsightFace buffalo_l + yolo26l). On RUNPOD_GPU_ENDPOINT.
 
 Nothing is downloaded while a job runs. **No key ever leaves this machine** unless CLOUD_AI is on, and then only the
@@ -18,7 +19,8 @@ machine are slower than one, because the lip scan is CPU-bound).
 
 Settings (app/.env):
   RUNPOD_API_KEY        the account key
-  RUNPOD_CPU_ENDPOINT   the CPU image endpoint
+  RUNPOD_CPU_ENDPOINT   the CPU image endpoint (Whisper, lip, match, cut)
+  RUNPOD_CPU_RENDER_ENDPOINT  optional second CPU pool used only for the render tail
   RUNPOD_GPU_ENDPOINT   the face-gpu image endpoint
   CLOUD_STEPS           which steps go to the cloud, e.g. "lip_gpu,mksrt_src,mksrt_dub,facemap"
                         "match", "cut", "scene" and "tail" are whole visits (one machine each); "all" is every visit
@@ -99,10 +101,25 @@ def capable(step):
 # The face map runs on its own CUDA image (`app/worker/Dockerfile.gpu`): the CPU pipeline image has no insightface
 # or ultralytics, so without a GPU endpoint the face map stays here rather than failing on a worker.
 GPU_STEPS = {"facemap"}
+# Render tail + a later QC/check retry. Match/cut/lip stay on RUNPOD_CPU_ENDPOINT.
+RENDER_KIND_STEPS = set(ONE_MACHINE) | set(CHAIN) | {"dynsrt"}
+
+
+def cpu_pools_split():
+    """True when render has its own RunPod CPU endpoint (12 boxes), not a slice of the other pool."""
+    return available("cpu_render")
 
 
 def kind_for(step):
-    return "gpu" if step in GPU_STEPS else "cpu"
+    if step in GPU_STEPS:
+        return "gpu"
+    if cpu_pools_split() and step in RENDER_KIND_STEPS:
+        return "cpu_render"
+    return "cpu"
+
+
+def is_cpu_kind(kind):
+    return kind in ("cpu", "cpu_render")
 
 
 def stretch(name):
@@ -174,9 +191,12 @@ def holds_cpu_machine(step):
     One episode must not also send Whisper/proxy/translate while that is happening."""
     if step in ("lip_gpu", "lip_mesh", "lip_merge"):
         return True
-    if claimed_by_stretch(step) and kind_for(step) == "cpu":
+    k = kind_for(step)
+    if k == "cpu_render":
         return True
-    return bool(enabled_for(step) and kind_for(step) == "cpu")
+    if claimed_by_stretch(step) and is_cpu_kind(k):
+        return True
+    return bool(enabled_for(step) and is_cpu_kind(k))
 
 
 def lip_episode_budget(cpu_slots=None, n_pieces=None):
@@ -217,11 +237,16 @@ def cpu_send_weight(step, message=""):
 
 
 def cpu_farm():
-    """One CPU endpoint: other steps vs render, with a render reserve.
+    """How many boxes each CPU pool may take.
 
-    Borrow of the render slice is allowed only when no render is packing or on a box.
-    A waiting/ready render must not hold those boxes empty.
+    Split (RUNPOD_CPU_RENDER_ENDPOINT set): 40 other + 12 render, no shared reserve.
+    One pool: other vs render_max with optional borrow of the render slice.
     """
+    if cpu_pools_split():
+        other = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 40)))
+        render_max = max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 12)))
+        return {"workers": other + render_max, "render_max": render_max, "reserve": 0, "borrow": 0,
+                "other": other, "split": True}
     workers = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 55)))
     render_max = max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 25)))
     reserve = max(0, int(envfile.number("DUBSTUDIO_RENDER_RESERVE", 10)))
@@ -229,25 +254,32 @@ def cpu_farm():
     render_max = min(render_max, workers)
     reserve = min(reserve, render_max)
     borrow = min(borrow, max(0, render_max - reserve))
-    return {"workers": workers, "render_max": render_max, "reserve": reserve, "borrow": borrow}
+    return {"workers": workers, "render_max": render_max, "reserve": reserve, "borrow": borrow,
+            "other": workers - render_max, "split": False}
 
 
 def cpu_boxes_in_use(jobs):
     """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight."""
-    snap = None
     try:
-        snap = health_cached("cpu")
+        ghosts_cpu = farm_has_no_workers(health_cached("cpu"))
     except Exception:
-        snap = None
-    ghosts = farm_has_no_workers(snap)
+        ghosts_cpu = False
+    ghosts_render = ghosts_cpu
+    if cpu_pools_split():
+        try:
+            ghosts_render = farm_has_no_workers(health_cached("cpu_render"))
+        except Exception:
+            ghosts_render = False
     render = other = 0
     for o in jobs or []:
         if o.get("status") != "running" or not holds_cpu_machine(o.get("step")):
             continue
+        k = kind_for(o.get("step"))
+        ghosts = ghosts_render if k == "cpu_render" else ghosts_cpu
         if ghosts and waiting_on_rented_cpu(o.get("message")):
             continue
         w = cpu_job_weight(o.get("step"))
-        if o.get("step") == "render":
+        if k == "cpu_render" or o.get("step") == "render":
             render += w
         else:
             other += w
@@ -287,8 +319,10 @@ def render_occupying(jobs):
 
 
 def other_cpu_cap(render_hungry):
-    """How many non-render CPU boxes may run. Hungry render keeps the render_max slice."""
+    """How many non-render CPU boxes may run. Split pools ignore render_hungry."""
     f = cpu_farm()
+    if f.get("split"):
+        return f["other"]
     cap = f["workers"] - f["render_max"]
     if not render_hungry:
         cap += f["borrow"]
@@ -296,14 +330,24 @@ def other_cpu_cap(render_hungry):
 
 
 def allow_cpu_send(step, render_n, other_n, render_hungry, weight=None):
-    """True if starting this step still fits the farm split."""
+    """True if starting this step still fits its pool."""
     w = int(weight if weight is not None else cpu_job_weight(step))
     f = cpu_farm()
+    render_step = kind_for(step) == "cpu_render" or step == "render"
+    if f.get("split"):
+        if render_step:
+            return render_n + w <= f["render_max"]
+        return other_n + w <= f["other"]
     if render_n + other_n + w > f["workers"]:
         return False
-    if step == "render":
+    if render_step:
         return render_n + w <= f["render_max"]
     return other_n + w <= other_cpu_cap(render_hungry)
+
+
+def counts_against_cpu_slots(step):
+    """Website cpu_slots track the other-process pool. Render has its own 12-box pool when split."""
+    return kind_for(step) != "cpu_render"
 
 
 def farm_has_no_workers(snap):
@@ -383,6 +427,8 @@ def account_usage(ttl=60):
                 "throttled": int(w.get("throttled") or 0)}
     out = {"balance": me.get("clientBalance"), "spend_per_hr": me.get("currentSpendPerHr"),
            "lifetime": me.get("clientLifetimeSpend"), "cpu": workers(cpu), "gpu": workers(gpu)}
+    if cpu_pools_split():
+        out["cpu_render"] = workers(health_cached("cpu_render"))
     _account_memo = (now_t, out)
     return out
 
@@ -2941,7 +2987,7 @@ def _fill_tokens(arg, places):
     return arg
 
 
-def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeout=7200, kind="cpu",
+def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeout=7200, kind=None,
               name="render_tail", release_log=None, defer_wait=False):
     """Run several pipeline steps on ONE rented machine, in order. -> the worker's answer.
 
@@ -2949,6 +2995,8 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     locally. They go up as one job; only what the last step changed comes back -- which for the render visit
     is the videos. The pipeline scripts themselves are not touched. `name` is the job name (`match`, `cut`,
     `render_tail`), so two visits do not share one upload."""
+    if not kind:
+        kind = kind_for("render") if name in CHAIN_NAMES or name == "render_tail" else "cpu"
     W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
     _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
     ensure_work_for_cloud(show, ep, name, log=log)

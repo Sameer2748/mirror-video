@@ -1037,7 +1037,8 @@ class Runner:
         chain_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and o["step"] in cloud.CHAIN}
         cloud_busy = {o["episode_id"] for o in jobs if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])}
         cloud_load = sum(cloud.cpu_send_weight(o["step"], o.get("message")) for o in jobs
-                         if o["status"] == "running" and cloud.holds_cpu_machine(o["step"]))
+                         if o["status"] == "running" and cloud.holds_cpu_machine(o["step"])
+                         and cloud.counts_against_cpu_slots(o["step"]))
         lip_running = sum(1 for o in jobs if o["status"] == "running" and o["step"] == "lip_gpu")
         render_n, other_n = cloud.cpu_boxes_in_use(jobs)
         render_hungry = cloud.render_occupying(jobs)
@@ -1135,12 +1136,12 @@ class Runner:
                 if not cloud.allow_cpu_send(j["step"], render_n, other_n, render_hungry, box_w):
                     continue
                 weight = cloud.cpu_send_weight(j["step"], j.get("message"))
-                if cloud_load + weight > (slots.get("cpu") or 0):
+                if cloud.counts_against_cpu_slots(j["step"]) and cloud_load + weight > (slots.get("cpu") or 0):
                     continue
                 if packing >= PACK_AT_ONCE:
                     continue
                 # 181 IN_QUEUE + idle boxes: more sends will not get a worker. wait() resubmits stuck tickets.
-                if cloud.factory_queue_full():
+                if cloud.factory_queue_full(cloud.kind_for(j["step"])):
                     continue
             res = j["resource"]
             if res in slots and busy.get(res, 0) >= slots[res]:
@@ -1151,7 +1152,7 @@ class Runner:
                 cloud_busy.add(j["episode_id"])
                 cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
                 packing += 1
-                if j["step"] == "render":
+                if cloud.kind_for(j["step"]) == "cpu_render" or j["step"] == "render":
                     render_n += box_w
                     render_hungry = True
                 else:
