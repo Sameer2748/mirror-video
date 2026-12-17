@@ -1335,9 +1335,14 @@ class Runner:
                 "SELECT id FROM episodes WHERE status='processing' ORDER BY number, id")]
         else:
             ids = list(episode_cpu.episode_ids())
+        room = cloud.pack_limit("cpu")
+        packing = getattr(self, "_one_cpu_packing", None)
+        if packing is None:
+            self._one_cpu_packing = packing = set()
+        room = max(0, room - len(packing))
         sent = 0
         for eid in ids:
-            if sent:
+            if sent >= room:
                 break
             if not episode_cpu.wants(eid):
                 continue
@@ -1371,7 +1376,13 @@ class Runner:
             if not named or head["step"] != (covered or [None])[0]:
                 continue
             print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
-            self._start_episode_cpu(head, named, covered, order)
+            self._one_cpu_packing.add(eid)
+            def go(head=head, named=named, covered=covered, order=order, eid=eid):
+                try:
+                    self._start_episode_cpu(head, named, covered, order)
+                finally:
+                    self._one_cpu_packing.discard(eid)
+            threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}").start()
             sent += 1
 
     def _tick(self):
