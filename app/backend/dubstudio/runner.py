@@ -2286,11 +2286,27 @@ class Runner:
             snapshot_latest_groups(ep["work_dir"])
         self._finish_cloud_watch(j, watch)
 
+    def _qc_fail_line(self, log_path):
+        if not log_path or not Path(log_path).is_file():
+            return ""
+        try:
+            lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+        except Exception:
+            return ""
+        qc = [ln.strip() for ln in lines if ln.startswith("QC ") and "FAIL" in ln]
+        return "; ".join(qc)[:180]
+
     def _finish_cloud_watch(self, j, watch):
         ids = watch.get("to_mark") or []
         if ids:
             rows = [self.db.one("SELECT * FROM jobs WHERE id=?", (i,)) for i in ids]
             rows = [r for r in rows if r]
+            qc_note = self._qc_fail_line(j.get("log_path"))
+            if qc_note:
+                failed_qc = [r for r in rows if r.get("step") == "qc"]
+                for r in failed_qc:
+                    self._set(r, status="failed", finished=now(), message=qc_note)
+                rows = [r for r in rows if r.get("step") != "qc"]
             msg = "done on a rented machine"
             self._mark_visit(rows, msg)
             self._copy_chain_logs(j.get("log_path"), rows)

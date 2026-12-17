@@ -747,18 +747,28 @@ def step_wait_message(label, info):
     return f"{label}: waiting for a free machine"
 
 
-def visit_can_close(show, ep, log_text=""):
-    """True when the rented render tail already finished: CHAIN OK (or final check) and the three masters are on R2.
-
-    Odyssey DE: the worker PUT the videos, then the work tar was truncated or RunPod stayed IN_PROGRESS.
-    Renting again held the box while check/publish stayed waiting."""
-    text = str(log_text or "")
-    if "CHAIN OK" not in text and "FINAL CHECK PASSED" not in text:
-        return False
+def masters_already_up(show, ep):
+    """True when the three final videos are already in R2."""
     try:
         return not storage.masters_missing_from_cloud(show, ep)
     except Exception:
         return False
+
+
+def visit_can_close(show, ep, log_text=""):
+    """True when the rented render tail already finished and the three masters are on R2.
+
+    CHAIN OK or the final check is the normal close. QC can exit 1 after it has already
+    saved the sheet and the worker has already PUT the three videos. Those masters are
+    enough to close. Renting again held the box while check and publish stayed waiting."""
+    text = str(log_text or "")
+    if not masters_already_up(show, ep):
+        return False
+    if "CHAIN OK" in text or "FINAL CHECK PASSED" in text:
+        return True
+    # QC findings are a failed check, not a missing video. The line above already
+    # required the three masters.
+    return "QC " in text and "FAIL" in text
 
 
 def _status_log(st):
@@ -2980,7 +2990,10 @@ def apply_command_result(db, show, ep, watch, st, log=print):
         res = {"log": res}
     if res.get("log"):
         log(res["log"])
-    if visit_can_close(show, ep, res.get("log") or ""):
+    if visit_can_close(show, ep, res.get("log") or "") or (
+            (st or {}).get("status") == "COMPLETED" and masters_already_up(show, ep)):
+        if not visit_can_close(show, ep, res.get("log") or ""):
+            log("the three videos are already in the cloud; closing this render")
         res["ok"] = True
         res.setdefault("rc", 0)
 
