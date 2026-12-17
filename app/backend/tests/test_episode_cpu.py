@@ -54,6 +54,9 @@ def test_one_cpu_chain_uses_live_steps_and_waits_for_decisions_and_facemap(monke
     lip = dict(named)["lip_gpu"]
     assert any(str(c).endswith("lipgpu.py") for c in lip)
     assert order.index("wait_facemap") > order.index("lip_gpu")
+    handoff = dict(named)["wait_facemap"]
+    assert "HANDOFF uploaded" in handoff[2]
+    assert handoff[-1] == "{WORK}"
 
 
 def test_lipgpu_ships_this_repo_file(tmp_path):
