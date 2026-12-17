@@ -43,10 +43,12 @@ def test_one_cpu_chain_uses_live_steps_and_waits_for_decisions_and_facemap(monke
          "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "sheet", "--work", "{WORK}"]}},
         {"id": 5, "episode_id": 9, "run": 1, "step": "lip_gpu", "status": "waiting", "params": {}},
         {"id": 6, "episode_id": 9, "run": 1, "step": "facemap", "status": "waiting", "params": {}},
+        {"id": 7, "episode_id": 9, "run": 1, "step": "review", "status": "waiting", "params": {}},
     ]
     head = rows[1]
     named, covered, order = episode_cpu.commands(Runner(), head)
-    assert [n for n, _ in named] == ["mksrt_dub", "wait_decisions", "sheet", "lip_gpu", "wait_facemap"]
+    assert [n for n, _ in named] == [
+        "mksrt_dub", "wait_decisions", "sheet", "lip_gpu", "wait_facemap", "wait_review"]
     assert covered == ["mksrt_dub", "sheet", "lip_gpu"]
     assert "decisions" not in covered and "facemap" not in covered
     sheet = dict(named)["sheet"]
@@ -57,6 +59,9 @@ def test_one_cpu_chain_uses_live_steps_and_waits_for_decisions_and_facemap(monke
     handoff = dict(named)["wait_facemap"]
     assert "HANDOFF uploaded" in handoff[2]
     assert handoff[-1] == "{WORK}"
+    review = dict(named)["wait_review"]
+    assert "EDITLIST uploaded" in review[2]
+    assert "manifest_groups.json" in review
 
 
 def test_lipgpu_ships_this_repo_file(tmp_path):

@@ -378,7 +378,7 @@ class Runner:
             if j.get("status") != "running":
                 continue
             msg = j.get("message") or ""
-            if cloud.waiting_on_rented_cpu(msg):
+            if cloud.waiting_on_rented_cpu(msg) or self._review_hold(j):
                 continue
             if (cloud.holds_cpu_machine(j.get("step")) or j.get("step") == "facemap"
                     or j.get("resource") == "gpu"):
@@ -396,12 +396,15 @@ class Runner:
         jobs = list(jobs or [])
         if self._using_a_machine(jobs):
             return None
-        if any(j.get("status") == "running" for j in jobs):
+        if any(j.get("status") == "running" and not self._review_hold(j) for j in jobs):
             return None
-        gates = [j.get("step") for j in jobs if j.get("status") == "needs_input"]
+        gates = [j.get("step") for j in jobs
+                 if j.get("status") == "needs_input" and not self._review_hold(j)]
         if not gates:
             return None
-        extra = {j.get("step") for j in jobs if j.get("status") not in DONE | {"waiting", "blocked", "cancelled", "needs_input", "skipped"}}
+        parked = DONE | {"waiting", "blocked", "cancelled", "needs_input", "skipped"}
+        extra = {j.get("step") for j in jobs
+                 if j.get("status") not in parked and not self._review_hold(j)}
         if extra:
             return None
         if set(gates) <= {"review"}:
@@ -409,6 +412,17 @@ class Runner:
         if set(gates) <= {"review", "decisions", "story_beat"}:
             return "needs_input"
         return None
+
+    @staticmethod
+    def _review_hold(j):
+        """The one-CPU job is parked until a person presses Render. The sheet row still owns that job.
+
+        The review step itself is the gate, not the hold. Its own "ready for review" message must stay visible.
+        """
+        if (j.get("step") or "") == "review":
+            return False
+        msg = (j.get("message") or "").strip()
+        return msg == "STEP wait_review" or msg.startswith("ready for review")
 
     def _release_person_gates(self):
         """Move black-gap review / Check matching off Processing and pull the next queued episode."""
@@ -603,10 +617,8 @@ class Runner:
                 extra.append(row)
         if not extra:
             return
-        ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
-        front = (ahead["q"] - len(extra) * 0.001) if ahead and ahead.get("q") is not None else now()
         for i, r in enumerate(extra):
-            self._park(r["id"], queued_at=front + i * 0.001)
+            self._park(r["id"], queued_at=self._behind_the_line() + i * 0.001)
 
     def _lane_cap(self, lane):
         from . import cloud
@@ -650,6 +662,13 @@ class Runner:
                 and self._episode_lane(ep_id) == lane:
             return True
         return self._lane_has_room(lane)
+
+    def _behind_the_line(self):
+        """A queued time after the current line, so a parked episode does not become the next pick."""
+        row = self.db.one("SELECT MAX(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
+        if row and row.get("q") is not None:
+            return float(row["q"]) + 0.001
+        return now()
 
     def _park(self, ep_id, queued_at=None):
         """The cap is full. Leave this episode's jobs as they are and wait for a free slot.
@@ -706,11 +725,10 @@ class Runner:
         overflow = [r for r in overflow if r["id"] not in keep]
         if not overflow:
             return
-        # P4: do not park at queued=now (back of WBT/TGS). Sit in front of the existing line.
-        ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
-        front = (ahead["q"] - len(overflow) * 0.001) if ahead and ahead.get("q") is not None else now()
+        # Keep the ordered head. Parking used to insert these in front, so the scheduler
+        # picked the episodes that had just been bumped instead of the start of the line.
         for i, r in enumerate(overflow):
-            self._park(r["id"], queued_at=front + i * 0.001)
+            self._park(r["id"], queued_at=self._behind_the_line() + i * 0.001)
 
     def _next_queued(self, skipped=None):
         skipped = skipped or set()
@@ -785,10 +803,8 @@ class Runner:
         extra = waiters[keep:]
         if not extra:
             return
-        ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
-        front = (ahead["q"] - len(extra) * 0.001) if ahead and ahead.get("q") is not None else now()
         for i, r in enumerate(extra):
-            self._park(r["id"], queued_at=front + i * 0.001)
+            self._park(r["id"], queued_at=self._behind_the_line() + i * 0.001)
 
     def _run_still_open(self, ep_id):
         """True when the latest run still has a step to do (waiting / running / needs a person).
@@ -1791,9 +1807,13 @@ class Runner:
     def _reap_cloud_jobs(self, jobs):
         """Poll stored RunPod ids. Close the row when the machine finished (or R2 already has the files)."""
         for j in jobs:
-            if j.get("status") != "running":
-                continue
             watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            if j.get("status") == "running":
+                pass
+            elif j.get("status") == "needs_input" and watch.get("visit_name") == "episode_cpu":
+                pass
+            else:
+                continue
             if not watch.get("ids"):
                 continue
             try:
@@ -1815,7 +1835,7 @@ class Runner:
 
     def _one_cpu_watch(self, episode_id):
         for row in self.db.q(
-            "SELECT * FROM jobs WHERE episode_id=? AND status='running'", (episode_id,)):
+            "SELECT * FROM jobs WHERE episode_id=? AND status IN ('running','needs_input')", (episode_id,)):
             watch = ((row.get("params") or {}) or {}).get("cloud_watch") or {}
             if watch.get("visit_name") == "episode_cpu" and watch.get("ids"):
                 return row, watch
@@ -1893,6 +1913,16 @@ class Runner:
                 continue
             self._set(sj, status="done", progress=1, finished=now(),
                       message="done on this episode's CPU")
+        if text.strip() == "STEP wait_review":
+            self._pull_edit_list(show, ep)
+            # The sheet step already finished. Leave the RunPod watch on this row, but do not
+            # keep it "running" — that held the slot and the visit bar while a person reviews.
+            self._set(j, status="needs_input",
+                      message="ready for review: open the editor, check the clips, then press Render")
+            return None
+        if j.get("status") == "needs_input":
+            self._set(j, status="running")
+            self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
         if "wait_facemap" in text:
             return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
 
@@ -1952,6 +1982,45 @@ class Runner:
                 except Exception:
                     pass
         return (work / "lips_nets" / "ranges.json").is_file() and (work / "broll_library" / "broll_library.json").is_file()
+
+    def _pull_edit_list(self, show, ep):
+        """Copy the edit list off the CPU so the editor can open it while review waits."""
+        from . import episode_cpu
+        key = storage.work_key(show, ep, episode_cpu.EDIT_LIST_NAME)
+        try:
+            if not storage.head(key):
+                return False
+        except Exception:
+            return False
+        dest = Path("/tmp") / f"editlist_{ep['id']}.tar.gz"
+        try:
+            storage.download(key, dest)
+        except Exception:
+            return False
+        work = Path(ep["work_dir"])
+        work.mkdir(parents=True, exist_ok=True)
+        import tarfile
+        allow = set(episode_cpu.EDIT_LIST_FILES)
+        try:
+            tar = tarfile.open(dest)
+        except Exception:
+            return False
+        got = False
+        with tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 80 * 1024 * 1024:
+                    continue
+                name = member.name.replace("\\", "/").lstrip("./")
+                if name not in allow or ".." in Path(name).parts:
+                    continue
+                target = work / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if not src:
+                    continue
+                target.write_bytes(src.read())
+                got = True
+        return got and (work / "manifest_groups.json").is_file()
 
     def _facemap_from_cpu(self, j, watch, show, ep, by, status_at):
         """Start the GPU face map once the CPU's lip files are in R2.
