@@ -589,13 +589,21 @@ def open_idle_count(kind="cpu", snap=None):
 def ghost_wait_for_machine(message, kind="cpu"):
     """True when the chip says waiting for a box but RunPod has idle workers and 0 IN_QUEUE.
 
-    Those visits are not actually queued on the farm, so they must not block the website line."""
+    Those visits are not actually queued on the farm, so they must not block the website line.
+    'on a machine' with this farm's inProgress=0 is the same lie (IMTS verify sat next to 6 idle render boxes).
+    A mixed lip chip (some pieces on a box, some waiting) is not this case — lip_scan_tick resends pieces."""
     m = (message or "").lower()
-    if "on a machine" in m or "on one rented" in m:
+    if open_idle_count(kind) <= 0:
         return False
-    if "waiting for a free machine" not in m:
-        return False
-    return open_idle_count(kind) > 0
+    waiting = "waiting for a free machine" in m
+    on_box = "on a machine" in m or "on one rented" in m
+    if waiting and not on_box:
+        return True
+    if on_box and not waiting:
+        h = health_cached(kind)
+        ip = int(((h or {}).get("jobs") or {}).get("inProgress") or 0)
+        return ip == 0
+    return False
 
 
 def idle_ignoring_queue(kind="cpu", snap=None):
@@ -761,6 +769,7 @@ def snapshot_jobs(job_ids, kind="cpu"):
     The website tick uses this so a wait-thread does not have to sit on Render until RunPod finishes."""
     done, failed, pending = {}, {}, []
     on_machine = waiting = 0
+    on_machine_ids, waiting_ids = [], []
     for jid in job_ids:
         try:
             st = status(jid, kind=kind)
@@ -786,14 +795,17 @@ def snapshot_jobs(job_ids, kind="cpu"):
             failed[jid] = str(st.get("error") or st.get("output") or state)[:300]
         elif state == "IN_PROGRESS":
             on_machine += 1
+            on_machine_ids.append(jid)
             pending.append(jid)
         elif state == "IN_QUEUE":
             waiting += 1
+            waiting_ids.append(jid)
             pending.append(jid)
         else:
             pending.append(jid)
     return {"done": done, "failed": failed, "pending": pending,
-            "on_machine": on_machine, "waiting": waiting}
+            "on_machine": on_machine, "waiting": waiting,
+            "on_machine_ids": on_machine_ids, "waiting_ids": waiting_ids}
 
 
 def command_stall_seconds():
@@ -1238,6 +1250,14 @@ def lip_scan_tick(show, ep, watch, log=print):
     retries = int(watch.get("retries") or 0)
     send = watch.get("send")
     video_key = watch.get("video_key")
+    failed = dict(snap.get("failed") or {})
+    if open_idle_count("cpu") > 0:
+        for jid in snap.get("waiting_ids") or []:
+            failed[jid] = "idle workers ignored the queue"
+    stalled = stall_watch_if_silent(watch, snap, watch.get("t0"))
+    if stalled:
+        for jid in snap.get("on_machine_ids") or []:
+            failed.setdefault(jid, stalled)
     for jid, st in (snap.get("done") or {}).items():
         if jid in collected:
             continue
@@ -1253,10 +1273,13 @@ def lip_scan_tick(show, ep, watch, log=print):
             tar.unlink(missing_ok=True)
         collected.add(jid)
         worker_s += (st.get("executionTime") or 0) / 1000
-    new_ids = list(snap.get("pending") or [])
+    new_ids = [jid for jid in (snap.get("pending") or []) if jid not in failed]
     new_pieces = {jid: pieces[jid] for jid in new_ids if jid in pieces}
     empty_audio = []
-    for jid, reason in (snap.get("failed") or {}).items():
+    gave_up = []
+    piece_tries = {str(k): int(v) for k, v in (watch.get("piece_tries") or {}).items()}
+    max_tries = max(1, int(envfile.number("DUBSTUDIO_LIP_PIECE_TRIES", 3)))
+    for jid, reason in failed.items():
         if _lip_empty_audio_crash(reason):
             empty_audio.append(reason)
             continue
@@ -1264,12 +1287,18 @@ def lip_scan_tick(show, ep, watch, log=print):
         i, mine, ok = meta.get("i"), meta.get("ranges"), meta.get("ok")
         if i is None or mine is None:
             continue
+        tries = int(piece_tries.get(str(i), 0))
+        if tries >= max_tries:
+            log(f"lip piece {i}: giving up after {tries} tries ({str(reason)[:80]})")
+            gave_up.append(reason)
+            continue
+        piece_tries[str(i)] = tries + 1
         video = storage.presign(video_key, SIGN_S)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{int(i):02d}.tar.gz")
         nid = submit({"step": "lip_scan", "inputs": {"video": video},
                       "args": {"ranges": mine, "device": "cpu"},
                       "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
-        log(f"lip piece {i}: sent again ({reason[:80]}) (job {nid})")
+        log(f"lip piece {i}: sent again ({str(reason)[:80]}) (job {nid})")
         new_pieces[nid] = {"i": i, "ranges": mine, "ok": ok}
         new_ids.append(nid)
         retries += 1
@@ -1277,12 +1306,17 @@ def lip_scan_tick(show, ep, watch, log=print):
         raise RuntimeError(
             "lip scan crashed because a 15s window had no audio samples "
             "(empty soundtrack slice). Re-upload the source video with a real soundtrack.")
+    if gave_up and not new_ids and not collected:
+        raise RuntimeError(
+            "lip scan pieces kept failing on the rented machines "
+            f"(e.g. {str(gave_up[0])[:120]}). Retry after the worker image can scan this source.")
     watch = dict(watch)
     watch["ids"] = new_ids
     watch["pieces"] = new_pieces
     watch["collected"] = list(collected)
     watch["worker_s"] = worker_s
     watch["retries"] = retries
+    watch["piece_tries"] = piece_tries
     n_pieces = int(watch.get("n_pieces") or max(len(collected) + len(new_ids), 1))
     if new_ids:
         extra = max(0, len(new_ids) - len(snap.get("pending") or []))
