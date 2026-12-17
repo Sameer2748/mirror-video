@@ -419,12 +419,22 @@ def pack_kind(step):
 def pack_limit(kind):
     """How many new tars this website tick may pack onto that farm.
 
-    One shared 3 used to let lip/sheet packing block the 12-box render pool and the GPUs."""
+    One shared 3 used to let lip/sheet packing block the 12-box render pool and the GPUs.
+    When RunPod shows idle boxes and 0 IN_QUEUE, pack onto those idles — website waiting
+    is not a RunPod queue."""
     if kind == "render":
-        return max(1, int(envfile.number("DUBSTUDIO_RENDER_PACK_AT_ONCE", 4)))
-    if kind == "gpu":
-        return max(1, int(envfile.number("DUBSTUDIO_GPU_PACK_AT_ONCE", 4)))
-    return max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
+        base = max(1, int(envfile.number("DUBSTUDIO_RENDER_PACK_AT_ONCE", 4)))
+        farm = "cpu_render"
+    elif kind == "gpu":
+        base = max(1, int(envfile.number("DUBSTUDIO_GPU_PACK_AT_ONCE", 4)))
+        farm = "gpu"
+    else:
+        base = max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
+        farm = "cpu"
+    idle = open_idle_count(farm)
+    if idle:
+        return max(base, min(idle, 12))
+    return base
 
 
 def packing_now(jobs):
@@ -563,6 +573,29 @@ def idle_workers(kind="cpu", snap=None):
         return False
     w = h.get("workers") or {}
     return int(w.get("idle") or 0) > 0
+
+
+def open_idle_count(kind="cpu", snap=None):
+    """Idle boxes when RunPod has nothing IN_QUEUE. Website waiting is not this queue."""
+    h = snap if snap is not None else health_cached(kind)
+    if not h:
+        return 0
+    w, j = h.get("workers") or {}, h.get("jobs") or {}
+    if int(j.get("inQueue") or 0) > 0:
+        return 0
+    return max(0, int(w.get("idle") or 0))
+
+
+def ghost_wait_for_machine(message, kind="cpu"):
+    """True when the chip says waiting for a box but RunPod has idle workers and 0 IN_QUEUE.
+
+    Those visits are not actually queued on the farm, so they must not block the website line."""
+    m = (message or "").lower()
+    if "on a machine" in m or "on one rented" in m:
+        return False
+    if "waiting for a free machine" not in m:
+        return False
+    return open_idle_count(kind) > 0
 
 
 def idle_ignoring_queue(kind="cpu", snap=None):
@@ -780,6 +813,8 @@ def stall_watch_if_queued(watch, snap, started=None, kind="cpu"):
         return None
     if not idle_ignoring_queue(kind):
         return None
+    if open_idle_count(kind) > 0:
+        return "idle workers ignored the queue"
     stuck = max(0, int(envfile.number("DUBSTUDIO_QUEUE_STUCK_SECONDS", 45)))
     if watch.get("queued_since") is None:
         watch["queued_since"] = float(started if started is not None else time.time())
