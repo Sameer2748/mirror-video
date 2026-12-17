@@ -2162,11 +2162,11 @@ def stage_current_app(work):
     pipe = dest / "pipeline"
     pipe.mkdir()
     src_pipe = pkg / "pipeline"
-    for name in ("__init__.py", "library.py", "library_cast.py", "translate_ai.py", "translate_visit.py",
-                 "story_beat.py", "claude_sentences.py", "jp_sentences.py", "qc_final.py"):
-        src = src_pipe / name
-        if src.is_file():
-            shutil.copy2(src, pipe / name)
+    # Copy every pipeline script. A name list dropped decisions.py (sheet wait) and
+    # apply_scene.py (use_scene) — the CPU then died on a missing file even though
+    # the step order was already correct.
+    for src in sorted(src_pipe.glob("*.py")):
+        shutil.copy2(src, pipe / src.name)
     return pipe / "library.py"
 
 
