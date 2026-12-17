@@ -2155,7 +2155,7 @@ def stage_current_app(work):
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    for name in ("__init__.py", "ai.py", "presets.py", "sharpness_tool.py"):
+    for name in ("__init__.py", "ai.py", "presets.py", "sharpness_tool.py", "timeline.py"):
         src = pkg / name
         if src.is_file():
             shutil.copy2(src, dest / name)
@@ -2164,7 +2164,7 @@ def stage_current_app(work):
     src_pipe = pkg / "pipeline"
     # Copy every pipeline script. A name list dropped decisions.py (sheet wait) and
     # apply_scene.py (use_scene) — the CPU then died on a missing file even though
-    # the step order was already correct.
+    # the step order was already correct. timeline.py is imported by apply_scene.
     for src in sorted(src_pipe.glob("*.py")):
         shutil.copy2(src, pipe / src.name)
     return pipe / "library.py"
@@ -2260,16 +2260,10 @@ def stage_scene(work):
     pkg = Path(__file__).resolve().parent
     app = Path(work) / "_app"
     dest = app / "dubstudio"
-    dest.mkdir(parents=True, exist_ok=True)
-    init = pkg / "__init__.py"
-    if init.is_file():
-        shutil.copy2(init, dest / "__init__.py")
-    shutil.copy2(pkg / "ai.py", dest / "ai.py")
+    # Full pipeline pack first. The named list below used to skip decisions.py / ai_match.py
+    # / fast_trim.py when a later rerun never hit library.
+    stage_current_app(work)
     pipe = dest / "pipeline"
-    pipe.mkdir(parents=True, exist_ok=True)
-    pinit = pkg / "pipeline" / "__init__.py"
-    if pinit.is_file():
-        shutil.copy2(pinit, pipe / "__init__.py")
     for name in ("slowfix_edit.py", "keep_grouping.py", "apply_scene.py", "broll_policy.py", "who_rows.py",
                  "library_cast.py", "story_beat.py"):
         src = pkg / "pipeline" / name
@@ -3362,6 +3356,9 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     files, packed = {}, []
     staged = False
     want_script = False
+    # Always pack the pipeline package. wait_decisions imports decisions.py from _app
+    # even when library (the old trigger for stage_current_app) is already done.
+    stage_current_app(W)
     for step_name, cmd in named_cmds:
         cmd = _localise_cmd_inputs(cmd, db, ep)
         want_script = want_script or _cmd_wants_script(cmd)

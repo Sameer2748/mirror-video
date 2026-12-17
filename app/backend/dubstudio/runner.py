@@ -1978,7 +1978,8 @@ class Runner:
             spec = work / "spec.py"
             if spec.is_file():
                 storage.put_file(spec, storage.work_key(show, ep, "spec.py"))
-            for rel in ("decisions.json", "prep.json", "ai_auto.json"):
+            for rel in ("decisions.json", "prep.json", "ai_auto.json",
+                        "spec_ai.py", "ai_proposals.json", "spec_ai_failed.py"):
                 p = work / rel
                 if p.is_file():
                     storage.put_file(p, storage.work_key(show, ep, rel))
@@ -3922,7 +3923,8 @@ class Runner:
                 except Exception:
                     pass
                 try:
-                    for rel in ("decisions.json", "spec.py", "ai_auto.json", "prep.json"):
+                    for rel in ("decisions.json", "spec.py", "ai_auto.json", "prep.json",
+                                "spec_ai.py", "ai_proposals.json", "spec_ai_failed.py"):
                         p = Path(work) / rel
                         if p.is_file():
                             storage.put_file(p, storage.work_key(show, ep, rel))
