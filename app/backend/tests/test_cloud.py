@@ -2094,6 +2094,29 @@ def test_previous_step_srt_is_a_signed_get_not_a_tar_member(tmp_path):
     assert all(not a.endswith(".srt") for a in out)
 
 
+def test_config_sentences_srt_is_a_signed_get_even_when_small_and_local(tmp_path):
+    """Check opens cfg['dub_srt'] (*_sentences.srt). Fetch may copy it onto Render; the tar still
+    skips .srt, so packing must attach a GET or the CPU FileNotFound (BOD ep2)."""
+    show, ep = _episode(tmp_path)
+    work, out = Path(ep["work_dir"]), Path(ep["output_dir"])
+    sent = work / "BODDEUS_EP2_DE_sentences.srt"
+    sent.write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+    burn = work / "BODDEUS_EP2_DE.srt"
+    burn.write_text("1\n")
+    (work / "config.json").write_text(json.dumps({
+        "dub_srt": str(sent), "src_srt": str(work / "BODDEUS_EP2_EN_sentences.srt"),
+        "src_video": str(work / "input" / "src_video" / "ep.mp4"),
+    }))
+    assert cloud.work_files_named_in_config(work) == [
+        "BODDEUS_EP2_DE_sentences.srt", "BODDEUS_EP2_EN_sentences.srt"]
+    extra = cloud._files_named_in_config(work, out, {})
+    assert str(sent) in extra.values()
+    rels = [p.as_posix() for p in cloud._work_tar_relpaths(work, "episode_cpu")]
+    assert "BODDEUS_EP2_DE_sentences.srt" not in rels
+    dests = cloud._media_place_list(extra, work, out)
+    assert any("/work/BODDEUS_EP2_DE_sentences.srt" in (d.get("dests") or []) for d in dests)
+
+
 def test_ensure_work_refuses_to_send_without_config(tmp_path, monkeypatch):
     """Wrong data: empty work dir and no R2 files. Fail this step; do not pack a tar and do not Process again."""
     show, ep = _episode(tmp_path)
