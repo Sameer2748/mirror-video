@@ -432,8 +432,11 @@ def pack_limit(kind):
         base = max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
         farm = "cpu"
     idle = open_idle_count(farm)
+    # Fill the idle machines. Cap so one website tick does not pack every free box at once
+    # (the work tar is built on this disk). 20 covers the v3 pool; render and GPU are smaller.
+    ceiling = {"cpu_render": 12, "gpu": 8}.get(farm, 20)
     if idle:
-        return max(base, min(idle, 12))
+        return max(base, min(idle, ceiling))
     return base
 
 
