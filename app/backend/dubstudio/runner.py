@@ -3114,7 +3114,10 @@ class Runner:
                                   timeout=timeout or cfg.step_max_seconds or 7200, name=name,
                                   release_log=j["log_path"], defer_wait=True)
         if isinstance(res, dict) and res.get("pending"):
-            watch = dict(res["watch"])
+            # Keeping an IN_PROGRESS ticket must not drop back_work from the first send
+            # (BOD ep2: reap then KeyError 'back_work' and the row sat running).
+            watch = dict(((j.get("params") or {}).get("cloud_watch") or {}))
+            watch.update(res["watch"])
             watch["to_mark"] = [sj["id"] for sj in to_mark]
             watch["visit_name"] = name
             self._save_cloud_watch(j, watch)
@@ -3318,24 +3321,58 @@ class Runner:
                 by["bookends"] = fresh
 
     @staticmethod
-    def _tail_from(step, work):
+    def _file_from_before(path, show=None, ep=None):
+        """True when a previous-step file is on this box or already in R2 (worker can GET it)."""
+        p = Path(path)
+        try:
+            if p.is_file():
+                return True
+        except OSError:
+            pass
+        if not (show and ep and storage.configured()):
+            return False
+        name = p.name
+        rel = name
+        work = ep.get("work_dir")
+        if work:
+            try:
+                rel = p.resolve().relative_to(Path(work).resolve()).as_posix()
+            except (ValueError, OSError):
+                rel = name
+        for key in (storage.work_key(show, ep, rel), storage.out_key(show, ep, name)):
+            try:
+                if storage.head(key):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _tail_from(self, step, work, show=None, ep=None):
         """Where a render-tail retry has to start.
 
         A failed visit does not send the videos back, so retrying Transitions alone arrives on an empty
         machine and bookends has not run there. Rebuild from the render, or from bookends if the render
-        is already on disk."""
+        is already on disk or in the cloud."""
         work = Path(work)
+        has_groups = self._file_from_before(work / "video_groups_nosubs.mp4", show, ep)
+        has_clean = self._file_from_before(work / "clean_noglow.mp4", show, ep)
         if step in ("check", "qc", "scene_sheet", "dynsrt"):
             return "render"
-        if step in ("bookends", "trans_plan", "transitions", "subs_dub", "subs_en") and not (work / "video_groups_nosubs.mp4").is_file():
+        if step in ("bookends", "trans_plan", "transitions", "subs_dub", "subs_en") and not has_groups:
             return "render"
-        if step in ("trans_plan", "transitions", "subs_dub", "subs_en") and not (work / "clean_noglow.mp4").is_file():
+        if step in ("trans_plan", "transitions", "subs_dub", "subs_en") and not has_clean:
             return "render" if envfile.skip_bookends() else "bookends"
         return step
 
     def _tail_commands(self, j, by, work):
         """The commands for this visit, starting early enough that the clean master exists on that machine."""
-        start = self._tail_from(j["step"], work)
+        show = ep = None
+        if j.get("episode_id") and hasattr(self, "episode_context"):
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+            except Exception:
+                pass
+        start = self._tail_from(j["step"], work, show, ep)
         named, to_mark, started = [], [], False
         for step in cloud.CHAIN:
             sj = by.get(step)
@@ -3366,13 +3403,13 @@ class Runner:
         # The automatic cut (no B-roll, fast lines still fast) is rendered first, then the scene edit
         # overwrites video_out so verify still checks the finished picture.
         if any(n == "render" for n, _ in named) and (Path(work) / "manifest_groups.auto.json").is_file():
-            extra = self._before_picture_cmds(by)
+            extra = self._before_picture_cmds(by, show, ep)
             if extra:
                 at = next(i for i, (n, _) in enumerate(named) if n == "render")
                 named[at:at] = extra
         return named, to_mark
 
-    def _before_picture_cmds(self, by):
+    def _before_picture_cmds(self, by, show=None, ep=None):
         """Render manifest_groups.auto.json beside the finished video, then drop its segment cache.
 
         That list is the cut after matching and groups, before the scene edit adds B-roll and trims
@@ -3383,7 +3420,7 @@ class Runner:
             return []
         clean = trans[trans.index("--out") + 1]
         out = clean.replace("_final_clean.mp4", "_before.mp4")
-        if Path(out).is_file() and Path(out).stat().st_size > 64:
+        if self._file_from_before(out, show, ep):
             return []
         py = render[0]
         picture = self._expand(list(render) + ["--manifest", "manifest_groups.auto.json", "--out", out])
