@@ -1343,7 +1343,9 @@ class Runner:
                 self.db.update("episodes", eid, status="processing", queued=None, updated=now())
             elif ep["status"] != "processing":
                 continue
-            jobs = self._jobs_for_run(eid)
+            run = self.latest_run(eid)
+            jobs = self.db.q(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
             by = {row["step"]: row for row in jobs}
             ingest = by.get("ingest")
             if ingest and ingest["status"] not in DONE:
