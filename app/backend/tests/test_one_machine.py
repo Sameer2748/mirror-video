@@ -277,7 +277,29 @@ def test_idle_ignoring_queue_needs_idle_and_backlog():
     assert cloud.idle_ignoring_queue(snap={"workers": {"idle": 18, "running": 0}, "jobs": {"inQueue": 181}})
     assert cloud.idle_ignoring_queue(snap={"workers": {"idle": 18, "running": 8}, "jobs": {"inQueue": 75}})
     assert not cloud.idle_ignoring_queue(snap={"workers": {"idle": 0}, "jobs": {"inQueue": 181}})
-    assert not cloud.idle_ignoring_queue(snap={"workers": {"idle": 18}, "jobs": {"inQueue": 0}})
+    assert cloud.idle_ignoring_queue(snap={"workers": {"idle": 18}, "jobs": {"inQueue": 0}})
+
+
+def test_in_queue_ticket_is_resent_when_health_shows_no_backlog(monkeypatch):
+    """TBK match: GET /status IN_QUEUE, /health idle=14 inQueue=0, idle boxes never picked it up."""
+    cancelled = []
+    monkeypatch.setattr(cloud, "status", lambda jid, kind="cpu": {"status": "IN_QUEUE"})
+    monkeypatch.setattr(cloud, "cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr(cloud, "health", lambda kind="cpu": {
+        "workers": {"idle": 14, "running": 24}, "jobs": {"inQueue": 0, "inProgress": 24}})
+    cloud._health_memo.clear()
+    done, failed = cloud.wait(["match-job"], poll=0, timeout=5, stuck_s=0)
+    assert cancelled == ["match-job"]
+    assert failed == {"match-job": "idle workers ignored the queue"}
+    assert done == {}
+
+
+def test_tick_watch_resends_a_queued_ticket_after_stuck_clock(monkeypatch):
+    watch = {"ids": ["match-job"], "queued_since": 1.0}
+    snap = {"waiting": 1, "on_machine": 0, "pending": ["match-job"]}
+    monkeypatch.setattr(cloud, "idle_ignoring_queue", lambda kind="cpu", snap=None: True)
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: 45 if k == "DUBSTUDIO_QUEUE_STUCK_SECONDS" else d)
+    assert cloud.stall_watch_if_queued(watch, snap, started=0, kind="cpu") == "idle workers ignored the queue"
 
 
 def test_execution_time_growth_is_progress(monkeypatch):

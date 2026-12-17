@@ -1664,7 +1664,8 @@ class Runner:
                 self.db.update("jobs", j["id"], params=prm)
                 self._close_finished_orphan(j, release=True)
                 return
-            stalled = cloud.stall_watch_if_silent(watch, snap, j.get("started"))
+            stalled = (cloud.stall_watch_if_queued(watch, snap, j.get("started"), kind=kind)
+                       or cloud.stall_watch_if_silent(watch, snap, j.get("started")))
             self._save_cloud_watch(j, watch)
             if not stalled:
                 self._set(j, message=cloud.step_wait_message("this step", snap))
