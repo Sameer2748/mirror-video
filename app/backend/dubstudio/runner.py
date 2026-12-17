@@ -1906,6 +1906,7 @@ class Runner:
         if started and status_at and status_at + 15 < started:
             return
         self._set(j, message=text.strip()[:180])
+        self._pull_work_sync(show, ep)
         by = self._jobs_by_step(j)
         for name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], text):
             sj = by.get(name)
@@ -1982,6 +1983,50 @@ class Runner:
                 except Exception:
                     pass
         return (work / "lips_nets" / "ranges.json").is_file() and (work / "broll_library" / "broll_library.json").is_file()
+
+    def _pull_work_sync(self, show, ep):
+        """Unpack the small work files the CPU uploaded at the end of the last step."""
+        key = storage.work_key(show, ep, "work_sync.tar.gz")
+        try:
+            meta = storage.head(key)
+        except Exception:
+            return False
+        if not meta:
+            return False
+        work = Path(ep["work_dir"])
+        work.mkdir(parents=True, exist_ok=True)
+        stamp = work / ".work_sync_at"
+        mark = meta.get("modified") or ""
+        if stamp.is_file() and stamp.read_text(encoding="utf-8") == mark:
+            return True
+        dest = Path("/tmp") / f"work_sync_{ep['id']}.tar.gz"
+        try:
+            storage.download(key, dest)
+        except Exception:
+            return False
+        import tarfile
+        try:
+            tar = tarfile.open(dest)
+        except Exception:
+            return False
+        with tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 20 * 1024 * 1024:
+                    continue
+                name = member.name.replace("\\", "/").lstrip("./")
+                parts = Path(name).parts
+                if not name or name.startswith("/") or ".." in parts or name.startswith("input/"):
+                    continue
+                if not (name.endswith(".json") or name.endswith("spec.py")):
+                    continue
+                target = work / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tar.extractfile(member)
+                if not src:
+                    continue
+                target.write_bytes(src.read())
+        stamp.write_text(mark, encoding="utf-8")
+        return (work / "manifest_groups.json").is_file() or (work / "rows.json").is_file()
 
     def _pull_edit_list(self, show, ep):
         """Copy the edit list off the CPU so the editor can open it while review waits."""

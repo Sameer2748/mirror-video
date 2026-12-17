@@ -3235,6 +3235,41 @@ def post_status(text):
     except Exception as e:
         print("status: %s" % e, flush=True)
 
+def push_work():
+    """Each finished step copies its small work files to R2. The editor and the next
+    machine read them from there, not from this CPU's disk."""
+    url = jobs.get("work_sync_put")
+    if not url:
+        return
+    import tarfile
+    buf = os.path.join(here, "_work_sync.tar.gz")
+    skip = {"input", "segs", "segs_groups", "segs_groups.auto", "thumbs", "pieces", "bookends", "_pipe", "_app"}
+    try:
+        with tarfile.open(buf, "w:gz") as tar:
+            for root, dirs, names in os.walk("/work"):
+                dirs[:] = [d for d in dirs if d not in skip and not d.startswith("_")]
+                for n in names:
+                    if not (n.endswith(".json") or n == "spec.py"):
+                        continue
+                    fp = os.path.join(root, n)
+                    try:
+                        if os.path.getsize(fp) > 20 * 1024 * 1024:
+                            continue
+                    except OSError:
+                        continue
+                    rel = os.path.relpath(fp, "/work")
+                    if rel.startswith("input/") or rel.startswith("_"):
+                        continue
+                    tar.add(fp, arcname=rel)
+        data = open(buf, "rb").read()
+        if len(data) < 32:
+            return
+        req = urllib.request.Request(url, data=data, method="PUT")
+        urllib.request.urlopen(req, timeout=180).read()
+        print("SYNC %s bytes" % len(data), flush=True)
+    except Exception as e:
+        print("SYNC %s" % e, flush=True)
+
 remember_files()
 pull_place()
 for item in jobs["steps"]:
@@ -3264,6 +3299,7 @@ for item in jobs["steps"]:
                 break
             sys.exit(p.returncode)
         break
+    push_work()
 print("CHAIN OK", flush=True)
 # Segment caches are rebuildable. Sending them back filled Render's 50 GB after a finished
 # visit (TAB EP53 extractall ENOSPC). /out already has the deliverables.
@@ -3366,6 +3402,8 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
         try:
             payload["status_put"] = storage.presign(
                 storage.work_key(show, ep, "one_cpu_status.txt"), SIGN_S, method="PUT")
+            payload["work_sync_put"] = storage.presign(
+                storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S, method="PUT")
         except Exception:
             pass
     (W / "_cloud_chain.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
