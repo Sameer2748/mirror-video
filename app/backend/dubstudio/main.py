@@ -2077,6 +2077,7 @@ def _kick_render(eid, body, note=None, force=False):
     tlm.write_transition_plan(work, tl, "auto" if show_["profile"].get("transitions") else "none")
     runner().ensure_steps(eid)
     rid = deliver.start_render(db(), eid, v, note)
+    runner().clear_render_visit_log(eid)
     try:
         _write_premiere(eid, tl, v)
     except Exception as ex:                                   # the XML is a convenience: never block a render on it
