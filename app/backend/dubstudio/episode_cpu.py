@@ -112,6 +112,54 @@ def _wait(rel, url):
     return ["{py}", "-c", _WAIT, "{WORK}/" + rel, url, "10800"]
 
 
+# Matching can leave a stub spec.py on the CPU. Do not treat that as the covering file:
+# always GET spec.py and decisions.json from R2, then cover leftover Case A / unmatched rows
+# before the sheet. BOD DE-US 1 failed here with an incomplete local spec.
+_DECISIONS_WAIT = (
+    "import os, sys, time, urllib.request\n"
+    "spec, spec_url, secs, dec_path, dec_url = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5]\n"
+    "end = time.time() + secs\n"
+    "print('WAITING spec.py', flush=True)\n"
+    "got = False\n"
+    "while time.time() < end:\n"
+    "    for path, url in ((spec, spec_url), (dec_path, dec_url)):\n"
+    "        try:\n"
+    "            urllib.request.urlretrieve(url, path + '.part')\n"
+    "            os.replace(path + '.part', path)\n"
+    "        except Exception as exc:\n"
+    "            print('poll ' + os.path.basename(path) + ' ' + str(exc), flush=True)\n"
+    "    if os.path.isfile(spec) and os.path.getsize(spec) > 2:\n"
+    "        got = True\n"
+    "        break\n"
+    "    time.sleep(20)\n"
+    "if not got:\n"
+    "    raise SystemExit(1)\n"
+    "app = os.path.join(os.path.dirname(spec), '_app')\n"
+    "if os.path.isdir(app):\n"
+    "    sys.path.insert(0, app)\n"
+    "    try:\n"
+    "        from dubstudio.pipeline import decisions as dec\n"
+    "        work = os.path.dirname(spec)\n"
+    "        n = dec.cover_flagged(work) or []\n"
+    "        print('covered %s leftover row(s)' % len(n), flush=True)\n"
+    "        dec.refresh_spec(work)\n"
+    "        miss = dec.missing(work) or []\n"
+    "        if miss:\n"
+    "            print('decisions still missing %s' % (miss[:20],), flush=True)\n"
+    "            raise SystemExit(1)\n"
+    "    except SystemExit:\n"
+    "        raise\n"
+    "    except Exception as exc:\n"
+    "        print('cover ' + str(exc), flush=True)\n"
+    "raise SystemExit(0)\n"
+)
+
+
+def _wait_decisions(spec_url, dec_url):
+    return ["{py}", "-c", _DECISIONS_WAIT, "{WORK}/spec.py", spec_url, "10800",
+            "{WORK}/decisions.json", dec_url]
+
+
 def _wait_facemap(get_url, put_url):
     return ["{py}", "-c", _HANDOFF_WAIT, "{WORK}/broll_library/face_map.json",
             get_url, "10800", put_url, "{WORK}"]
@@ -208,8 +256,9 @@ def commands(runner, j):
             add("wait_story_beat", _wait("story_beat.json", url))
             continue
         if step == "decisions":
-            url = storage.presign(storage.work_key(show, ep, "spec.py"), cloud.SIGN_S)
-            add("wait_decisions", _wait("spec.py", url))
+            spec_url = storage.presign(storage.work_key(show, ep, "spec.py"), cloud.SIGN_S)
+            dec_url = storage.presign(storage.work_key(show, ep, "decisions.json"), cloud.SIGN_S)
+            add("wait_decisions", _wait_decisions(spec_url, dec_url))
             continue
         if step == "review":
             url = storage.presign(storage.work_key(show, ep, "review_ok.json"), cloud.SIGN_S)
