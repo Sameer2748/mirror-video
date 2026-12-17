@@ -571,14 +571,34 @@ def idle_ignoring_queue(kind="cpu", snap=None):
     return int(w.get("idle") or 0) > 0 and int(j.get("inQueue") or 0) > 0
 
 
+def _pool_worker_cap(kind):
+    """How many boxes this farm may run. GPU is left to /health."""
+    if kind == "gpu":
+        return 0
+    f = cpu_farm()
+    if kind == "cpu_render":
+        return int(f.get("render_max") or 0)
+    if f.get("split"):
+        return int(f.get("other") or 0)
+    return int(f.get("workers") or 0)
+
+
 def factory_queue_full(kind="cpu"):
-    """True when more sends will only grow IN_QUEUE. Idle workers must take the backlog first."""
+    """True when more sends will only grow IN_QUEUE. Idle workers must take the backlog first.
+
+    idle=0 with lip pieces still IN_QUEUE used to block Whisper even when the 40-CPU
+    pool had not scaled yet (24 processing chips waiting, 3 actually on a box).
+    """
     h = health_cached(kind)
     if not h:
         return False
     w, j = h.get("workers") or {}, h.get("jobs") or {}
     idle = int(w.get("idle") or 0)
+    running = int(w.get("running") or 0)
     queued = int(j.get("inQueue") or 0)
+    cap = _pool_worker_cap(kind)
+    if idle == 0 and cap and running < cap:
+        return False
     return queued > idle + max(pieces(), 8)
 
 
