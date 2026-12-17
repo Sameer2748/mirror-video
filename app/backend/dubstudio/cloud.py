@@ -3297,6 +3297,8 @@ for item in jobs["steps"]:
             if name in ("verify", "scene_sheet"):
                 print(f"({name} exit {p.returncode}: noted, the visit continues)", flush=True)
                 break
+            post_status("FAIL " + name)
+            push_work()
             sys.exit(p.returncode)
         break
     push_work()

@@ -1431,6 +1431,7 @@ class Runner:
         self._hold_openrouter_hour()
         self._recover_missing_work()
         self._release_person_gates()
+        self._relabel_cpu_failures()
         self._enforce_cap()
         # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
@@ -1835,7 +1836,10 @@ class Runner:
                         continue
                 except Exception:
                     pass
-                self._set(j, status="failed", finished=now(), message=f"{type(ex).__name__}: {ex}")
+                if (watch or {}).get("visit_name") == "episode_cpu":
+                    self._fail_one_cpu_step(j, watch, str(ex))
+                else:
+                    self._set(j, status="failed", finished=now(), message=f"{type(ex).__name__}: {ex}")
 
     def _one_cpu_watch(self, episode_id):
         for row in self.db.q(
@@ -1912,6 +1916,7 @@ class Runner:
         self._set(j, message=text.strip()[:180])
         self._pull_work_sync(show, ep)
         by = self._jobs_by_step(j)
+        self._paint_one_cpu_step(j, text, by)
         for name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], text):
             sj = by.get(name)
             if not sj or sj["id"] == j["id"] or sj["status"] in DONE:
@@ -1930,6 +1935,75 @@ class Runner:
             self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
         if "wait_facemap" in text:
             return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
+
+    def _paint_one_cpu_step(self, j, text, by):
+        """The sheet row owns the CPU job. The step named in its status line is the one in progress or the one that failed."""
+        cur = (text or "").strip()
+        if cur.startswith("FAIL "):
+            kind = "FAIL"
+        elif cur.startswith("STEP "):
+            kind = "STEP"
+        else:
+            return
+        name = cur.split(" ", 1)[1].strip()
+        if not name or name == j.get("step"):
+            return
+        sj = (by or {}).get(name)
+        if not sj or sj["id"] == j["id"]:
+            return
+        if kind == "FAIL":
+            if sj["status"] != "failed":
+                self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
+        elif sj["status"] not in DONE | {"failed", "running"}:
+            self._set(sj, status="running", message="on this episode's CPU")
+
+    def _step_fail_line(self, j, name):
+        path = j.get("log_path")
+        lines = []
+        if path and Path(path).is_file():
+            try:
+                lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+            except Exception:
+                lines = []
+        qc = [ln.strip() for ln in lines if ln.startswith("QC ") and "FAIL" in ln]
+        if qc:
+            return "; ".join(qc)[:180]
+        return f"{name or 'this step'} failed"
+
+    def _relabel_cpu_failures(self):
+        """A finished CPU job used to leave the failure on the sheet row. Put it on the step that exited."""
+        rows = self.db.q(
+            "SELECT * FROM jobs WHERE status='failed' AND message LIKE 'RuntimeError: episode_cpu%' LIMIT 20")
+        for j in rows:
+            try:
+                self._fail_one_cpu_step(j, {"order": [], "covered": []}, j.get("message") or "")
+            except Exception:
+                pass
+
+    def _fail_one_cpu_step(self, j, watch, reason):
+        """The CPU job exited. Mark the step it was on as failed, and say that on the anchor row."""
+        from . import episode_cpu
+        show, ep, _ = self.episode_context(j["episode_id"])
+        text = ""
+        try:
+            dest = Path("/tmp") / f"one_cpu_{ep['id']}.txt"
+            storage.download(storage.work_key(show, ep, "one_cpu_status.txt"), dest)
+            text = dest.read_text(encoding="utf-8").strip()
+        except Exception:
+            text = ""
+        if not text.startswith(("STEP ", "FAIL ")):
+            text = ""
+        name = text.split(" ", 1)[1].strip() if text else ""
+        by = self._jobs_by_step(j)
+        if name:
+            for done_name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], "FAIL " + name):
+                sj = by.get(done_name)
+                if sj and sj["id"] != j["id"] and sj["status"] not in DONE:
+                    self._set(sj, status="done", progress=1, finished=now(), message="done on this episode's CPU")
+            sj = by.get(name)
+            if sj and sj["id"] != j["id"] and sj["status"] != "failed":
+                self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
+        self._set(j, status="failed", finished=now(), message=("FAIL " + name) if name else str(reason)[:180])
 
     def _object_mtime(self, key):
         try:

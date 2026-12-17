@@ -83,6 +83,16 @@ def display_status(ep_status, jobs):
     return ep_status
 
 
+def _cpu_marked_step(jobs):
+    """('STEP'|'FAIL', step name) from the one-CPU status line, if a row is carrying it."""
+    import re
+    for j in jobs or []:
+        m = re.match(r"^(STEP|FAIL) (\S+)", (j.get("message") or "").strip())
+        if m:
+            return m.group(1), m.group(2)
+    return None
+
+
 def live_for_jobs(jobs):
     """Current visit + inner step for a run. jobs: rows with step, status, optional params/label/message."""
     if not jobs:
@@ -94,6 +104,15 @@ def live_for_jobs(jobs):
             break
     if not pick:
         return {"step": None, "label": None, "message": None, "visit": None}
+    marked = _cpu_marked_step(jobs)
+    if marked:
+        named = next((j for j in jobs if j.get("step") == marked[1]), None)
+        if named:
+            pick = named
+            if marked[0] == "FAIL" and pick.get("status") != "failed":
+                pick = dict(pick, status="failed", message=pick.get("message") or "this step failed")
+            elif marked[0] == "STEP" and pick.get("status") not in ("done", "skipped", "failed"):
+                pick = dict(pick, status="running", message=pick.get("message") or "on this episode's CPU")
     inner = (pick.get("params") or {}).get("label") or pick.get("label") or pick.get("step")
     msg = human_job_message(pick.get("message") or "")
     return {
