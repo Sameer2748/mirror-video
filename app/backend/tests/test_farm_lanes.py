@@ -63,6 +63,8 @@ def test_farm_lane_names(monkeypatch):
     assert cloud.farm_lane("check") == "render"
     assert cloud.farm_lane("facemap") == "gpu"
     assert cloud.farm_lane("publish") is None
+    assert cloud.farm_lane("cleanup") is None
+    assert cloud.farm_lane("notes") is None
 
 
 def test_empty_other_slots_fill_from_queued_sheet(tmp_path, monkeypatch):
@@ -246,3 +248,74 @@ def test_tick_starts_sheet_while_renders_and_gpus_are_busy(tmp_path, monkeypatch
     r.start_next = lambda: None
     r._tick()
     assert db.one("SELECT status FROM jobs WHERE id=?", (sheet,))["status"] == "running"
+
+
+def test_website_tail_does_not_rent_or_wait_for_a_cpu(monkeypatch):
+    """CLOUD_STEPS=all used to send publish/cleanup as other-CPU jobs behind PACK_AT_ONCE."""
+    from dubstudio import cloud
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu",
+                "RUNPOD_CPU_RENDER_ENDPOINT": "rnd", "RUNPOD_GPU_ENDPOINT": "gpu", "CLOUD_STEPS": "all"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    for step in ("notes", "publish", "cleanup", "fetch", "ingest", "review"):
+        assert cloud.holds_cpu_machine(step) is False
+        assert cloud.pack_kind(step) is None
+        assert cloud.farm_lane(step) is None
+
+
+def test_tick_starts_publish_while_sheet_packing_fills_the_other_farm(tmp_path, monkeypatch):
+    """IMTS 95 / BTRDE 203: notes done, publish waiting 0/1, next episode parked until a CPU freed."""
+    from dubstudio import cloud
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu",
+                "RUNPOD_CPU_RENDER_ENDPOINT": "rnd", "RUNPOD_GPU_ENDPOINT": "gpu", "CLOUD_STEPS": "all"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 40, "DUBSTUDIO_RENDER_MAX": 12,
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_PACK_AT_ONCE": 3,
+    }.get(k, d) if k in {
+        "CLOUD_PIECES", "DUBSTUDIO_CPU_WORKERS", "DUBSTUDIO_RENDER_MAX",
+        "MAX_ACTIVE_EPISODES", "DUBSTUDIO_PACK_AT_ONCE",
+    } else d)
+    monkeypatch.setattr(cloud, "factory_queue_full", lambda kind="cpu": True)
+    monkeypatch.setattr(cloud, "allow_cpu_send", lambda *a, **k: False)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 1,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    monkeypatch.setattr("dubstudio.runner.cfg", type("C", (), {"cpu_slots": 3, "gpu_slots": 1})())
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "sheet", "running", message="packing files")
+    ep = _ep(db, sid, tmp_path, 95)
+    _job(db, ep, "check", "done", ord=1)
+    _job(db, ep, "notes", "done", ord=2, resource="none")
+    pub = _job(db, ep, "publish", "waiting", resource="cpu", ord=3)  # leftover resource=cpu
+    _job(db, ep, "cleanup", "waiting", resource="cpu", ord=4)
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r.start_next = lambda: None
+    r._tick()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (pub,))["status"] == "running"
+
+
+def test_publish_does_not_fill_the_other_episode_cap(tmp_path, monkeypatch):
+    """After render+upload, the next sheet must start; publish is website work."""
+    _split(monkeypatch)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 4, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "sheet", "running", message="this step: on a machine")
+    pub_ep = _ep(db, sid, tmp_path, 95)
+    _job(db, pub_ep, "publish", "waiting", resource="none", ord=1)
+    nxt = _ep(db, sid, tmp_path, 203, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "sheet", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._episode_lane(pub_ep) is None
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"

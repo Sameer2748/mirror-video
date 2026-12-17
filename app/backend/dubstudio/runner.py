@@ -1258,10 +1258,12 @@ class Runner:
                 pk = cloud.pack_kind(j["step"])
                 if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
                     continue
+            website = j["step"] in cloud.WEBSITE_ONLY
             res = j["resource"]
-            if res in slots and busy.get(res, 0) >= slots[res]:
+            # Old runs stored publish/cleanup as resource=cpu. They must not wait for a rented slot.
+            if not website and res in slots and busy.get(res, 0) >= slots[res]:
                 continue
-            if res in slots:
+            if not website and res in slots:
                 busy[res] = busy.get(res, 0) + 1
             if cloud.holds_cpu_machine(j["step"]):
                 cloud_busy.add(j["episode_id"])
