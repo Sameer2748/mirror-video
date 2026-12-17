@@ -1330,22 +1330,29 @@ class Runner:
     def _kick_one_cpu(self):
         """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
         from . import episode_cpu
-        ids = episode_cpu.episode_ids()
-        if ids:
-            print(f"one CPU ids {sorted(ids)}", flush=True)
+        if episode_cpu.one_cpu_on():
+            ids = [r["id"] for r in self.db.q(
+                "SELECT id FROM episodes WHERE status='processing' ORDER BY number, id")]
+        else:
+            ids = list(episode_cpu.episode_ids())
+        sent = 0
         for eid in ids:
+            if sent:
+                break
+            if not episode_cpu.wants(eid):
+                continue
             if self._one_cpu_watch(eid)[1]:
                 continue
             ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
-            if not ep:
-                continue
-            if ep["status"] == "queued":
-                self.db.update("episodes", eid, status="processing", queued=None, updated=now())
-            elif ep["status"] != "processing":
+            if not ep or ep["status"] != "processing":
                 continue
             run = self.latest_run(eid)
             jobs = self.db.q(
                 "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
+            if any(row["status"] == "running" for row in jobs):
+                continue
+            if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids") for row in jobs):
+                continue
             by = {row["step"]: row for row in jobs}
             ingest = by.get("ingest")
             if ingest and ingest["status"] not in DONE:
@@ -1365,6 +1372,7 @@ class Runner:
                 continue
             print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
             self._start_episode_cpu(head, named, covered, order)
+            sent += 1
 
     def _tick(self):
         self._kick_one_cpu()
@@ -1783,7 +1791,7 @@ class Runner:
     def _one_cpu_hold(self, j):
         """This episode is pinned to one CPU. Do not also send its steps as their own jobs."""
         from . import episode_cpu
-        if j["episode_id"] not in episode_cpu.episode_ids():
+        if not episode_cpu.wants(j["episode_id"]):
             return False
         anchor, watch = self._one_cpu_watch(j["episode_id"])
         if watch:
@@ -1847,6 +1855,10 @@ class Runner:
                 continue
             self._set(sj, status="done", progress=1, finished=now(),
                       message="done on this episode's CPU")
+        if "wait_facemap" in text:
+            fm = by.get("facemap")
+            if fm and fm["status"] == "waiting":
+                self._set(fm, message="face map on a GPU; this CPU is waiting for face_map.json")
 
     def _reap_one_cloud(self, j, watch):
         show, ep, _ = self.episode_context(j["episode_id"])

@@ -1,6 +1,68 @@
 from dubstudio.episode_cpu import finished_names
 
 
+def test_one_cpu_chain_uses_live_steps_and_waits_for_decisions_and_facemap(monkeypatch, tmp_path):
+    """Decisions and face map are the live steps, not scripts invented for the CPU.
+
+    Decisions stays the website gate (decisions.py writes spec.py). Face map stays the GPU
+    job. The CPU waits on those files and then continues in the same job. dubstitch/lipgpu
+    commands are the episode's own plan, which run_chain ships as today's files.
+    """
+    from dubstudio import episode_cpu, storage
+
+    monkeypatch.setattr(storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(storage, "presign", lambda *a, **k: "https://example/signed")
+    monkeypatch.setattr(episode_cpu.cloud, "stage_scene", lambda work: work / "slowfix_edit.py")
+
+    class DB:
+        def q(self, sql, args):
+            return rows
+
+    class Runner:
+        db = DB()
+
+        def episode_context(self, eid):
+            return ({"code": "X"}, {"id": eid, "number": 1, "work_dir": str(tmp_path), "output_dir": str(tmp_path)},
+                    {"src_video": "/src.mp4", "dub_audio": "/dub.mp3"})
+
+        def _expand(self, cmd):
+            return list(cmd)
+
+        def _proxy_visit_cmds(self, *a, **k):
+            raise AssertionError("proxy not in this plan")
+
+        def _sharpness_visit_cmd(self, *a, **k):
+            raise AssertionError("sharpness not in this plan")
+
+    rows = [
+        {"id": 1, "episode_id": 9, "run": 1, "step": "ingest", "status": "done", "params": {}},
+        {"id": 2, "episode_id": 9, "run": 1, "step": "mksrt_dub", "status": "waiting",
+         "params": {"cmd": ["{py}", "{scripts}/mksrt.py", "--media", "/dub.mp3"]}},
+        {"id": 3, "episode_id": 9, "run": 1, "step": "decisions", "status": "waiting", "params": {}},
+        {"id": 4, "episode_id": 9, "run": 1, "step": "sheet", "status": "waiting",
+         "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "sheet", "--work", "{WORK}"]}},
+        {"id": 5, "episode_id": 9, "run": 1, "step": "lip_gpu", "status": "waiting", "params": {}},
+        {"id": 6, "episode_id": 9, "run": 1, "step": "facemap", "status": "waiting", "params": {}},
+    ]
+    head = rows[1]
+    named, covered, order = episode_cpu.commands(Runner(), head)
+    assert [n for n, _ in named] == ["mksrt_dub", "wait_decisions", "sheet", "lip_gpu", "wait_facemap"]
+    assert covered == ["mksrt_dub", "sheet", "lip_gpu"]
+    assert "decisions" not in covered and "facemap" not in covered
+    sheet = dict(named)["sheet"]
+    assert any(str(c).endswith("dubstitch.py") for c in sheet)
+    lip = dict(named)["lip_gpu"]
+    assert any(str(c).endswith("lipgpu.py") for c in lip)
+    assert order.index("wait_facemap") > order.index("lip_gpu")
+
+
+def test_lipgpu_ships_this_repo_file(tmp_path):
+    from dubstudio import cloud
+    cmd = cloud.point_lipgpu_at_staged(["{py}", "/opt/dubstudio/scripts/lipgpu.py", "--video", "/v"], tmp_path)
+    assert str(cmd[1]).endswith("/_pipe/lipgpu.py")
+    assert (tmp_path / "_pipe" / "lipgpu.py").is_file()
+
+
 def test_finished_names_are_the_steps_before_the_status_line():
     order = ["mksrt_dub", "mksrt_src", "wait_story_beat", "analyze", "wait_facemap", "scene_edit"]
     covered = ["mksrt_dub", "mksrt_src", "analyze", "scene_edit"]
