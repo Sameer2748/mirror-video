@@ -348,7 +348,72 @@ class Runner:
     def active_episodes(self):
         """Episodes using the machine now. An episode parked at a gate (Check matching, Ready for review) is not:
         it is waiting for a person, so the next episode in the line may start."""
-        return [r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")]
+        ids = []
+        for r in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            if self._person_gate_kind(self._jobs_for_run(r["id"])):
+                continue
+            ids.append(r["id"])
+        return ids
+
+    def _jobs_for_run(self, ep_id):
+        run = self.latest_run(ep_id)
+        if not run:
+            return []
+        return self.db.q("SELECT step, status, message, resource FROM jobs WHERE episode_id=? AND run=?",
+                         (ep_id, run))
+
+    def _using_a_machine(self, jobs):
+        """True when this episode still owns a website thread packing or a box that is not already RunPod's."""
+        from . import cloud
+        for j in jobs or []:
+            if j.get("status") != "running":
+                continue
+            msg = j.get("message") or ""
+            if cloud.waiting_on_rented_cpu(msg):
+                continue
+            if (cloud.holds_cpu_machine(j.get("step")) or j.get("step") == "facemap"
+                    or j.get("resource") == "gpu"):
+                return True
+            if msg in ("starting", "packing files") or "sending the files" in msg:
+                return True
+        return False
+
+    def _person_gate_kind(self, jobs):
+        """'review' / 'needs_input' when only an editor gate is open and no machine is ours.
+
+        Black-gap Ready for review used to stay status=processing (review job needs_input,
+        everything else waiting) and fill max_active while CPUs sat idle.
+        """
+        jobs = list(jobs or [])
+        if self._using_a_machine(jobs):
+            return None
+        if any(j.get("status") == "running" for j in jobs):
+            return None
+        gates = [j.get("step") for j in jobs if j.get("status") == "needs_input"]
+        if not gates:
+            return None
+        extra = {j.get("step") for j in jobs if j.get("status") not in DONE | {"waiting", "blocked", "cancelled", "needs_input", "skipped"}}
+        if extra:
+            return None
+        if set(gates) <= {"review"}:
+            return "review"
+        if set(gates) <= {"review", "decisions", "story_beat"}:
+            return "needs_input"
+        return None
+
+    def _release_person_gates(self):
+        """Move black-gap review / Check matching off Processing and pull the next queued episode."""
+        released = 0
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            kind = self._person_gate_kind(self._jobs_for_run(row["id"]))
+            if not kind:
+                continue
+            self.db.update("episodes", row["id"], status=kind, queued=None, resume=None, updated=now())
+            bus.publish("episode_status", row["id"], status=kind)
+            released += 1
+        if released:
+            self.start_next()
+        return released
 
     def submit(self, ep_id):
         """Press Start processing: begin now if the machine is free, otherwise wait in the line."""
@@ -988,6 +1053,7 @@ class Runner:
         self._tick_link_imports()
         self._hold_openrouter_hour()
         self._recover_missing_work()
+        self._release_person_gates()
         self._enforce_cap()
         # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
@@ -3271,6 +3337,10 @@ class Runner:
                         if fill:
                             self._set(j, status="needs_input",
                                       message="black gap in the cut: fill it in the editor, then press Render")
+                            self.db.update("episodes", j["episode_id"], status="review",
+                                           queued=None, resume=None, updated=now())
+                            bus.publish("episode_status", j["episode_id"], status="review")
+                            self.start_next()
                     except Exception:
                         pass
             cur = self.db.one("SELECT status, message FROM jobs WHERE id=?", (j["id"],))
