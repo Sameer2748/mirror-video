@@ -228,7 +228,7 @@ def commands(runner, j):
 
     for sj in rows:
         step = sj["step"]
-        if sj["status"] in ("done", "skipped"):
+        if sj["status"] in ("done", "skipped", "failed"):
             continue
         if step in ("fetch", "ingest", "notes", "publish", "cleanup"):
             continue

@@ -1404,7 +1404,8 @@ class Runner:
                 "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
             if any(row["status"] == "running" for row in jobs):
                 continue
-            if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids") for row in jobs):
+            if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids")
+                   for row in jobs if row["status"] in ("running", "needs_input")):
                 continue
             by = {row["step"]: row for row in jobs}
             ingest = by.get("ingest")
@@ -1421,7 +1422,10 @@ class Runner:
                 self._set(head, message=f"one CPU not started: {ex}"[:200])
                 print(f"one CPU: episode {eid} not started: {ex}", flush=True)
                 continue
-            if not named or head["step"] != (covered or [None])[0]:
+            # before_render is in covered[0] when packing from render with an auto
+            # sheet. That is not a job row. Start from the first waiting job in
+            # the pack (render), not only when it is covered[0].
+            if not named or head["step"] not in covered:
                 continue
             print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
             self._one_cpu_packing.add(eid)
@@ -1897,7 +1901,9 @@ class Runner:
             return True
         if not named or j["step"] not in covered:
             return False
-        if j["step"] != covered[0]:
+        waiting_named = [n for n in covered if (by.get(n) or {}).get("status") == "waiting"]
+        start_step = waiting_named[0] if waiting_named else covered[0]
+        if j["step"] != start_step:
             return True
         self._start_episode_cpu(j, named, covered, order)
         return True
