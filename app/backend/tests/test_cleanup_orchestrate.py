@@ -81,6 +81,20 @@ def test_minimax_ready_needs_python_and_ready_file(monkeypatch):
     }) is True
 
 
+def test_create_uses_baked_minimax_image(monkeypatch):
+    seen = {}
+
+    def fake_gql(query, variables=None, **k):
+        seen.update(variables["in"])
+        return {"podFindAndDeployOnDemand": {"id": "p1", "name": variables["in"]["name"], "desiredStatus": "RUNNING"}}
+
+    monkeypatch.delenv("CLEANUP_GPU_IMAGE", raising=False)
+    monkeypatch.setattr(orchestrate, "graphql", fake_gql)
+    orchestrate.create_l40s("subtitle-platform-auto-x")
+    assert seen["imageName"] == "sameer27488/dubstudio-worker:cleanup-minimax"
+    assert orchestrate.SETUP.is_file()
+
+
 def test_bootstrap_skips_when_ready(monkeypatch):
     monkeypatch.setattr(orchestrate, "list_cleanup_pods", lambda: [])
     monkeypatch.setattr("dubstudio.cleanup.gpu_pod.materialize_key", lambda: "/tmp/k")
