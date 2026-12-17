@@ -359,8 +359,9 @@ class Runner:
         run = self.latest_run(ep_id)
         if not run:
             return []
-        return self.db.q("SELECT step, status, message, resource FROM jobs WHERE episode_id=? AND run=?",
-                         (ep_id, run))
+        return self.db.q(
+            "SELECT step, status, message, resource, ord FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id",
+            (ep_id, run))
 
     def _using_a_machine(self, jobs):
         """True when this episode still owns a website thread packing or a box that is not already RunPod's."""
@@ -444,19 +445,22 @@ class Runner:
         return (n or {}).get("n", 0) + 1
 
     def _episode_lane(self, ep_id):
-        """other / render / gpu from the live step. None if this row is only a person gate or publish."""
+        """other / render / gpu from the live step. None if this row is only a person gate or publish.
+
+        Must follow pipeline order. A queued sheet run still has waiting lip/facemap/render
+        rows; picking those first parked Odyssey behind a full GPU cap.
+        """
         jobs = self._jobs_for_run(ep_id)
         if self._person_gate_kind(jobs):
             return None
         from . import cloud
-        for want in ("running", "waiting"):
-            for j in jobs:
-                if j.get("status") != want:
-                    continue
-                lane = cloud.farm_lane(j.get("step"), j.get("resource"))
-                if lane:
-                    return lane
-        return None
+        from .visits import live_for_jobs
+        live = live_for_jobs(jobs)
+        step = live.get("step")
+        if not step:
+            return None
+        resource = next((j.get("resource") for j in jobs if j.get("step") == step), None)
+        return cloud.farm_lane(step, resource)
 
     def _lane_cap(self, lane):
         from . import cloud
