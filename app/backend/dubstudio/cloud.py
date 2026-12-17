@@ -118,6 +118,20 @@ def kind_for(step):
     return "cpu"
 
 
+def farm_lane(step, resource=None):
+    """Which farm an episode's live step belongs to. None = no rented box (publish, review).
+
+    Without a split render pool, encode tails share the other-CPU episode cap.
+    """
+    if step in GPU_STEPS or resource == "gpu" or kind_for(step) == "gpu":
+        return "gpu"
+    if kind_for(step) == "cpu_render":
+        return "render"
+    if holds_cpu_machine(step) or step == "render":
+        return "other"
+    return None
+
+
 def is_cpu_kind(kind):
     return kind in ("cpu", "cpu_render")
 

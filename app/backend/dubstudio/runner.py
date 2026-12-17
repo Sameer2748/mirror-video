@@ -443,13 +443,50 @@ class Runner:
         n = self.db.one("SELECT COUNT(*) AS n FROM episodes WHERE status='queued' AND queued < ?", (row["queued"],))
         return (n or {}).get("n", 0) + 1
 
+    def _episode_lane(self, ep_id):
+        """other / render / gpu from the live step. None if this row is only a person gate or publish."""
+        jobs = self._jobs_for_run(ep_id)
+        if self._person_gate_kind(jobs):
+            return None
+        from . import cloud
+        for want in ("running", "waiting"):
+            for j in jobs:
+                if j.get("status") != want:
+                    continue
+                lane = cloud.farm_lane(j.get("step"), j.get("resource"))
+                if lane:
+                    return lane
+        return None
+
+    def _lane_cap(self, lane):
+        from . import cloud
+        if lane == "render" and cloud.cpu_pools_split():
+            return int(cloud.cpu_farm()["render_max"])
+        if lane == "gpu":
+            return int(cloud.gpu_send_cap(getattr(cfg, "gpu_slots", 1)))
+        return self.max_active()
+
+    def _lane_count(self, lane):
+        n = 0
+        for r in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            if self._episode_lane(r["id"]) == lane:
+                n += 1
+        return n
+
+    def _lane_has_room(self, lane):
+        lane = lane or "other"
+        return self._lane_count(lane) < self._lane_cap(lane)
+
     def _room_for(self, ep_id):
-        """True when this episode may be one of the max_active episodes being worked on."""
+        """True when this episode may start. Render/GPU have their own caps when pools are split."""
         from . import spend_gate
         if spend_gate.held():
             return False
-        active = [e for e in self.active_episodes() if e != ep_id]
-        return len(active) < self.max_active()
+        lane = self._episode_lane(ep_id) or "other"
+        if ep_id in {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")} \
+                and self._episode_lane(ep_id) == lane:
+            return True
+        return self._lane_has_room(lane)
 
     def _park(self, ep_id, queued_at=None):
         """The cap is full. Leave this episode's jobs as they are and wait for a free slot.
@@ -477,21 +514,28 @@ class Runner:
         return True
 
     def _enforce_cap(self):
-        """Only max_active episodes stay on Processing. The rest wait in the line, same run.
+        """Park overflow per farm. Split pools: renders do not consume the other-CPU episode cap.
 
         An episode already on a machine keeps its slot. The free slots go to the lowest episode
         numbers. A restart puts every job back to waiting first, so this also parks the overflow
         before any of them is sent out again."""
-        cap = self.max_active()
-        rows = self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id")
-        if len(rows) <= cap:
-            return
+        from . import cloud
         running = {r["episode_id"] for r in self.db.q(
             "SELECT DISTINCT episode_id FROM jobs WHERE status='running'")}
-        keep_running = [r for r in rows if r["id"] in running]
-        rest = [r for r in rows if r["id"] not in running]
-        room = max(0, cap - len(keep_running))
-        overflow = rest[room:]
+        rows = self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id")
+        lanes = ("other", "render", "gpu") if cloud.cpu_pools_split() else ("other",)
+        overflow = []
+        for lane in lanes:
+            cap = self._lane_cap(lane)
+            group = [r for r in rows if (self._episode_lane(r["id"]) or "other") == lane]
+            if lane != "other" and not cloud.cpu_pools_split():
+                continue
+            if len(group) <= cap:
+                continue
+            keep_running = [r for r in group if r["id"] in running]
+            rest = [r for r in group if r["id"] not in running]
+            room = max(0, cap - len(keep_running))
+            overflow.extend(rest[room:])
         if not overflow:
             return
         # P4: do not park at queued=now (back of WBT/TGS). Sit in front of the existing line.
@@ -586,11 +630,15 @@ class Runner:
         skipped = set()
         new_runs = 0
         max_new = max(1, envfile.number("DUBSTUDIO_CREATE_RUNS_PER_TICK", 1))
-        while len(self.active_episodes()) < self.max_active():
+        while True:
             nxt = self._next_queued(skipped)
             if not nxt:
                 return
             if self._lip_budget_full() and self._lip_only_episode(nxt["id"]):
+                skipped.add(nxt["id"])
+                continue
+            lane = self._episode_lane(nxt["id"]) or "other"
+            if not self._lane_has_room(lane):
                 skipped.add(nxt["id"])
                 continue
             # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
