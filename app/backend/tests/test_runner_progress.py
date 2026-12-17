@@ -1286,6 +1286,39 @@ def test_worker_thread_dead_is_false_while_cloud_watch_ids_exist(tmp_path, monke
     assert r._worker_thread_dead(j) is False
 
 
+def test_tick_marks_a_finished_episode_done_before_it_packs_anyone(tmp_path, monkeypatch):
+    """BOD ep3 had every job done and still sat Working while other eps held the tick."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    done_id = db.insert("episodes", show_id=sid, number=3, status="processing",
+                        work_dir=str(tmp_path), output_dir=str(tmp_path))
+    wait_id = db.insert("episodes", show_id=sid, number=4, status="processing",
+                        work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=done_id, run=1, step="check", ord=1, status="done",
+              needs=[], resource="cpu")
+    db.insert("jobs", episode_id=done_id, run=1, step="notes", ord=2, status="done",
+              needs=[], resource="cpu")
+    db.insert("jobs", episode_id=done_id, run=1, step="publish", ord=3, status="done",
+              needs=[], resource="cpu")
+    db.insert("jobs", episode_id=done_id, run=1, step="cleanup", ord=4, status="done",
+              needs=[], resource="cpu")
+    db.insert("jobs", episode_id=wait_id, run=1, step="mksrt_dub", ord=1, status="waiting",
+              needs=[], resource="cpu")
+    r = Runner(db)
+    order = []
+    real_status = r._episode_status
+    r._episode_status = lambda: (order.append("status"), real_status())[1]
+    r._kick_one_cpu = lambda: order.append("kick")
+    _stub_tick(r, monkeypatch)
+    r._episode_status = lambda: (order.append("status"), real_status())[1]
+    r._cloud_upload = lambda eid: None
+    r.start_next = lambda: None
+    r._tick()
+    assert order[0] == "status"
+    assert db.one("SELECT status FROM episodes WHERE id=?", (done_id,))["status"] == "done"
+
+
 def test_tick_resends_a_render_that_sat_on_a_machine_with_no_finish(tmp_path, monkeypatch):
     """Live watch uses snapshot_jobs, not wait(). A silent IN_PROGRESS never stalled (WBT 73)."""
     import time

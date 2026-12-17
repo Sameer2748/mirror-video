@@ -306,6 +306,15 @@ def commands(runner, j):
         cmd = (sj.get("params") or {}).get("cmd")
         if not cmd:
             continue
+        if step == "check":
+            # Check failed on BOD with masters already in R2 because sheet_out was None and
+            # the mapping xlsx was never PUT. Rebuild the sheet on this same visit, then check.
+            _add_sheet_if_mapping_missing(runner, add, by, show, ep)
+            packed = runner._expand(cmd)
+            if envfile.skip_en_subs():
+                packed = runner._cmd_without_en_subs("check", packed)
+            add(step, packed)
+            continue
         if step == "translate":
             # Already packed before wait_review, or it needs dynsrt and rides the tail.
             continue
@@ -318,6 +327,23 @@ def commands(runner, j):
             packed = runner._cmd_without_en_subs(step, packed)
         add(step, packed)
     return named, covered, order
+
+
+def _add_sheet_if_mapping_missing(runner, add, by, show, ep):
+    """A check-only retry has no mapping in R2; run sheet on this visit so check can see it."""
+    sh = by.get("sheet") or {}
+    cmd = (sh.get("params") or {}).get("cmd")
+    if not cmd:
+        return
+    try:
+        from . import presets
+        nm = presets.names(show["code"], ep["number"], show.get("profile") or {})
+        name = nm.get("mapping")
+        if name and storage.head(storage.out_key(show, ep, name)):
+            return
+    except Exception:
+        pass
+    add("sheet", runner._expand(cmd))
 
 
 def runner_py():
