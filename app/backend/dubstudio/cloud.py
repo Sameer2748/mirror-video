@@ -26,7 +26,7 @@ Settings (app/.env):
                         "match", "cut", "scene" and "tail" are whole visits (one machine each); "all" is every visit
   CLOUD_PIECES          how many pieces a long step is split into (default 8)
 """
-import json, re, shutil, tarfile, time, uuid, urllib.error, urllib.request
+import json, re, shutil, tarfile, threading, time, uuid, urllib.error, urllib.request
 from pathlib import Path
 
 from . import envfile, storage
@@ -434,7 +434,9 @@ def pack_limit(kind):
     idle = open_idle_count(farm)
     # Fill the idle machines. Cap so one website tick does not pack every free box at once
     # (the work tar is built on this disk). 20 covers the v3 pool; render and GPU are smaller.
-    ceiling = {"cpu_render": 12, "gpu": 8}.get(farm, 20)
+    # Four packs at once. Twenty at once all tried to free the same disk and never
+    # reached RunPod, so the assigned episodes never got a CPU.
+    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, 4)
     if idle:
         return max(base, min(idle, ceiling))
     return base
@@ -2676,6 +2678,9 @@ def ingest_returned_tar(key, tar_path, root, kind, show=None, ep=None, log=print
             leftover.unlink(missing_ok=True)
 
 
+_disk_lock = threading.Lock()
+
+
 def _maybe_free_disk(work, log=print, db=None, keep_episode_id=None):
     """When this box is tight, drop leftover caches, leftover tars, and published videos already in R2."""
     W = Path(work)
@@ -2686,8 +2691,19 @@ def _maybe_free_disk(work, log=print, db=None, keep_episode_id=None):
         return
     if free >= LOW_DISK:
         return
-    log(f"disk has {free / 1e9:.1f} GB free; making room")
-    storage.free_disk(W, log=log, db=db, keep_episode_id=keep_episode_id)
+    if not _disk_lock.acquire(blocking=False):
+        return
+    try:
+        try:
+            free = shutil.disk_usage(parent).free
+        except OSError:
+            return
+        if free >= LOW_DISK:
+            return
+        log(f"disk has {free / 1e9:.1f} GB free; making room")
+        storage.free_disk(W, log=log, db=db, keep_episode_id=keep_episode_id)
+    finally:
+        _disk_lock.release()
 
 
 def _queue_returned_outputs(db, show, ep, log=print):
