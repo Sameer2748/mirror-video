@@ -273,6 +273,28 @@ def _ssh_base(host, port, key):
     ]
 
 
+def minimax_ready(pod):
+    """True when this L40S has the MiniMax venv (python + ready file). Empty autos must not take jobs."""
+    name = (pod.get("name") or "").strip()
+    if not name.startswith(gpu_pod.ALLOWED_PREFIX):
+        return False
+    ports = pod.get("ports") or []
+    if not ports:
+        return False
+    key = gpu_pod.materialize_key()
+    if not key:
+        return False
+    dst_host, dst_port = ports[0]["ip"], ports[0]["port"]
+    probe = subprocess.run(
+        _ssh_base(dst_host, dst_port, key) + [
+            "test -x /workspace/stills_batch/env/bin/python && test -f /workspace/stills_batch/ready "
+            "&& echo READY || echo NEED"
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    return probe.returncode == 0 and "READY" in (probe.stdout or "")
+
+
 def bootstrap_minimax(pod):
     """Copy MiniMax env/weights from keep-1 onto a new subtitle-platform box. Never touches Dub pods."""
     name = (pod.get("name") or "").strip()
@@ -285,11 +307,7 @@ def bootstrap_minimax(pod):
     if not key:
         raise OrchestrateError("CLEANUP_GPU_KEY is not set")
     dst_host, dst_port = ports[0]["ip"], ports[0]["port"]
-    probe = subprocess.run(
-        _ssh_base(dst_host, dst_port, key) + ["test -f /workspace/stills_batch/ready && echo READY || echo NEED"],
-        capture_output=True, text=True, timeout=60,
-    )
-    if probe.returncode == 0 and "READY" in (probe.stdout or ""):
+    if minimax_ready(pod):
         return {"ok": True, "action": "already"}
     keep = next((p for p in list_cleanup_pods()
                  if p.get("keep") and p.get("status") == "RUNNING" and p.get("ports")

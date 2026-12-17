@@ -10,6 +10,7 @@ from . import elastic, gpu_pod, orchestrate
 _lock = threading.Lock()
 _busy = {}          # pod_id -> episode_id
 _idle_since = {}    # pod_id -> unix time when it last had no job
+_bootstrapping = set()
 _thread = None
 _stop = threading.Event()
 
@@ -117,27 +118,18 @@ def tick(db, *, execute=True, run_one=None):
                 try:
                     orchestrate.resume(a["id"], a["name"])
                     p = orchestrate.wait_runtime(a["id"])
-                    try:
-                        orchestrate.bootstrap_minimax(p)
-                    except orchestrate.OrchestrateError:
-                        pass
+                    _kick_bootstrap(p)
                 except orchestrate.OrchestrateError:
                     # Same-host GPU is often gone; replace that slot with a new L40S.
                     stamp = time.strftime("%Y%m%d%H%M%S")
                     created = orchestrate.create_l40s(f"subtitle-platform-auto-{stamp}")
                     p = orchestrate.wait_runtime(created["id"])
-                    try:
-                        orchestrate.bootstrap_minimax(p)
-                    except orchestrate.OrchestrateError:
-                        pass
+                    _kick_bootstrap(p)
             elif a["action"] == "create":
                 stamp = time.strftime("%Y%m%d%H%M%S")
                 created = orchestrate.create_l40s(f"subtitle-platform-auto-{stamp}")
                 p = orchestrate.wait_runtime(created["id"])
-                try:
-                    orchestrate.bootstrap_minimax(p)
-                except orchestrate.OrchestrateError:
-                    pass
+                _kick_bootstrap(p)
         except orchestrate.OrchestrateError:
             break
     for a in planned["stop"]:
@@ -162,6 +154,9 @@ def tick(db, *, execute=True, run_one=None):
         tgt = _target(pod)
         if not tgt:
             continue
+        if not _pod_minimax_ready(pod):
+            _kick_bootstrap(pod)
+            continue
         with _lock:
             ep = db.one(
                 "SELECT * FROM cleanup_episodes WHERE state IN ('QUEUED','RETRY_WAIT') "
@@ -181,6 +176,35 @@ def tick(db, *, execute=True, run_one=None):
         )
         th.start()
     return planned2
+
+
+def _pod_minimax_ready(pod):
+    try:
+        return bool(orchestrate.minimax_ready(pod))
+    except (orchestrate.OrchestrateError, OSError, TypeError, ValueError):
+        return False
+
+
+def _kick_bootstrap(pod):
+    """Copy MiniMax from keep-1 in the background. Do not assign until minimax_ready."""
+    pid = pod.get("id")
+    if not pid:
+        return
+    with _lock:
+        if pid in _bootstrapping:
+            return
+        _bootstrapping.add(pid)
+
+    def run():
+        try:
+            orchestrate.bootstrap_minimax(pod)
+        except orchestrate.OrchestrateError:
+            pass
+        finally:
+            with _lock:
+                _bootstrapping.discard(pid)
+
+    threading.Thread(target=run, daemon=True, name=f"cleanup-bootstrap-{pod.get('name')}").start()
 
 
 def _wrap(db, ep, pod, tgt, worker):
