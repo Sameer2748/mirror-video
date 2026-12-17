@@ -1508,7 +1508,7 @@ def free_parked_media(db, keep_episode_ids=None, log=print):
         if e.get("id") in keep:
             continue
         try:
-            out = clean_scratch(db, e, keep_work=True, log=lambda m: None)
+            out = clean_scratch(db, e, keep_work=False, log=lambda m: None)
         except Exception:
             continue
         if out.get("freed"):

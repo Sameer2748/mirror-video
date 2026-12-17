@@ -176,6 +176,7 @@ def test_storage_clean_keeps_the_running_episode(env, tmp_path):
     parked_vid.write_bytes(b"OLD" * 40)
     (parked / "segs").mkdir()
     (parked / "segs" / "000.mp4").write_bytes(b"S" * 20)
+    (parked / "proxy.mp4").write_bytes(b"P" * 30)
     e1 = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 1, "output_dir": str(tmp_path / "out1")}).json()
     e2 = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 2, "output_dir": str(tmp_path / "out2")}).json()
     main.db().update("episodes", e1["id"], status="processing", work_dir=str(live), output_dir=str(tmp_path / "out1"))
@@ -1024,6 +1025,7 @@ def test_free_parked_media_drops_review_inputs_already_in_r2(tmp_path):
     vid.write_bytes(b"V" * 200)
     (work / "segs" / "000.mp4").parent.mkdir()
     (work / "segs" / "000.mp4").write_bytes(b"S" * 80)
+    (work / "proxy.mp4").write_bytes(b"P" * 40)
     eid = db.insert("episodes", show_id=sid, number=6, status="review",
                     work_dir=str(work), output_dir=str(tmp_path / "out"))
     db.insert("assets", episode_id=eid, kind="src_video", path=str(vid), role="input",
@@ -1032,6 +1034,7 @@ def test_free_parked_media_drops_review_inputs_already_in_r2(tmp_path):
     assert out["episodes"] == 1
     assert not vid.exists()
     assert not (work / "segs").exists()
+    assert not (work / "proxy.mp4").exists()
 
 
 def test_daily_cleanup_drops_done_episode_leftovers_and_keeps_active(tmp_path, monkeypatch):
