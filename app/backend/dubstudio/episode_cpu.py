@@ -295,7 +295,10 @@ def commands(runner, j):
                 str(app_root), str(work)])
             continue
         if step == "render":
-            tail, _mark = _tail(runner, j, by, work, show, ep)
+            # `j` is the one-CPU head (mksrt_dub). The tail must start from the
+            # render row or _tail_commands never enters CHAIN and QC runs with
+            # no videos (BOD ep2/7/20/30/34).
+            tail, _mark = _tail(runner, sj, by, work, show, ep)
             for name, cmd in tail:
                 add(name, cmd)
             tail_done = True
