@@ -566,9 +566,22 @@ class Runner:
             if not cloud.ghost_wait_for_machine(j.get("message"), kind):
                 continue
             watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            kind = watch.get("kind") or kind
+            live = False
             for jid in watch.get("ids") or []:
                 try:
-                    cloud.cancel(jid, kind=watch.get("kind") or kind)
+                    st = cloud.status(jid, kind=kind)
+                except Exception:
+                    st = None
+                if (st or {}).get("status") in ("IN_PROGRESS", "COMPLETED"):
+                    live = True
+                    break
+            if live:
+                # Health said the pool was idle, but this ticket is actually on a box.
+                continue
+            for jid in watch.get("ids") or []:
+                try:
+                    cloud.cancel(jid, kind=kind)
                 except Exception:
                     pass
             prm = dict(j.get("params") or {})
@@ -1413,6 +1426,8 @@ class Runner:
                 continue
             if j["id"] in reaped:
                 continue
+            if self._one_cpu_hold(j):
+                continue
             # Captions only need the source video, so they would start during matching. On the cut visit
             # they ride with the sheet instead, one machine, after the decisions.
             if j["step"] == "captions" and cloud.stretch("cut"):
@@ -1712,8 +1727,85 @@ class Runner:
                     pass
                 self._set(j, status="failed", finished=now(), message=f"{type(ex).__name__}: {ex}")
 
+    def _one_cpu_watch(self, episode_id):
+        for row in self.db.q(
+            "SELECT * FROM jobs WHERE episode_id=? AND status='running'", (episode_id,)):
+            watch = ((row.get("params") or {}) or {}).get("cloud_watch") or {}
+            if watch.get("visit_name") == "episode_cpu" and watch.get("ids"):
+                return row, watch
+        return None, None
+
+    def _one_cpu_hold(self, j):
+        """This episode is pinned to one CPU. Do not also send its steps as their own jobs."""
+        from . import episode_cpu
+        if j["episode_id"] not in episode_cpu.episode_ids():
+            return False
+        anchor, watch = self._one_cpu_watch(j["episode_id"])
+        if watch:
+            return j["step"] in (watch.get("covered") or [])
+        by = self._jobs_by_step(j)
+        ingest = by.get("ingest")
+        if ingest and ingest["status"] not in DONE:
+            return False
+        if j["step"] in ("fetch", "ingest", "notes", "publish", "cleanup",
+                         "story_beat", "decisions", "review", "facemap"):
+            return False
+        named, covered, order = episode_cpu.commands(self, j)
+        if not named or j["step"] not in covered:
+            return False
+        if j["step"] != covered[0]:
+            return True
+        self._start_episode_cpu(j, named, covered, order)
+        return True
+
+    def _start_episode_cpu(self, j, named, covered, order):
+        self._set(j, status="running", started=now(), message="packing this episode onto one CPU")
+        self._send_visit(j, "episode_cpu", named, [j], time.time(),
+                         "this episode on one CPU", timeout=4 * 3600)
+        fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+        watch = ((fresh.get("params") or {}) or {}).get("cloud_watch") or {}
+        if not watch:
+            return
+        watch["stall_s"] = 4 * 3600
+        watch["visit_name"] = "episode_cpu"
+        watch["covered"] = covered
+        watch["order"] = order
+        watch["anchor_step"] = j["step"]
+        self._save_cloud_watch(fresh, watch)
+        self._set(fresh, message="one CPU: " + ", ".join(covered[:6]))
+
+    def _note_episode_cpu(self, j, watch):
+        """Mark steps the single CPU has finished, and copy a render request up for it to see."""
+        from . import episode_cpu
+        show, ep, _ = self.episode_context(j["episode_id"])
+        review = Path(ep["work_dir"]) / "review_ok.json"
+        if review.is_file():
+            try:
+                storage.put_file(review, storage.work_key(show, ep, "review_ok.json"))
+            except Exception:
+                pass
+        try:
+            dest = Path("/tmp") / f"one_cpu_{ep['id']}.txt"
+            storage.download(storage.work_key(show, ep, "one_cpu_status.txt"), dest)
+            text = dest.read_text(encoding="utf-8")
+        except Exception:
+            return
+        self._set(j, message=text.strip()[:180])
+        by = self._jobs_by_step(j)
+        for name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], text):
+            sj = by.get(name)
+            if not sj or sj["id"] == j["id"] or sj["status"] in DONE:
+                continue
+            self._set(sj, status="done", progress=1, finished=now(),
+                      message="done on this episode's CPU")
+
     def _reap_one_cloud(self, j, watch):
         show, ep, _ = self.episode_context(j["episode_id"])
+        if watch.get("visit_name") == "episode_cpu":
+            try:
+                self._note_episode_cpu(j, watch)
+            except Exception:
+                pass
         mode = watch.get("mode") or "command"
         kind = watch.get("kind") or cloud.kind_for(j["step"])
         if mode == "lip_scan":
@@ -1764,6 +1856,11 @@ class Runner:
                 return
             tries = int(watch.get("tries") or 0)
             reason = list(snap["failed"].values())[0]
+            if watch.get("visit_name") == "episode_cpu":
+                prm = dict(j.get("params") or {})
+                prm.pop("cloud_watch", None)
+                self.db.update("jobs", j["id"], params=prm)
+                raise RuntimeError(reason)
             if tries < 8 and (cloud._transient_cloud_error(reason) or "gone" in str(reason).lower()):
                 watch = cloud.resubmit_command(watch)
                 self._save_cloud_watch(j, watch)
@@ -2460,7 +2557,7 @@ class Runner:
             raise RuntimeError("the cut has no steps to run")
         self._send_visit(j, "cut", named, to_mark, t0, "the cut on one rented machine")
 
-    def _send_visit(self, j, name, named, to_mark, t0, progress):
+    def _send_visit(self, j, name, named, to_mark, t0, progress, timeout=None):
         show, ep, _ = self.episode_context(j["episode_id"])
         with open(j["log_path"], "a", encoding="utf-8") as f:
             def log(msg):
@@ -2471,8 +2568,8 @@ class Runner:
 
             self._set(j, message=f"sending {name} to one rented machine")
             res = cloud.run_chain(self.db, show, ep, named, cfg, log=log, on_progress=prog,
-                                  timeout=cfg.step_max_seconds or 7200, name=name, release_log=j["log_path"],
-                                  defer_wait=True)
+                                  timeout=timeout or cfg.step_max_seconds or 7200, name=name,
+                                  release_log=j["log_path"], defer_wait=True)
         if isinstance(res, dict) and res.get("pending"):
             watch = dict(res["watch"])
             watch["to_mark"] = [sj["id"] for sj in to_mark]

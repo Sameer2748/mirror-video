@@ -847,6 +847,10 @@ def stall_watch_if_silent(watch, snap, started=None):
         return None
     if not watch.get("in_progress_since"):
         watch["in_progress_since"] = float(started or time.time())
+    try:
+        stall = float(watch.get("stall_s") or stall)
+    except (TypeError, ValueError):
+        pass
     if time.time() - float(watch["in_progress_since"]) >= stall:
         return f"on a machine with no finish after {int(stall)} s"
     return None
@@ -3179,13 +3183,28 @@ def step_limit(name):
     # Whisper/mksrt on a 15-20 min dub needs more than 15 min (OOTS 49 died at 900 s after 0-300 s).
     if name in ("mksrt_dub", "mksrt_src", "words_dub", "words_src", "analyze"):
         return 3600
+    # One CPU runs the whole lip scan and the Claude steps. 15 min used to kill that visit.
+    if name in ("lip_gpu", "lip_mesh", "library", "scene_edit", "groups", "wait_story_beat",
+                "wait_decisions", "wait_review", "wait_facemap"):
+        return 3 * 3600
     return 900
+
+def post_status(text):
+    url = jobs.get("status_put")
+    if not url:
+        return
+    try:
+        req = urllib.request.Request(url, data=str(text).encode(), method="PUT")
+        urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:
+        print("status: %s" % e, flush=True)
 
 remember_files()
 pull_place()
 for item in jobs["steps"]:
     name, cmd = item["name"], prefer_staged(item["cmd"])
     print(f"=== {name} ===", flush=True)
+    post_status("STEP " + name)
     pull_missing(cmd)
     resumes = 0
     while True:
@@ -3303,8 +3322,14 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
         places[token] = f"{WORKER['{FILES}']}/{token.strip('{}')}/{Path(path).name}"
     for item in packed:
         item["cmd"] = [_fill_tokens(a, places) for a in item["cmd"]]
-    (W / "_cloud_chain.json").write_text(json.dumps({"steps": packed, "place": place},
-                                                    ensure_ascii=False), encoding="utf-8")
+    payload = {"steps": packed, "place": place}
+    if name == "episode_cpu":
+        try:
+            payload["status_put"] = storage.presign(
+                storage.work_key(show, ep, "one_cpu_status.txt"), SIGN_S, method="PUT")
+        except Exception:
+            pass
+    (W / "_cloud_chain.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     (W / "_cloud_chain.py").write_text(CHAIN_DRIVER, encoding="utf-8")
     if staged:
         log("this box's dubstitch.py travels with the job (the rented image concatenates leftover .ok files without the mp4)")
