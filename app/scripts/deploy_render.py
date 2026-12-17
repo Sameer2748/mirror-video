@@ -54,7 +54,9 @@ SETTINGS = {
     "UPLOAD_MODE": "direct",                      # the browser PUTs straight to R2
     "MAX_ACTIVE_EPISODES": "52",
     "DUBSTUDIO_PACK_AT_ONCE": "3",
-    "DUBSTUDIO_CPU_SLOTS": "52",
+    "DUBSTUDIO_CPU_SLOTS": "40",
+    "DUBSTUDIO_CPU_WORKERS": "40",
+    "DUBSTUDIO_RENDER_MAX": "12",
     "DUBSTUDIO_GPU_SLOTS": "10",
     "DUBSTUDIO_FILL_CPUS": "true",
     "PYTHONUNBUFFERED": "1",
@@ -68,7 +70,8 @@ SETTINGS = {
 }
 # copied from app/.env as they are; never printed
 SECRETS = ["OPENROUTER_API_KEY", "R2_ACCOUNT_ID", "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
-           "R2_BUCKET", "R2_PREFIX", "RUNPOD_API_KEY", "RUNPOD_CPU_ENDPOINT", "RUNPOD_GPU_ENDPOINT",
+           "R2_BUCKET", "R2_PREFIX", "RUNPOD_API_KEY", "RUNPOD_CPU_ENDPOINT", "RUNPOD_CPU_RENDER_ENDPOINT",
+           "RUNPOD_GPU_ENDPOINT",
            "ADMIN_USERNAME", "ADMIN_PASSWORD"]
 
 APPLY = "--apply" in sys.argv
