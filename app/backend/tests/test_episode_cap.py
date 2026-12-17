@@ -85,9 +85,11 @@ def test_a_queued_episode_is_not_started(tmp_path, monkeypatch):
     db = DB(tmp_path / "t.db")
     sid = _show(db, tmp_path)
     keep = _ep(db, sid, tmp_path, 1, "processing")
-    keep_job = _job(db, keep, "render", "waiting", 1)
+    keep_job = _job(db, keep, "render", "running", 1)
+    db.update("jobs", keep_job, message="this step: on a machine")
     other = _ep(db, sid, tmp_path, 3, "processing")
-    _job(db, other, "render", "running", 1)
+    other_job = _job(db, other, "render", "running", 1)
+    db.update("jobs", other_job, message="this step: on a machine")
     parked = _ep(db, sid, tmp_path, 2, "queued")
     db.update("episodes", parked, resume=1, queued=1)
     parked_job = _job(db, parked, "render", "waiting", 1)
@@ -105,7 +107,8 @@ def test_a_queued_episode_is_not_started(tmp_path, monkeypatch):
 
     monkeypatch.setattr(threading, "Thread", FakeThread)
     r._tick()
-    assert started == [keep_job]
+    assert started == []
+    assert db.one("SELECT status FROM episodes WHERE id=?", (parked,))["status"] == "queued"
     assert db.one("SELECT status FROM jobs WHERE id=?", (parked_job,))["status"] == "waiting"
 
 

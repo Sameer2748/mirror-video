@@ -520,7 +520,8 @@ class Runner:
         pk = cloud.pack_kind(step)
         if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
             return False
-        if cloud.holds_cpu_machine(step) and cloud.factory_queue_full(cloud.kind_for(step)):
+        kind = cloud.kind_for(step)
+        if cloud.holds_cpu_machine(step) and cloud.open_idle_count(kind) == 0 and cloud.factory_queue_full(kind):
             return False
         return True
 
@@ -1267,6 +1268,9 @@ class Runner:
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
         self._yield_lip_waiters()
         self._rearm_ghost_waits()
+        # Admit from the website line BEFORE send so idle RunPod boxes get /run this tick.
+        # Send-then-admit left Whisper queued while health showed 15 idle and 0 IN_QUEUE.
+        self.start_next()
         queued = {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='queued'")}
         # Skip Review leftovers. Failed/needs_input still have real work this tick.
         processing = [r["id"] for r in self.db.q(
@@ -1293,7 +1297,6 @@ class Runner:
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
             self._yield_unsent_visits()
-            self.start_next()
             self._episode_status()
             return
         busy = {"cpu": 0, "gpu": 0}
@@ -1447,9 +1450,8 @@ class Runner:
             with self.lock:
                 self._job_threads[j["id"]] = th
             th.start()
-        # Park empty farm chips, then admit only as many as this tick can pack.
+        # Park empty farm chips. Already admitted at the start of this tick.
         self._yield_unsent_visits()
-        self.start_next()
         self._episode_status()
 
     def _episode_status(self):
