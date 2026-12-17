@@ -2052,6 +2052,48 @@ def test_later_steps_require_previous_step_files():
     assert "lips_nets/ranges.json" in cloud.produced_work_files("lip_gpu")
 
 
+def test_work_files_named_in_cmds_collects_the_dub_srt():
+    work = "/work"
+    cmds = [
+        ("render", ["{py}", "dubstitch.py", "render", "--work", work]),
+        ("subs_dub", ["{py}", "dubstitch.py", "subs", "--srt", "/work/BODDEUS_EP2_DE.srt",
+                      "--out", "/out/BODDEUS_EP2_DE_final_de_subs.mp4"]),
+    ]
+    assert cloud.work_files_named_in_cmds(cmds, work) == ["BODDEUS_EP2_DE.srt"]
+
+
+def test_ensure_work_refuses_to_send_without_the_dub_srt(tmp_path, monkeypatch):
+    """Retry of the render tail used to pack without BODDEUS_EP2_DE.srt and die after the cut."""
+    show, ep = _episode(tmp_path)
+    monkeypatch.setattr(cloud.storage, "configured", lambda: False)
+    work = Path(ep["work_dir"])
+    (work / "config.json").write_text("{}")
+    (work / "manifest_groups.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="BODDEUS_EP2_DE.srt"):
+        cloud.ensure_work_for_cloud(show, ep, "episode_cpu", log=lambda m: None,
+                                    extra=["BODDEUS_EP2_DE.srt"])
+    monkeypatch.setattr(cloud.storage, "configured", lambda: True)
+    monkeypatch.setattr(cloud, "work_or_out_in_cloud", lambda *a, **k: True)
+    cloud.ensure_work_for_cloud(show, ep, "episode_cpu", log=lambda m: None,
+                                extra=["BODDEUS_EP2_DE.srt"])
+    assert not (work / "BODDEUS_EP2_DE.srt").exists()
+
+
+def test_previous_step_srt_is_a_signed_get_not_a_tar_member(tmp_path):
+    """Packing must not copy the dub SRT onto Render. The CPU GETs it from R2."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "config.json").write_text("{}")
+    (work / "BODDEUS_EP2_DE.srt").write_text("1\n")
+    rels = [p.as_posix() for p in cloud._work_tar_relpaths(work, "episode_cpu")]
+    assert "BODDEUS_EP2_DE.srt" not in rels
+    assert "config.json" in rels
+    cmd = ["{py}", "subs", "--srt", "{WORK}/BODDEUS_EP2_DE.srt", "--out", "{OUT}/x.mp4"]
+    out, files = cloud._send_large_work_files(cmd, work, {})
+    assert any(str(p).endswith("BODDEUS_EP2_DE.srt") for p in files.values())
+    assert all(not a.endswith(".srt") for a in out)
+
+
 def test_ensure_work_refuses_to_send_without_config(tmp_path, monkeypatch):
     """Wrong data: empty work dir and no R2 files. Fail this step; do not pack a tar and do not Process again."""
     show, ep = _episode(tmp_path)

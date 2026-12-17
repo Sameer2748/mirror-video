@@ -1390,7 +1390,7 @@ KEEP_LOCAL_MAX = 8 << 20         # JSON/xlsx may land here; videos never do
 STREAM_TAR_MIN = 8 << 20         # bigger return tars are unpacked from the HTTP stream, not saved
 WEBSITE_SKIP_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4a", ".wav", ".aac", ".mp3"}
 SCRIPT_EXT = {".docx", ".doc", ".txt"}
-GET_EXT = WEBSITE_SKIP_EXT | SCRIPT_EXT | {".xlsx"}
+GET_EXT = WEBSITE_SKIP_EXT | SCRIPT_EXT | {".xlsx", ".srt"}
 LOOSE_WORK_FILES = (
     "proxy_540.mp4", "proxy.mp4", "dub_preview.m4a",
     "clean_noglow.mp4", "video_groups.mp4", "video_groups.auto.mp4",
@@ -1676,9 +1676,9 @@ def required_work_files(name):
 
     Render/dynsrt packed without config.json on IT-DE 17 after cleanup. That send must fail here, not on the worker."""
     extra = list(STEP_INPUT_FILES.get(name) or ())
-    if name in CHAIN or name in CHAIN_NAMES or name in ("check", "dynsrt", "translate", "qc"):
+    if name in CHAIN or name in CHAIN_NAMES or name in ("check", "dynsrt", "translate", "qc", "episode_cpu"):
         need = [CONFIG]
-        if name in CHAIN or name in CHAIN_NAMES or name in ("check", "qc"):
+        if name in CHAIN or name in CHAIN_NAMES or name in ("check", "qc", "episode_cpu"):
             need.append("manifest_groups.json")
         if name == "qc" and "sentences_dub.json" not in need:
             need.append("sentences_dub.json")
@@ -1703,6 +1703,10 @@ def _work_tar_relpaths(W, name):
         rel = p.relative_to(W)
         s = rel.as_posix()
         if s == "input" or s.startswith("input/"):
+            continue
+        # Videos and previous-step SRTs travel as signed GETs. The CPU fetches them.
+        # Packing them into the tar pulled gigabytes onto Render (BOD ep2 dub SRT).
+        if Path(s).suffix.lower() in WEBSITE_SKIP_EXT or Path(s).suffix.lower() == ".srt":
             continue
         if p.stat().st_size <= SMALL:
             out.append(rel)
@@ -1743,21 +1747,92 @@ def chain_finished_without_videos(name, output):
     return "completed with no output videos"
 
 
-def ensure_work_for_cloud(show, ep, name, log=print):
-    """Fetch small work from R2 (loose files, then a previous tar). Refuse to send if still missing.
+def work_files_named_in_cmds(named_cmds, work_dir=None):
+    """Small previous-step files packed commands open (the dub SRT, etc.).
 
-    Do not fetch masters onto this box. Do not Process again — Retry this step after the files exist."""
+    Retry used to send the render tail without `BODDEUS_EP2_DE.srt` because it was not
+    required, then die after the cut on FileNotFoundError."""
+    W = Path(work_dir) if work_dir else None
+    need, seen = [], set()
+    flags = {"--srt", "--en-srt", "--dub-srt", "--src-srt"}
+    for _n, cmd in named_cmds or []:
+        args = [str(a) for a in (cmd or [])]
+        for i, a in enumerate(args):
+            path = None
+            if a in flags and i + 1 < len(args):
+                path = args[i + 1]
+            elif a.endswith(".srt") and not a.startswith("-"):
+                path = a
+            if not path:
+                continue
+            rel = _cmd_work_relpath(path, W)
+            if rel and rel not in seen:
+                seen.add(rel)
+                need.append(rel)
+    return need
+
+
+def _cmd_work_relpath(path, work_dir):
+    s = str(path or "").replace("\\", "/")
+    if s.startswith("{WORK}/"):
+        return s[len("{WORK}/"):]
+    if s.startswith("/work/"):
+        return s[len("/work/"):]
+    p = Path(s)
+    if work_dir:
+        try:
+            return p.resolve().relative_to(Path(work_dir).resolve()).as_posix()
+        except (ValueError, OSError):
+            pass
+        name = Path(s).name
+        if name and (Path(work_dir) / name).suffix.lower() == ".srt":
+            return name
+    if p.suffix.lower() == ".srt" and "/" not in s.rstrip("/") and "{" not in s:
+        return p.name
+    return None
+
+
+def work_or_out_in_cloud(show, ep, rel):
+    """True when the CPU can GET this previous-step file from R2. Does not download onto Render."""
+    if not storage.configured() or not rel:
+        return False
+    name = Path(rel).name
+    keys = [storage.work_key(show, ep, rel), storage.out_key(show, ep, name)]
+    if "/" not in str(rel).replace("\\", "/"):
+        keys.append(storage.work_key(show, ep, name))
+    for key in keys:
+        try:
+            if storage.head(key):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
+    """Fetch small JSON from R2 if this box needs it to pack. Previous-step videos/SRTs stay in R2
+    as signed GET links — the rented CPU fetches them. Refuse to send if those links cannot exist."""
     W = Path(ep["work_dir"])
-    need = required_work_files(name)
+    need = list(required_work_files(name))
+    for n in extra or ():
+        if n and n not in need:
+            need.append(n)
     want_list = "manifest_groups.json" in need
+    json_need = [n for n in need if Path(n).suffix.lower() not in GET_EXT]
     try:
         storage.fetch_work_files(
-            show, ep, log=log, force=True, need_edit_list=want_list, need_files=need)
+            show, ep, log=log, force=True, need_edit_list=want_list, need_files=json_need)
     except Exception as ex:
         log(f"could not fetch work files: {ex}")
     if want_list:
         storage.promote_edit_list(W)
-    missing = [n for n in need if not (W / n).is_file()]
+    missing = []
+    for n in need:
+        if (W / n).is_file():
+            continue
+        if Path(n).suffix.lower() in GET_EXT and work_or_out_in_cloud(show, ep, n):
+            continue
+        missing.append(n)
     if missing:
         raise RuntimeError(
             f"cannot send {name}: missing {', '.join(missing)} (not on this box and not in the cloud work files). "
@@ -2780,7 +2855,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
         if held and defer_wait:
             log(f"{name}: keeping rented {kind} machine (job {held})")
             return {"pending": True, "watch": {
-                "mode": "command", "kind": kind, "name": name, "ids": [held],
+                "mode": "command", "kind": kind, "name": name, "ids": [held], "kept": True,
             }}
     send = new_send()
     W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
@@ -2896,7 +2971,9 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
             except FileNotFoundError:
                 # A previous failed render leaves video_out in config.json. Signing that
                 # key when R2 has no object is clipstry EP4: worker GET 404 in ~17s.
-                if "input" in p.parts or p.suffix.lower() in SCRIPT_EXT:
+                # Previous-step SRTs are inputs. Packing without a GET left BOD ep2 FileNotFound
+                # on the CPU after the cut.
+                if "input" in p.parts or p.suffix.lower() in SCRIPT_EXT or p.suffix.lower() == ".srt":
                     raise
                 log(f"{p.name} is not in the cloud yet; this visit writes it")
                 continue
@@ -2985,7 +3062,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
 def apply_command_result(db, show, ep, watch, st, log=print):
     """Ingest a COMPLETED command visit. Used by the wait path and by the tick watcher."""
     name = watch["name"]
-    back_work, back_out = watch["back_work"], watch["back_out"]
+    back_work, back_out = watch.get("back_work"), watch.get("back_out")
     there = watch.get("there") or []
     W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
     res = (st or {}).get("output") or {}
@@ -3009,7 +3086,7 @@ def apply_command_result(db, show, ep, watch, st, log=print):
     if isinstance(loose, dict) and (loose.get("out") or loose.get("work")):
         log("worker uploaded output videos to the cloud (not downloaded here)")
     for which, key, root in (("out", back_out, O), ("work", back_work, W)):
-        if not sent.get(which):
+        if not key or not sent.get(which):
             continue
         tar = _scratch_tar(W, ep, name, f"{which}_back")
         hint = (sent.get(which) or {}).get("bytes") if isinstance(sent.get(which), dict) else 0
@@ -3354,7 +3431,8 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
         kind = kind_for("render") if name in CHAIN_NAMES or name == "render_tail" else "cpu"
     W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
     _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
-    ensure_work_for_cloud(show, ep, name, log=log)
+    extra = work_files_named_in_cmds(named_cmds, W)
+    ensure_work_for_cloud(show, ep, name, log=log, extra=extra)
     heal_config_inputs(db, ep, W)
     if name in CHAIN_NAMES or name in ("check", "qc"):
         heal_config_masters(show, ep, W, O)

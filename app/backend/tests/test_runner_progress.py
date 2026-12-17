@@ -243,6 +243,17 @@ def test_key_limit_error_is_not_an_empty_claude_reply():
     assert not is_key_limit_error("AI gateway HTTP 500: overloaded")
 
 
+def test_retrying_subs_uses_cloud_videos_instead_of_rerendering(tmp_path):
+    """BOD ep2: render already PUT the cut. Retry of dub-subs must not start from before_render."""
+    r = Runner.__new__(Runner)
+    r._file_from_before = lambda path, show=None, ep=None: bool(show) and Path(str(path)).name in (
+        "video_groups_nosubs.mp4", "clean_noglow.mp4")
+    show, ep = {"code": "BODDEUS"}, {"id": 5184, "number": 2, "work_dir": str(tmp_path),
+                                     "output_dir": str(tmp_path / "out")}
+    assert r._tail_from("subs_dub", tmp_path, show, ep) == "subs_dub"
+    assert r._tail_from("transitions", tmp_path) == "render"
+
+
 def test_retrying_transitions_rebuilds_the_video_first(tmp_path):
     """A failed render does not send the videos back. Retrying Transitions alone used to start on an
     empty machine and stop with 'no clean master'."""

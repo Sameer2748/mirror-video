@@ -895,13 +895,14 @@ def drop_cloud_work(show, ep, log=None):
     return n
 
 
-def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False, need_files=()):
+def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False, need_files=(), strict=False):
     """Bring this episode's small work files down from R2 if they are not here.
 
     The editor is built out of them -- the edit list, the rows, the lip-sync, the sentences, the SRTs -- so on a
     machine that never processed this episode (a deployed API box, or this Mac after `cleanup`) the editor cannot
     open without them. They are the same files `publish_outputs` sends up, they are small, and they are fetched once
-    per episode per process. -> how many came down."""
+    per episode per process. -> how many came down.
+    `strict`: a retry must fail if the cloud cannot be listed, instead of packing empty."""
     # keyed on the work folder, not the episode id: two libraries can hold the same ids
     key = str(ep["work_dir"])
     if force:
@@ -916,6 +917,8 @@ def fetch_work_files(show, ep, log=None, force=False, need_edit_list=False, need
     except Exception as ex:
         if log:
             log(f"could not look in the cloud for the work files: {ex}")
+        if strict:
+            raise RuntimeError(f"could not look in the cloud for the work files: {ex}") from ex
         return 0
     for o in objects:
         rel = o["key"].split(prefix, 1)[-1] if prefix in o["key"] else None
