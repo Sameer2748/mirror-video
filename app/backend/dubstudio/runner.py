@@ -1385,6 +1385,8 @@ class Runner:
                 break
             if not episode_cpu.wants(eid):
                 continue
+            if eid in packing:
+                continue
             if self._one_cpu_watch(eid)[1]:
                 continue
             ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
@@ -1421,7 +1423,13 @@ class Runner:
                     self._start_episode_cpu(head, named, covered, order)
                 finally:
                     self._one_cpu_packing.discard(eid)
-            threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}").start()
+            th = threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}")
+            # The tick's watchdog only knows threads stored here. This pack sits on
+            # "sending" for minutes with no RunPod id yet; an untracked thread was
+            # reset every 30s and the episode packed again from the top.
+            with self.lock:
+                self._job_threads[head["id"]] = th
+            th.start()
             sent += 1
 
     def _tick(self):
@@ -1797,6 +1805,8 @@ class Runner:
             return False
         watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
         if watch.get("ids"):
+            return False
+        if j.get("episode_id") in (getattr(self, "_one_cpu_packing", None) or ()):
             return False
         with self.lock:
             th = self._job_threads.get(j["id"])
