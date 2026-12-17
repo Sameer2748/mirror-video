@@ -2585,10 +2585,78 @@ def test_step_wait_message_counts_lip_machines():
         "0 of 8 pieces: waiting for a free machine"
 
 
+def test_lip_scan_tick_resends_queued_piece_when_cpus_idle(tmp_path, ep, monkeypatch):
+    show, episode = ep
+    monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 5)
+    monkeypatch.setattr(cloud, "snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {}, "pending": ["q"], "on_machine": 0, "waiting": 1,
+        "on_machine_ids": [], "waiting_ids": ["q"]})
+    sent = []
+    monkeypatch.setattr(cloud, "submit", lambda *a, **k: sent.append("new") or "new")
+    monkeypatch.setattr(cloud.storage, "presign", lambda *a, **k: "u")
+    monkeypatch.setattr(cloud.storage, "work_key", lambda *a, **k: "k")
+    watch = {"n_pieces": 8, "ids": ["q"], "send": "s", "video_key": "v",
+             "pieces": {"q": {"i": 7, "ranges": [[105, 120]], "ok": "k"}},
+             "collected": ["a", "b", "c", "d", "e", "f", "g"]}
+    out = cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
+    assert out.get("pending") and sent == ["new"]
+    assert "q" not in (out["watch"]["ids"] or [])
+
+
+def test_lip_scan_tick_resends_silent_last_piece(tmp_path, ep, monkeypatch):
+    """Odyssey 202: 7 of 8 done, last piece IN_PROGRESS for hours with no finish."""
+    import time
+    show, episode = ep
+    monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 0)
+    monkeypatch.setattr(cloud, "snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {}, "pending": ["last"], "on_machine": 1, "waiting": 0,
+        "on_machine_ids": ["last"], "waiting_ids": []})
+    sent = []
+    monkeypatch.setattr(cloud, "submit", lambda *a, **k: sent.append("new") or "new")
+    monkeypatch.setattr(cloud.storage, "presign", lambda *a, **k: "u")
+    monkeypatch.setattr(cloud.storage, "work_key", lambda *a, **k: "k")
+    old = time.time() - 5000
+    watch = {"n_pieces": 8, "ids": ["last"], "send": "s", "video_key": "v", "t0": old,
+             "in_progress_since": old,
+             "pieces": {"last": {"i": 7, "ranges": [[105, 120]], "ok": "k"}},
+             "collected": ["a", "b", "c", "d", "e", "f", "g"]}
+    out = cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
+    assert out.get("pending") and sent == ["new"]
+
+
+def test_lip_scan_tick_stops_after_piece_try_cap(tmp_path, ep, monkeypatch):
+    """BTR FR 122/127: s3fd crash was resent forever; 0 of 8 for hours."""
+    show, episode = ep
+    reason = ' det), "s3fd", 2, 1, 540, None, timing=T)'
+    ids = [f"j{i}" for i in range(8)]
+    monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 0)
+    monkeypatch.setattr(cloud, "snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {i: reason for i in ids}, "pending": [], "on_machine": 0, "waiting": 0,
+        "on_machine_ids": [], "waiting_ids": []})
+    sent = []
+    monkeypatch.setattr(cloud, "submit", lambda *a, **k: sent.append(1) or "new")
+    watch = {"n_pieces": 8, "ids": ids, "piece_tries": {str(i): 3 for i in range(8)},
+             "pieces": {f"j{i}": {"i": i, "ranges": [[i * 15, i * 15 + 15]], "ok": "k"} for i in range(8)}}
+    with pytest.raises(RuntimeError, match="kept failing"):
+        cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
+    assert not sent
+
+
+def test_ghost_on_machine_when_that_farm_has_no_in_progress(monkeypatch):
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 6, "running": 1}, "jobs": {"inQueue": 0, "inProgress": 0}})
+    assert cloud.ghost_wait_for_machine("this step: on a machine", "cpu") is True
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 5, "running": 31}, "jobs": {"inQueue": 0, "inProgress": 17}})
+    assert cloud.ghost_wait_for_machine(
+        "0 of 8 pieces: 1 on a machine, 7 waiting for a free machine", "cpu") is False
+
+
 def test_lip_scan_tick_does_not_resubmit_empty_audio_crash(tmp_path, ep, monkeypatch):
     """BTR FR 122/127: every piece IndexError on empty mfcc, UI sat at 0 of 8 while tickets piled up."""
     show, episode = ep
     reason = 'IndexError: index 0 is out of bounds for axis 0 with size 0'
+    monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 0)
     monkeypatch.setattr(cloud, "snapshot_jobs", lambda ids, kind="cpu": {
         "done": {}, "failed": {i: reason for i in ids}, "pending": [], "on_machine": 0, "waiting": 0})
     sent = []
