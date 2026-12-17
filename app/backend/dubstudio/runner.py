@@ -1330,7 +1330,10 @@ class Runner:
     def _kick_one_cpu(self):
         """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
         from . import episode_cpu
-        for eid in episode_cpu.episode_ids():
+        ids = episode_cpu.episode_ids()
+        if ids:
+            print(f"one CPU ids {sorted(ids)}", flush=True)
+        for eid in ids:
             if self._one_cpu_watch(eid)[1]:
                 continue
             ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
