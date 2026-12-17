@@ -7,17 +7,25 @@ Never target face-map or stitch CPU/GPU pools.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from .. import envfile
 from . import gpu_pod
 
 GQL = "https://api.runpod.io/graphql"
 KEEP = "subtitle-platform-keep-1"
-IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
+# runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404 plus /workspace/stills_batch (env, model, weights) baked in.
+IMAGE = "sameer27488/dubstudio-worker:cleanup-minimax"
+SETUP = Path(__file__).resolve().parent / "worker" / "minimax_setup.sh"
+
+
+def image():
+    return (os.environ.get("CLEANUP_GPU_IMAGE") or "").strip() or IMAGE
 GPU_TYPES = ("NVIDIA L40S", "NVIDIA L40S 48GB", "NVIDIA L40", "NVIDIA A40")
 NEVER_STOP = (KEEP,)
 
@@ -198,7 +206,7 @@ def create_l40s(name):
                    }""",
                 {"in": {
                     "name": name,
-                    "imageName": IMAGE,
+                    "imageName": image(),
                     "gpuCount": 1,
                     "gpuTypeId": gpu,
                     "containerDiskInGb": 50,
@@ -296,7 +304,11 @@ def minimax_ready(pod):
 
 
 def bootstrap_minimax(pod):
-    """Copy MiniMax env/weights from keep-1 onto a new subtitle-platform box. Never touches Dub pods."""
+    """Install MiniMax on a pod that is not on the baked image (old autos, keep-1 rebuilds).
+
+    Runs minimax_setup.sh on the pod itself so it pulls from GitHub/PyPI/HuggingFace at datacenter speed;
+    relaying 3 GB of weights through the website took ~30 min. Never touches Dub pods.
+    """
     name = (pod.get("name") or "").strip()
     if not name.startswith(gpu_pod.ALLOWED_PREFIX):
         raise OrchestrateError(f"refusing bootstrap {name!r}")
@@ -309,29 +321,17 @@ def bootstrap_minimax(pod):
     dst_host, dst_port = ports[0]["ip"], ports[0]["port"]
     if minimax_ready(pod):
         return {"ok": True, "action": "already"}
-    keep = next((p for p in list_cleanup_pods()
-                 if p.get("keep") and p.get("status") == "RUNNING" and p.get("ports")
-                 and p.get("id") != pod.get("id")), None)
-    if not keep:
-        raise OrchestrateError("keep-1 is not running; cannot copy MiniMax weights")
-    src_host, src_port = keep["ports"][0]["ip"], keep["ports"][0]["port"]
-    src = subprocess.Popen(
-        _ssh_base(src_host, src_port, key) + [
-            "tar czf - -C /workspace/stills_batch env model weights setup.sh motion_worker.py",
-        ],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    dst = subprocess.Popen(
+    r = subprocess.run(
         _ssh_base(dst_host, dst_port, key) + [
-            "mkdir -p /workspace/stills_batch && tar xzf - -C /workspace/stills_batch "
-            "&& touch /workspace/stills_batch/ready",
+            "mkdir -p /workspace/stills_batch && cd /workspace/stills_batch "
+            "&& rm -rf env model weights ready && cat > setup.sh && bash setup.sh > setup.log 2>&1"
         ],
-        stdin=src.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        input=SETUP.read_bytes(), capture_output=True, timeout=3600,
     )
-    if src.stdout:
-        src.stdout.close()
-    out, err = dst.communicate(timeout=7200)
-    src.wait(timeout=60)
-    if dst.returncode:
-        raise OrchestrateError((err or out or b"bootstrap failed").decode()[-400:])
-    return {"ok": True, "action": "copied", "from": keep["name"], "to": name}
+    if r.returncode:
+        tail = subprocess.run(
+            _ssh_base(dst_host, dst_port, key) + ["tail -c 400 /workspace/stills_batch/setup.log"],
+            capture_output=True, text=True, timeout=60,
+        )
+        raise OrchestrateError((tail.stdout or r.stderr.decode() or "bootstrap failed")[-400:])
+    return {"ok": True, "action": "installed", "to": name}
