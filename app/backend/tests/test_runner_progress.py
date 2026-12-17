@@ -590,6 +590,26 @@ def test_tick_does_not_requeue_a_live_starting_thread(tmp_path, monkeypatch):
     assert "worker thread died" in (row["message"] or "")
 
 
+def test_one_cpu_pack_is_not_a_dead_worker(tmp_path, monkeypatch):
+    """Sending one episode to a CPU takes minutes and has no RunPod id yet.
+
+    That pack is not the per-step worker thread. Treating it as dead restarted
+    the pack every 30 seconds (BOD DE-US 1, eleven sends, no machine)."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="TGSEED", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=1, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    jid = db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=2, status="running",
+                    needs=[], resource="cpu", message="sending episode_cpu to one rented machine",
+                    started=time.time() - 200)
+    r = Runner(db)
+    r._one_cpu_packing = {eid}
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._worker_thread_dead(row) is False
+
+
 def test_skipped_story_beat_still_allows_analyze_rematch(tmp_path, monkeypatch):
     """Rerun-from analyze marks story_beat skipped. That must not empty the match visit."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
