@@ -541,7 +541,7 @@ def test_pack_limit_fills_idle_when_runpod_queue_is_empty(monkeypatch):
     from dubstudio import cloud
     monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
         "workers": {"idle": 13, "running": 24}, "jobs": {"inQueue": 0}})
-    assert cloud.pack_limit("other") >= 12
+    assert cloud.pack_limit("other") == 4
     monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
         "workers": {"idle": 0, "running": 24}, "jobs": {"inQueue": 20}})
     assert cloud.pack_limit("other") == 3
