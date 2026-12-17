@@ -220,8 +220,8 @@ def test_tick_does_not_fetch_work_for_queued_jobs(tmp_path, monkeypatch):
     called = []
     r._work_ready_to_start = lambda j: called.append(j["id"]) or True
     r._tick()
-    assert called == []
     assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
+    assert called, "queued work must start this tick after it is admitted"
 
 
 def test_tick_starts_sheet_while_renders_and_gpus_are_busy(tmp_path, monkeypatch):
@@ -545,3 +545,34 @@ def test_pack_limit_fills_idle_when_runpod_queue_is_empty(monkeypatch):
     monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
         "workers": {"idle": 0, "running": 24}, "jobs": {"inQueue": 20}})
     assert cloud.pack_limit("other") == 3
+
+
+def test_tick_sends_queued_whisper_onto_idle_cpus_same_tick(tmp_path, monkeypatch):
+    """Live: 15 idle, 0 RunPod queued, 343 website waiters, Working was only 3 lips."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 15, "running": 24}, "jobs": {"inQueue": 0}})
+    monkeypatch.setattr(cloud, "factory_queue_full", lambda kind="cpu": False)
+    monkeypatch.setattr(cloud, "stretch", lambda name: False)
+    monkeypatch.setattr(cloud, "chain_wanted", lambda: False)
+    monkeypatch.setattr(cloud, "allow_cpu_send", lambda *a, **k: True)
+    monkeypatch.setattr("dubstudio.runner.envfile.number", lambda k, d=0: {
+        "MAX_ACTIVE_EPISODES": 20, "DUBSTUDIO_CREATE_RUNS_PER_TICK": 8,
+    }.get(k, d) if k in ("MAX_ACTIVE_EPISODES", "DUBSTUDIO_CREATE_RUNS_PER_TICK") else d)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running", message="0 of 8 pieces: 8 on a machine")
+    queued_jobs = []
+    for n in range(10, 15):
+        eid = _ep(db, sid, tmp_path, n, "queued")
+        db.update("episodes", eid, queued=float(n), resume=1)
+        queued_jobs.append(_job(db, eid, "mksrt_dub", "waiting"))
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    r._tick()
+    running = sum(1 for jid in queued_jobs
+                  if db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] == "running")
+    assert running >= 3, running
