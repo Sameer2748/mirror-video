@@ -2163,7 +2163,7 @@ def stage_current_app(work):
     pipe.mkdir()
     src_pipe = pkg / "pipeline"
     for name in ("__init__.py", "library.py", "library_cast.py", "translate_ai.py", "translate_visit.py",
-                 "story_beat.py"):
+                 "story_beat.py", "claude_sentences.py", "jp_sentences.py", "qc_final.py"):
         src = src_pipe / name
         if src.is_file():
             shutil.copy2(src, pipe / name)
@@ -2202,7 +2202,12 @@ def missing_work_python(cmd, work):
             except ValueError:
                 continue
         if not p.is_file():
-            miss.append(arg[len("{WORK}/"):] if arg.startswith("{WORK}/") else p.name)
+            shown = arg[len("{WORK}/"):] if arg.startswith("{WORK}/") else p.name
+            # spec.py is the decisions file the CPU waits for. It is not a script,
+            # and a from-scratch episode does not have it yet. Only staged code
+            # under _app or _pipe has to be on this box before the machine is rented.
+            if shown.startswith("_app/") or shown.startswith("_pipe/") or "/_app/" in shown or "/_pipe/" in shown:
+                miss.append(shown)
     return miss
 
 
