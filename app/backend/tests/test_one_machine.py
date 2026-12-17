@@ -302,6 +302,21 @@ def test_tick_watch_resends_a_queued_ticket_after_stuck_clock(monkeypatch):
     assert cloud.stall_watch_if_queued(watch, snap, started=0, kind="cpu") == "idle workers ignored the queue"
 
 
+def test_stall_watch_does_not_use_pack_start_as_queue_time(monkeypatch):
+    """One-CPU packing sets job.started minutes before the RunPod ticket exists."""
+    import time
+    watch = {"ids": ["cpu-1"]}
+    snap = {"waiting": 1, "on_machine": 0, "pending": ["cpu-1"]}
+    monkeypatch.setattr(cloud, "idle_ignoring_queue", lambda kind="cpu", snap=None: True)
+    monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 0)
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: 45 if k == "DUBSTUDIO_QUEUE_STUCK_SECONDS" else d)
+    assert cloud.stall_watch_if_queued(watch, snap, started=time.time() - 600, kind="cpu") is None
+    assert watch.get("queued_since")
+    watch["queued_since"] = time.time() - 60
+    assert cloud.stall_watch_if_queued(watch, snap, started=time.time() - 600, kind="cpu") == (
+        "idle workers ignored the queue")
+
+
 def test_execution_time_growth_is_progress(monkeypatch):
     """A long render whose executionTime keeps rising is not stalled."""
     cancelled, n = [], {"i": 0}

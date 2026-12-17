@@ -1146,3 +1146,44 @@ def test_tick_resends_a_render_that_sat_on_a_machine_with_no_finish(tmp_path, mo
     assert cancelled == ["old-ticket"]
     assert (row.get("params") or {}).get("cloud_watch", {}).get("ids") == ["new-ticket"]
     assert row["status"] == "running"
+
+
+def test_one_cpu_idle_queue_gets_a_new_ticket_instead_of_failing(tmp_path, monkeypatch):
+    """BOD packing Whisper: one-CPU reap used to fail the episode on idle-ignore."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    work.mkdir()
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=14, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    log = tmp_path / "m.log"
+    log.write_text("")
+    jid = db.insert(
+        "jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="running",
+        needs=[], resource="cpu", message="packing this episode onto one CPU",
+        started=time.time() - 600, log_path=str(log), attempt=0,
+        params={"cloud_watch": {
+            "mode": "command", "kind": "cpu", "name": "episode_cpu",
+            "visit_name": "episode_cpu", "ids": ["old-ticket"], "payload": {},
+            "tries": 12, "order": [], "covered": ["mksrt_dub"]}})
+    r = Runner(db)
+    cancelled = []
+    monkeypatch.setattr("dubstudio.cloud.snapshot_jobs", lambda ids, kind="cpu": {
+        "done": {}, "failed": {}, "pending": ["old-ticket"], "on_machine": 0, "waiting": 1})
+    monkeypatch.setattr("dubstudio.cloud.step_outputs_ready", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "dubstudio.cloud.stall_watch_if_queued",
+        lambda *a, **k: "idle workers ignored the queue")
+    monkeypatch.setattr("dubstudio.cloud.stall_watch_if_silent", lambda *a, **k: None)
+    monkeypatch.setattr("dubstudio.cloud.cancel", lambda jid, kind="cpu": cancelled.append(jid))
+    monkeypatch.setattr("dubstudio.cloud.resubmit_command", lambda watch, log=print: dict(
+        watch, ids=["new-ticket"], tries=int(watch.get("tries") or 0) + 1))
+    j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    r._reap_one_cloud(j, (j.get("params") or {})["cloud_watch"])
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert cancelled == ["old-ticket"]
+    assert row["status"] == "running"
+    assert (row.get("params") or {}).get("cloud_watch", {}).get("ids") == ["new-ticket"]
+    assert "waiting for a free machine" in (row.get("message") or "")
