@@ -1772,6 +1772,35 @@ def work_files_named_in_cmds(named_cmds, work_dir=None):
     return need
 
 
+def work_files_named_in_config(work_dir):
+    """SRTs config.json points at (check opens cfg['dub_srt'], often the *_sentences.srt).
+
+    Those files are skipped from the work tar. If they are only named in config, packing
+    used to leave them off the GET list; BOD ep2 check then FileNotFound on the CPU."""
+    W = Path(work_dir) if work_dir else None
+    need, seen = [], set()
+    if not W:
+        return need
+    conf = W / CONFIG
+    if not conf.is_file():
+        return need
+    try:
+        data = json.loads(conf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return need
+    for value in _walk_strings(data):
+        if not isinstance(value, str) or Path(value).suffix.lower() != ".srt":
+            continue
+        s = value.replace("\\", "/")
+        if s.startswith("/out/") or "/output/" in s:
+            continue
+        rel = _cmd_work_relpath(value, W)
+        if rel and rel not in seen:
+            seen.add(rel)
+            need.append(rel)
+    return need
+
+
 def _cmd_work_relpath(path, work_dir):
     s = str(path or "").replace("\\", "/")
     if s.startswith("{WORK}/"):
@@ -2015,7 +2044,7 @@ def _files_named_in_config(W, O, already, want_script=False):
                 continue
             if not p.is_file() and not media:
                 continue
-        elif rel is not None and not (rel == "input" or rel.startswith("input/") or size > SMALL):
+        elif rel is not None and not (rel == "input" or rel.startswith("input/") or size > SMALL or media):
             continue
         elif not p.is_file() and not media:
             continue
@@ -2146,6 +2175,8 @@ def _media_place_list(files, W, O=None):
         except ValueError:
             if "input" in p.parts:
                 dests.append("/work/" + "/".join(p.parts[p.parts.index("input"):]))
+        if p.suffix.lower() == ".srt":
+            dests.append(f"/work/{p.name}")
         if p.suffix.lower() in WEBSITE_SKIP_EXT:
             dests.append(f"{WORKER['{OUT}']}/{p.name}")
             if O:
@@ -2828,6 +2859,20 @@ def _loose_output_puts(show, ep):
         return work, out
     for rel in LOOSE_WORK_FILES:
         work[rel] = storage.presign(storage.work_key(show, ep, rel), SIGN_S, method="PUT")
+    W = Path((ep or {}).get("work_dir") or "")
+    conf = W / CONFIG if W else None
+    if conf and conf.is_file():
+        try:
+            data = json.loads(conf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        for value in _walk_strings(data):
+            name = Path(str(value or "")).name
+            if name.lower().endswith(".srt") and name not in work:
+                try:
+                    work[name] = storage.presign(storage.work_key(show, ep, name), SIGN_S, method="PUT")
+                except Exception:
+                    continue
     try:
         from . import presets
         prof = (show or {}).get("profile") or {}
@@ -3433,6 +3478,11 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
     extra = work_files_named_in_cmds(named_cmds, W)
     ensure_work_for_cloud(show, ep, name, log=log, extra=extra)
+    for rel in work_files_named_in_config(W):
+        if rel not in extra:
+            extra.append(rel)
+    if extra:
+        ensure_work_for_cloud(show, ep, name, log=log, extra=extra)
     heal_config_inputs(db, ep, W)
     if name in CHAIN_NAMES or name in ("check", "qc"):
         heal_config_masters(show, ep, W, O)
