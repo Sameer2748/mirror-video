@@ -14,9 +14,9 @@ def _ep(db, sid, tmp_path, number, status="processing"):
                      work_dir=str(tmp_path / f"w{number}"), output_dir=str(tmp_path / f"o{number}"))
 
 
-def _job(db, eid, step, status, resource="cpu", message="", ord=1):
+def _job(db, eid, step, status, resource="cpu", message="", ord=1, needs=None):
     return db.insert("jobs", episode_id=eid, run=1, step=step, ord=ord, status=status,
-                     needs=[], resource=resource, message=message)
+                     needs=needs or [], resource=resource, message=message)
 
 
 def _split(monkeypatch):
@@ -317,5 +317,29 @@ def test_publish_does_not_fill_the_other_episode_cap(tmp_path, monkeypatch):
     r = _runner(db, monkeypatch)
     r._enforce_cap = lambda: None
     assert r._episode_lane(pub_ep) is None
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
+def test_sheet_chip_blocked_on_lip_is_lip_only(tmp_path, monkeypatch):
+    """Odyssey 203–219: UI says sheet, but sheet needs lip_merge, so the next CPU work is lip scan."""
+    _split(monkeypatch)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running", message="0 of 8 pieces: 8 on a machine")
+    stuck = _ep(db, sid, tmp_path, 205)
+    _job(db, stuck, "ingest", "done", ord=1, resource="none")
+    _job(db, stuck, "sheet", "waiting", ord=14, needs=["decisions", "lip_merge"])
+    _job(db, stuck, "lip_gpu", "waiting", resource="none", ord=16, needs=["ingest"])
+    nxt = _ep(db, sid, tmp_path, 50, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "mksrt_dub", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._lip_only_episode(stuck) is True
+    r._yield_lip_waiters()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (stuck,))["status"] == "queued"
     r.start_next()
     assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
