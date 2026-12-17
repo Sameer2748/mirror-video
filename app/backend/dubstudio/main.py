@@ -2009,7 +2009,7 @@ def rerun_from_step(eid: int, step: str):
     """Re-run this step and every step that depends on it (latest run). Used after a groups/lipsync code change."""
     _get("episodes", eid)
     allowed = {"lipsync", "groups", "library", "scene_edit", "review", "render",
-               "words_dub", "sentences_dub", "sentences_src", "analyze"}
+               "words_dub", "sentences_dub", "sentences_src", "analyze", "decisions"}
     if step not in allowed:
         raise HTTPException(400, f"cannot rerun from {step}")
     try:

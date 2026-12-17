@@ -104,10 +104,44 @@ def test_cover_cpu_decisions_puts_spec_for_the_waiting_sheet(tmp_path, monkeypat
     monkeypatch.setattr("dubstudio.storage.put_file", lambda path, key: put.append(key))
     r = Runner.__new__(Runner)
     r._write_spec = lambda work: dec.refresh_spec(work) or (Path(work) / "spec.py")
-    r._cover_cpu_decisions({"code": "BODDEUS"}, {"id": 5183, "work_dir": str(w)})
+    r._auto_ai = lambda j, work: None
+    job = {"id": 1, "episode_id": 5183, "log_path": str(w / "log.txt"), "attempt": 0}
+    r._cover_cpu_decisions(job, {"code": "BODDEUS"}, {"id": 5183, "work_dir": str(w)})
     assert (w / "spec.py").is_file()
     assert dec.missing(w) == []
     assert "k/spec.py" in put
+
+
+def test_cover_cpu_decisions_runs_claude_before_gap_cover(tmp_path, monkeypatch):
+    """One-CPU wait_decisions used to GAP leftovers without Claude. Local AUTO_GATES runs _auto_ai first."""
+    import json
+    from pathlib import Path
+    from dubstudio.runner import Runner
+    from dubstudio.pipeline import decisions as dec
+    w = tmp_path / "ep1"
+    w.mkdir()
+    dub = [{"text": f"D{i} word extra"} for i in range(3)]
+    src = [{"text": f"S{i} word extra"} for i in range(3)]
+    auto = {"0": {"src": 0, "kind": "DP match"}, "1": {"src": 1, "kind": "Case A reuse"}}
+    (w / "prep.json").write_text(json.dumps({"dub": dub, "src": src, "auto": auto}))
+    (w / "decisions.json").write_text(json.dumps(
+        {"groups": [], "assign": {}, "confirm": {}, "repeat": {}, "gap": {}, "unused_notes": {}}))
+    called = []
+    monkeypatch.setattr("dubstudio.storage.fetch_work_files", lambda *a, **k: None)
+    monkeypatch.setattr("dubstudio.storage.work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr("dubstudio.storage.put_file", lambda path, key: None)
+    r = Runner.__new__(Runner)
+    r._write_spec = lambda work: dec.refresh_spec(work) or (Path(work) / "spec.py")
+
+    def fake_ai(j, work):
+        called.append("auto_ai")
+        dec.cover_flagged(work)
+
+    r._auto_ai = fake_ai
+    job = {"id": 1, "episode_id": 5183, "log_path": str(w / "log.txt"), "attempt": 0}
+    r._cover_cpu_decisions(job, {"code": "BODDEUS"}, {"id": 5183, "work_dir": str(w)})
+    assert called == ["auto_ai"]
+    assert dec.missing(w) == []
 
 
 def test_stall_override_uses_the_watch_clock():
