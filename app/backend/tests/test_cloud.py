@@ -942,6 +942,12 @@ def test_sentences_job_ships_this_boxs_script_not_the_missing_image_path(tmp_pat
     assert (work / "_app" / "dubstudio" / "ai.py").is_file()
     assert "claude-sonnet" in staged.read_text()
     assert out[2:] == ["--work", str(work), "--out-json", str(work / "sentences_src.json")]
+    # Library staging rebuilds _app. It must not delete the sentences script the earlier step just copied.
+    cloud.stage_current_app(work)
+    assert staged.is_file()
+    assert not cloud.missing_work_python(["{py}", str(staged)], work)
+    # spec.py is the decisions wait, not a script. A new episode does not have it yet.
+    assert not cloud.missing_work_python(["{py}", "-c", "x", "{WORK}/spec.py"], work)
 
 
 def test_staged_dubstitch_keeps_work_folder_sentence_json_without_srt_path_match(tmp_path):
