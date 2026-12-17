@@ -512,3 +512,36 @@ def test_unsent_farm_chips_do_not_block_the_line(tmp_path, monkeypatch):
     got = [db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] for eid in unsent]
     assert got.count("processing") == 3
     assert r._lane_count("other") == 3
+
+
+def test_runpod_idle_does_not_treat_ghost_wait_as_on_the_farm(tmp_path, monkeypatch):
+    """RunPod 0 queued + idle boxes: website 'waiting for a machine' is not a farm ticket."""
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 13, "running": 24}, "jobs": {"inQueue": 0}})
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    ghost = _ep(db, sid, tmp_path, 1)
+    _job(db, ghost, "analyze", "running", message="match: waiting for a free machine")
+    nxt = _ep(db, sid, tmp_path, 2, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "mksrt_dub", "waiting")
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._farm_in_flight(r._jobs_for_run(ghost)) is False
+    r._rearm_ghost_waits()
+    assert db.one("SELECT status FROM jobs WHERE episode_id=?", (ghost,))["status"] == "waiting"
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
+def test_pack_limit_fills_idle_when_runpod_queue_is_empty(monkeypatch):
+    _split(monkeypatch)
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 13, "running": 24}, "jobs": {"inQueue": 0}})
+    assert cloud.pack_limit("other") >= 12
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"idle": 0, "running": 24}, "jobs": {"inQueue": 20}})
+    assert cloud.pack_limit("other") == 3

@@ -474,13 +474,17 @@ class Runner:
         return cloud.farm_lane(step, resource)
 
     def _farm_in_flight(self, jobs):
-        """True when a farm visit is packing, on a box, or already has a RunPod ticket."""
+        """True when a farm visit is packing, on a box, or actually queued on RunPod."""
         from . import cloud
         for j in jobs or []:
             if j.get("status") != "running":
                 continue
-            if cloud.farm_lane(j.get("step"), j.get("resource")):
-                return True
+            if not cloud.farm_lane(j.get("step"), j.get("resource")):
+                continue
+            msg = j.get("message") or ""
+            if cloud.ghost_wait_for_machine(msg, cloud.kind_for(j.get("step"))):
+                continue
+            return True
         return False
 
     def _visit_in_flight(self, jobs):
@@ -536,6 +540,25 @@ class Runner:
             if cloud.farm_lane(j.get("step"), j.get("resource")):
                 return True
         return not jobs
+
+    def _rearm_ghost_waits(self):
+        """RunPod idle + 0 IN_QUEUE: the chip is lying. Drop the dead ticket and send again."""
+        from . import cloud
+        for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
+            for j in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],)):
+                kind = cloud.kind_for(j.get("step"))
+                if not cloud.ghost_wait_for_machine(j.get("message"), kind):
+                    continue
+                watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+                for jid in watch.get("ids") or []:
+                    try:
+                        cloud.cancel(jid, kind=watch.get("kind") or kind)
+                    except Exception:
+                        pass
+                prm = dict(j.get("params") or {})
+                prm.pop("cloud_watch", None)
+                self.db.update("jobs", j["id"], params=prm)
+                self._set(j, status="waiting", progress=0, message="idle boxes are free; sending again")
 
     def _yield_unsent_visits(self):
         """Park processing episodes with no in-flight farm visit so they do not fill max_active empty."""
@@ -1243,6 +1266,7 @@ class Runner:
         # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
         self._yield_lip_waiters()
+        self._rearm_ghost_waits()
         queued = {r["id"] for r in self.db.q("SELECT id FROM episodes WHERE status='queued'")}
         # Skip Review leftovers. Failed/needs_input still have real work this tick.
         processing = [r["id"] for r in self.db.q(
