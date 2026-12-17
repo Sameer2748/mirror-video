@@ -1865,6 +1865,14 @@ class Runner:
         from . import episode_cpu
         if not episode_cpu.wants(j["episode_id"]):
             return False
+        # The kick at the start of this tick already started the pack. Starting
+        # again here sent a second copy in the same pass (two "making room" lines).
+        if j.get("episode_id") in (getattr(self, "_one_cpu_packing", None) or ()):
+            return True
+        with self.lock:
+            th = self._job_threads.get(j["id"])
+        if th is not None and th.is_alive():
+            return True
         anchor, watch = self._one_cpu_watch(j["episode_id"])
         if watch:
             return j["step"] in (watch.get("covered") or [])
