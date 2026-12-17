@@ -42,16 +42,6 @@ def episode_ids():
         part = part.strip()
         if part.isdigit():
             ids.add(int(part))
-    if storage.configured():
-        try:
-            dest = Path("/tmp/one_cpu_episodes.txt")
-            storage.download("ops/one_cpu_episodes.txt", dest)
-            for line in dest.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.isdigit():
-                    ids.add(int(line))
-        except Exception:
-            pass
     _CACHE = (now, frozenset(ids))
     return _CACHE[1]
 
