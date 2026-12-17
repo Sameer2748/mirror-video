@@ -83,7 +83,7 @@ def test_full_run_with_gate_resume_and_outputs(env):
     log = c.get(f"/api/jobs/{render['id']}/log").json()["lines"]
     assert "rendered 4/4 segments" in log
     bookends_cmd = next(l for l in c.get(f"/api/jobs/{next(j for j in ep['jobs'] if j['step']=='bookends')['id']}/log").json()["lines"] if l.startswith("$"))
-    assert "--no-ending" not in bookends_cmd and "--clauses" not in bookends_cmd   # ending: kept, stops before a fade
+    assert "--no-ending" in bookends_cmd and "--clauses" not in bookends_cmd   # no unused source ending after the dub
     words_cmd = next(l for l in c.get(f"/api/jobs/{next(j for j in ep['jobs'] if j['step']=='words_dub')['id']}/log").json()["lines"] if l.startswith("$"))
     assert "--clauses 0" in words_cmd and "--clause-long" not in words_cmd
     # every step of the skill's run sheet ran: merged.py, mkdec.py, groups size 7 after the lip scan, run_notes.md
@@ -167,7 +167,7 @@ def test_tolr_plan_has_lip_and_transitions(env):
     assert "--max-drift 500" in " ".join(next(s for s in st if s["step"] == "groups")["cmd"])
     assert "--row-words 7 --row-seconds 4" in " ".join(next(s for s in st if s["step"] == "mksrt_dub")["cmd"])
     bo = next(s for s in st if s["step"] == "bookends")["cmd"]
-    assert "/w/clean_noglow.mp4" in bo and "--no-ending" not in bo
+    assert "/w/clean_noglow.mp4" in bo and "--no-ending" in bo
     assert ctx["name_clean"] == "/o/TOLR_EP24_IT_final_clean.mp4"
     assert ctx["name_mapping"] == "/o/tolr_ep24_it_de_mapping.xlsx"
 

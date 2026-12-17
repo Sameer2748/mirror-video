@@ -193,14 +193,14 @@ def plan(show, episode, assets):
         ["review"], label="Render clips", duration=dur_dub)
     add("verify", [py, T("dubstitch.py"), "verify", "--work", str(W)], ["render"], label="Verify sync")
     clean = ctx["name_clean"]
-    # every show: the source ending is kept and stops before a closing fade to black; the opening is left out when the
-    # lip scan shows a moving mouth in it (bookends reads W/lipsync.json). Then the transition plan of the scene edit:
-    # a transition at every clip switch, including into a B-roll (scene_transitions.py), and the transitions.
+    # every show: keep the unused source opening (unless a moving mouth is in it); never append the unused
+    # source ending — the video ends with the dub (bookends --no-ending). Then the transition plan of the scene edit.
     tplan = W / "transitions_plan.json"
-    bookends_cmd = [py, T("dubstitch.py"), "bookends", "--work", str(W), "--out", str(W / "clean_noglow.mp4")]
+    bookends_cmd = [py, T("dubstitch.py"), "bookends", "--work", str(W), "--out", str(W / "clean_noglow.mp4"),
+                    "--no-ending"]
     if subs_mode == "zoom":
         bookends_cmd += ["--subs", "zoom"]
-    add("bookends", bookends_cmd, ["verify"], label="Opening + ending")
+    add("bookends", bookends_cmd, ["verify"], label="Opening")
     add("trans_plan", [py, str(PL / "scene_transitions.py"), str(W), str(LIB / "broll_library.json")], ["bookends"],
         fn="trans_plan", label="Transition plan")
     trans_cmd = [py, T("dubstitch.py"), "transitions", "--work", str(W), "--out", clean, "--plan", str(tplan),
