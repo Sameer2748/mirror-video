@@ -1380,7 +1380,10 @@ class Runner:
         mode = watch.get("mode") or "command"
         kind = watch.get("kind") or cloud.kind_for(j["step"])
         if mode == "lip_scan":
-            out = cloud.lip_scan_tick(show, ep, watch, log=lambda m: None)
+            def _lip_log(m):
+                with open(j.get("log_path") or os.devnull, "a") as f:
+                    f.write(m + "\n")
+            out = cloud.lip_scan_tick(show, ep, watch, log=_lip_log)
             if out.get("pending"):
                 self._save_cloud_watch(j, out["watch"])
                 info = out.get("info") or {}
@@ -2627,6 +2630,14 @@ class Runner:
         """The lip scan on rented machines: the episode is split into pieces that scan side by side and come back
         as the same `lips_nets` files the local step writes (proved identical to this Mac: docs/03, 2026-11-01)."""
         from . import cloud
+        existing = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        if existing.get("mode") == "lip_scan" and existing.get("ids"):
+            n = int(existing.get("n_pieces") or len(existing.get("ids")) or 8)
+            done = len(existing.get("collected") or [])
+            self._set(j, message=cloud.step_wait_message(
+                f"{done} of {n} pieces",
+                {"waiting": len(existing["ids"]), "done": done, "total": n}))
+            return
         show, ep, assets = self.episode_context(j["episode_id"])
         dur = assets.get("_dur_src_video")
         if not dur:
@@ -2642,7 +2653,9 @@ class Runner:
                                  release_log=j["log_path"], defer_wait=True)
         if isinstance(out, dict) and out.get("pending"):
             self._save_cloud_watch(j, out["watch"])
-            self._set(j, message="0 of 8 pieces: waiting for a free machine")
+            n = int((out.get("watch") or {}).get("n_pieces") or 8)
+            self._set(j, message=cloud.step_wait_message(
+                f"0 of {n} pieces", {"waiting": n, "done": 0, "total": n}))
             return
         if not self._work_has(ep["work_dir"], "lips_nets/ranges.json"):
             try:
