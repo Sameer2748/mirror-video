@@ -573,21 +573,16 @@ class Runner:
         return True
 
     def _lip_only_episode(self, ep_id):
-        """True when this episode has no running job and the next CPU visit is lip scan."""
-        run = self.latest_run(ep_id)
-        if not run:
+        """True when this episode has no running job and the live step is lip scan.
+
+        Do not scan leftover waiting lip_gpu rows: those only need ingest, so a queued
+        sheet/Whisper episode used to look like a 4th lip and get skipped forever.
+        """
+        jobs = self._jobs_for_run(ep_id)
+        if any(j.get("status") == "running" for j in jobs):
             return False
-        jobs = self.db.q("SELECT step, status, needs FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
-        if any(j["status"] == "running" for j in jobs):
-            return False
-        by = {j["step"]: j["status"] for j in jobs}
-        for j in jobs:
-            if j["status"] != "waiting" or not cloud.holds_cpu_machine(j["step"]):
-                continue
-            if not self._deps_ready(j, by):
-                continue
-            return j["step"] == "lip_gpu"
-        return False
+        from .visits import live_for_jobs
+        return live_for_jobs(jobs).get("step") == "lip_gpu"
 
     def _yield_lip_waiters(self):
         """Park extra lip-only Working episodes so idle CPUs can take sheet/match from the line."""
@@ -1187,11 +1182,13 @@ class Runner:
                 self._set(j, status="waiting", message="")
             if any(d["status"] not in DONE for d in deps):
                 continue
+            # Queued episodes already have their jobs armed. Starting one here would ignore the cap.
+            # Check this before R2 fetch: 344 queued sheet rows used to pull work files every tick
+            # and never reach start_next, so the 40-CPU line stayed parked.
+            if j["episode_id"] in queued:
+                continue
             # Previous job "done" is not enough: the files it wrote must be on this box (or in R2).
             if not self._work_ready_to_start(j):
-                continue
-            # Queued episodes already have their jobs armed. Starting one here would ignore the cap.
-            if j["episode_id"] in queued:
                 continue
             from . import spend_gate as _sg
             if _sg.held():

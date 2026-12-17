@@ -127,6 +127,26 @@ def test_gpu_face_maps_do_not_block_whisper(tmp_path, monkeypatch):
     assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
 
 
+def test_queued_sheet_is_not_skipped_as_a_fourth_lip(tmp_path, monkeypatch):
+    """lip_gpu waiting (ingest already done) must not park a live sheet behind LIP_MAX."""
+    _split(monkeypatch)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    for n in range(3):
+        eid = _ep(db, sid, tmp_path, n)
+        _job(db, eid, "lip_gpu", "running", message="0 of 8 pieces: 8 on a machine")
+    nxt = _ep(db, sid, tmp_path, 203, "queued")
+    db.update("episodes", nxt, queued=1.0, resume=1)
+    _job(db, nxt, "sheet", "waiting", ord=14)
+    _job(db, nxt, "lip_gpu", "waiting", resource="none", ord=16)
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    assert r._lip_budget_full() is True
+    assert r._lip_only_episode(nxt) is False
+    r.start_next()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (nxt,))["status"] == "processing"
+
+
 def test_queued_sheet_ignores_later_waiting_face_map(tmp_path, monkeypatch):
     """Odyssey 203: leftover facemap/render waiting rows must not take the GPU/render lane."""
     _split(monkeypatch)
@@ -182,6 +202,23 @@ def test_enforce_cap_does_not_park_renders_to_make_room_for_other_cap(tmp_path, 
     r._enforce_cap()
     for eid in renders:
         assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
+
+
+def test_tick_does_not_fetch_work_for_queued_jobs(tmp_path, monkeypatch):
+    """Queued sheet must not R2-fetch before start_next, or the line never moves."""
+    _split(monkeypatch)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    eid = _ep(db, sid, tmp_path, 203, "queued")
+    db.update("episodes", eid, queued=1.0, resume=1)
+    _job(db, eid, "sheet", "waiting", ord=5)
+    r = _runner(db, monkeypatch)
+    r._enforce_cap = lambda: None
+    called = []
+    r._work_ready_to_start = lambda j: called.append(j["id"]) or True
+    r._tick()
+    assert called == []
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
 
 
 def test_tick_starts_sheet_while_renders_and_gpus_are_busy(tmp_path, monkeypatch):
