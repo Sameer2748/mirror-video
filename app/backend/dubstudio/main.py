@@ -12,8 +12,10 @@ from .runner import Runner, drop_previous_render
 from . import auth, busy as busy_mod, envfile, epslot, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, storage, subzoom, timeline as tlm
 from .pipeline import steps as pipeline_steps
 from .pipeline import decisions as dec
+from .cleanup import api as cleanup_api
 
 app = FastAPI(title="Mirror Video", version="0.1.0")
+app.include_router(cleanup_api.router)
 state = {}
 
 
@@ -29,6 +31,7 @@ def runner() -> Runner:
 def _startup():
     cfg.library.mkdir(parents=True, exist_ok=True)
     state["db"] = DB(cfg.db_path)
+    cleanup_api.attach(lambda: state["db"])
     bus.db = state["db"]
     bus.connect_redis(envfile.get("REDIS_URL"))      # one machine: not needed; several: every replica hears it all
     state["runner"] = Runner(state["db"])

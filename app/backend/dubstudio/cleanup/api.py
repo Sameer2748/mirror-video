@@ -1,0 +1,476 @@
+"""HTTP API for subtitle cleanup. Mounted at /api/cleanup. Does not start Dub matching jobs."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
+
+from ..db import now
+from .. import envfile, storage
+from . import engine, gpu_pod, gpu_run, orchestrate, results, scheduler, schema, sheet
+from .caption_style import normalize_style, style_choices
+
+router = APIRouter(prefix="/api/cleanup", tags=["cleanup"])
+_db = None
+_lock = threading.Lock()
+
+
+def attach(db_fn):
+    global _db
+    _db = db_fn
+
+
+def db():
+    d = _db()
+    schema.ensure(d)
+    return d
+
+
+def _setting(d, key, default=""):
+    row = d.one("SELECT value FROM cleanup_settings WHERE key=?", (key,))
+    return (row or {}).get("value") if row else default
+
+
+def _set(d, key, value):
+    cur = d.one("SELECT key FROM cleanup_settings WHERE key=?", (key,))
+    if cur:
+        d.ex("UPDATE cleanup_settings SET value=? WHERE key=?", (value, key))
+    else:
+        d.ex("INSERT INTO cleanup_settings (key, value) VALUES (?, ?)", (key, value))
+
+
+def _event(d, **kw):
+    d.insert("cleanup_events", ts=now(), **kw)
+
+
+def object_key(show, number, filename):
+    """R2 object under the bucket prefix. Show codes with spaces become a slug so the file is not lost."""
+    return storage._key("cleanup", "shows", gpu_run.job_slug(show or "show"), f"ep{int(number)}", filename)
+
+
+def _public_url(key):
+    if not key or str(key).startswith("/"):
+        return ""
+    pub = storage.r2_public_origin()
+    if not pub:
+        return ""
+    return f"{pub.rstrip('/')}/{str(key).lstrip('/')}"
+
+
+def _decorate(e):
+    local = e.get("cleaned_key") or ""
+    e["cleaned_url"] = f"/api/cleanup/episodes/{e['id']}/file/cleaned.mp4" if local else ""
+    e["geometry_url"] = f"/api/cleanup/episodes/{e['id']}/file/geometry.json" if e.get("geometry_key") else ""
+    e["qc_url"] = f"/api/cleanup/episodes/{e['id']}/file/qc.json" if e.get("qc_key") else ""
+    pub = _public_url(e.get("cleaned_key")) if storage.configured() else ""
+    e["public_cleaned"] = pub or e["cleaned_url"]
+    e["public_geometry"] = _public_url(e.get("geometry_key")) if storage.configured() else e["geometry_url"]
+    e["public_qc"] = _public_url(e.get("qc_key")) if storage.configured() else e["qc_url"]
+    e["preview_url"] = e["cleaned_url"] or e["public_cleaned"]
+    return e
+
+
+@router.get("/status")
+def status():
+    d = db()
+    counts = {}
+    for r in d.q("SELECT state, COUNT(*) AS n FROM cleanup_episodes GROUP BY state"):
+        counts[r["state"]] = r["n"]
+    return {
+        "r2": {"configured": storage.configured(), "bucket": (storage.settings() or {}).get("bucket") if storage.configured() else ""},
+        "gpu": gpu_pod.public() | orchestrate.public_pods(),
+        "counts": counts,
+        "batches": (d.one("SELECT COUNT(*) AS n FROM cleanup_batches") or {}).get("n") or 0,
+        "engine": "minimax",
+        "elastic": scheduler.snapshot(d),
+        "caption_styles": style_choices(),
+        "note": "Queue fills subtitle-platform L40S boxes up to max GPU slots. Idle extras stop after grace. keep-1 is never stopped. Dub CPU/GPU are not used.",
+    }
+
+
+@router.get("/settings")
+def get_settings():
+    d = db()
+    keys = ("drive_folder_id", "max_gpu_slots", "idle_grace_s")
+    return {k: _setting(d, k) for k in keys} | {"gpu": gpu_pod.public(), "r2": {"configured": storage.configured()}}
+
+
+@router.put("/settings")
+def put_settings(body: dict):
+    d = db()
+    allowed = {"drive_folder_id", "max_gpu_slots", "idle_grace_s"}
+    for k, v in (body or {}).items():
+        if k in allowed:
+            _set(d, k, str(v) if v is not None else "")
+    return get_settings()
+
+
+@router.get("/batches")
+def list_batches():
+    d = db()
+    rows = d.q("SELECT * FROM cleanup_batches ORDER BY id DESC LIMIT 80")
+    for r in rows:
+        r["counts"] = {x["state"]: x["n"] for x in d.q(
+            "SELECT state, COUNT(*) AS n FROM cleanup_episodes WHERE batch_id=? GROUP BY state", (r["id"],))}
+    return rows
+
+
+@router.get("/batches/{bid}")
+def get_batch(bid: int):
+    d = db()
+    b = d.one("SELECT * FROM cleanup_batches WHERE id=?", (bid,))
+    if not b:
+        raise HTTPException(404, "batch not found")
+    eps = d.q("SELECT * FROM cleanup_episodes WHERE batch_id=? ORDER BY number, id", (bid,))
+    b["episodes"] = [_decorate(e) for e in eps]
+    b["counts"] = {}
+    for e in eps:
+        b["counts"][e["state"]] = b["counts"].get(e["state"], 0) + 1
+    return b
+
+
+@router.get("/batches/{bid}/results.xlsx")
+def batch_results(bid: int):
+    b = get_batch(bid)
+    body = results.workbook(b["episodes"])
+    return Response(body, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="cleanup_batch_{bid}.xlsx"'})
+
+
+@router.post("/imports")
+async def create_import(file: UploadFile = File(...)):
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "sheet is over 20 MB")
+    preview = sheet.tabs_and_preview(data, file.filename or "sheet.csv")
+    token = hashlib.sha256(data).hexdigest()
+    d = db()
+    _set(d, f"import:{token}:name", file.filename or "sheet")
+    return {"import_id": token, "filename": file.filename, "size": len(data), **preview}
+
+
+@router.post("/imports/{import_id}/apply")
+async def apply_import(import_id: str, file: UploadFile = File(...),
+                       tab: str = Form(None), defaults: str = Form("{}")):
+    data = await file.read()
+    if hashlib.sha256(data).hexdigest() != import_id:
+        raise HTTPException(400, "file does not match this import")
+    try:
+        defaults_d = json.loads(defaults or "{}")
+    except json.JSONDecodeError:
+        raise HTTPException(400, "defaults must be JSON")
+    allow_file = envfile.get("CLEANUP_LOCAL", "").strip().lower() in ("1", "true", "yes") or bool(
+        defaults_d.get("allow_file"))
+    try:
+        defaults_d["caption_style"] = normalize_style(defaults_d.get("caption_style") or "auto", allow_auto=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    parsed = sheet.parse_rows(data, file.filename or "", tab, defaults_d, allow_file=allow_file)
+    d = db()
+    t = now()
+    bid = d.insert("cleanup_batches", show_code=(defaults_d.get("show_id") or ""),
+                   import_hash=import_id, policy=defaults_d, state="imported", created=t)
+    n = 0
+    for rec in parsed["ok"]:
+        fp = hashlib.sha256(f"{rec['video']}|{rec['number']}".encode()).hexdigest()
+        d.insert(
+            "cleanup_episodes", batch_id=bid, show_code=rec.get("show") or defaults_d.get("show_id") or "",
+            number=rec["number"], workflow=rec["workflow"], video_url=rec["video"], srt_url=rec.get("srt") or "",
+            fingerprint=fp, state="IMPORTED", created=t, updated=t,
+        )
+        n += 1
+    _event(d, batch_id=bid, type="batch.imported", payload={"ok": n, "bad": parsed["bad"]})
+    return {"batch_id": bid, "ok": n, "bad": parsed["bad"]}
+
+
+def _fetch_source(url: str, dest: Path):
+    dest.mkdir(parents=True, exist_ok=True)
+    p = urlparse(url)
+    if p.scheme == "file":
+        src = Path(p.path)
+        if not src.is_file():
+            raise RuntimeError("source file not found")
+        out = dest / src.name
+        shutil.copy2(src, out)
+        return out
+    from .. import linksheet
+    return Path(linksheet.fetch(url, dest, "src_video"))
+
+
+def _store(path: Path, key: str):
+    """Keep the local file and also PUT to R2 so the cleaned master is not lost on this Mac."""
+    p = Path(path)
+    if not p.is_file():
+        raise RuntimeError(f"missing file to store: {p}")
+    if not storage.configured():
+        return str(p)
+    if p.stat().st_size > 32 * (1 << 20):
+        storage.put_big_file(p, key)
+    else:
+        storage.put_file(p, key)
+    return key
+
+
+def _run_one(d, ep, *, allow_local=False, max_seconds=0, caption_style="auto"):
+    t = now()
+    d.update("cleanup_episodes", ep["id"], state="RUNNING", message="probing source", progress=0.05, updated=t)
+    work = Path(os.environ.get("CLEANUP_WORK") or "/tmp/cleanup-platform-work") / (ep.get("show_code") or "SHOW") / f"ep{ep['number']}" / f"c{ep['id']}"
+    if work.exists():
+        shutil.rmtree(work, ignore_errors=True)
+    src = _fetch_source(ep["video_url"], work / "in")
+    d.update("cleanup_episodes", ep["id"], message="detecting masks", progress=0.2, updated=now())
+    source_id = f"{ep.get('show_code') or 'SHOW'}-EP{ep['number']}-src"
+    cleaned_id = f"{ep.get('show_code') or 'SHOW'}-EP{ep['number']}-clean"
+    out = engine.run_episode(
+        src, work, source_id=source_id, cleaned_id=cleaned_id,
+        srt_path=None, use_gpu=gpu_pod.attached() and not allow_local,
+        allow_local=allow_local, max_seconds=max_seconds, caption_style=caption_style,
+        job_id=f"{ep.get('show_code') or 'SHOW'}-ep{ep['number']}-c{ep['id']}".lower().replace(" ", "-"),
+    )
+    d.update("cleanup_episodes", ep["id"], message="uploading to R2", progress=0.85, updated=now())
+    show, num = ep.get("show_code") or "SHOW", ep["number"]
+    cleaned_key = _store(Path(out["cleaned"]), object_key(show, num, "cleaned.mp4"))
+    geo_key = _store(Path(out["geometry"]), object_key(show, num, "geometry.json"))
+    qc_key = _store(Path(out["qc"]), object_key(show, num, "qc.json"))
+    dest_geo = work / "geometry.json"
+    if Path(out["geometry"]).resolve() != dest_geo.resolve():
+        shutil.copy2(out["geometry"], dest_geo)
+    state = "REVIEW" if out["flags"] else "DONE"
+    reason = None if not out["flags"] else f"{out['flags']} frames flagged for residual source subtitles"
+    d.update(
+        "cleanup_episodes", ep["id"],
+        state=state, reason=reason, message="ok" if state == "DONE" else reason,
+        progress=1, updated=now(),
+        cleaned_key=cleaned_key, geometry_key=geo_key, qc_key=qc_key,
+        hits=out["hits"], cue_count=out["frames"], frames_checked=out["frames_checked"], flags=out["flags"],
+        caption_style=out.get("caption_style") or caption_style,
+    )
+    for rv in out.get("reviews") or []:
+        d.insert("cleanup_reviews", episode_id=ep["id"], cue_or_frame=str(rv.get("frame")),
+                 reason=rv.get("reason"), created=now())
+    _event(d, batch_id=ep["batch_id"], episode_id=ep["id"], type="job.done",
+           payload={"engine": out["engine"], "hits": out["hits"], "flags": out["flags"], "state": state})
+    return {"id": ep["id"], "state": state, **{k: out[k] for k in ("hits", "flags", "engine") if k in out}}
+
+
+def _policy_clip(d, bid):
+    return _policy(d, bid)["max_seconds"]
+
+
+def _policy(d, bid):
+    b = d.one("SELECT policy FROM cleanup_batches WHERE id=?", (bid,)) or {}
+    pol = b.get("policy") if isinstance(b.get("policy"), dict) else {}
+    try:
+        clip = float(pol.get("max_seconds") or 0)
+    except (TypeError, ValueError):
+        clip = 0.0
+    try:
+        style = normalize_style(pol.get("caption_style") or "auto", allow_auto=True)
+    except ValueError:
+        style = "auto"
+    return {"max_seconds": clip, "caption_style": style}
+
+
+def _run_one_on_pod(d, ep, pod):
+    """Called from the elastic scheduler with gpu_pod already bound to this L40S."""
+    pol = _policy(d, ep["batch_id"])
+    try:
+        return _run_one(d, ep, allow_local=False, max_seconds=pol["max_seconds"],
+                        caption_style=pol["caption_style"])
+    except Exception as ex:
+        d.update("cleanup_episodes", ep["id"], state="FAILED", reason=str(ex)[:500],
+                 message=str(ex)[:200], updated=now())
+        return {"id": ep["id"], "state": "FAILED", "error": str(ex)[:200]}
+    finally:
+        left = d.one(
+            "SELECT COUNT(*) AS n FROM cleanup_episodes WHERE batch_id=? AND "
+            "state NOT IN ('DONE','REVIEW','FAILED')", (ep["batch_id"],))
+        if left and int(left.get("n") or 0) == 0:
+            d.update("cleanup_batches", ep["batch_id"], state="done", ended=now())
+
+
+def _run_batch(bid: int, *, allow_local=False):
+    d = db()
+    ran = []
+    pol = _policy(d, bid)
+    with _lock:
+        for e in d.q("SELECT * FROM cleanup_episodes WHERE batch_id=? AND state IN ('IMPORTED','FAILED') ORDER BY number", (bid,)):
+            try:
+                ran.append(_run_one(d, e, allow_local=allow_local, max_seconds=pol["max_seconds"],
+                                    caption_style=pol["caption_style"]))
+            except Exception as ex:
+                d.update("cleanup_episodes", e["id"], state="FAILED", reason=str(ex)[:500],
+                         message=str(ex)[:200], updated=now())
+                ran.append({"id": e["id"], "state": "FAILED", "error": str(ex)[:200]})
+    d.update("cleanup_batches", bid, state="done", ended=now())
+    return ran
+
+
+@router.post("/gpu/ensure")
+def gpu_ensure(body: dict = None):
+    """Reuse/resume subtitle-platform-* ; create one L40S if none are up and stock exists. Never stops keep-1."""
+    body = body or {}
+    create = body.get("create", True)
+    try:
+        max_new = int(body.get("max_new") if body.get("max_new") is not None else (_setting(db(), "max_gpu_slots") or 1) or 0)
+    except (TypeError, ValueError):
+        max_new = 1
+    try:
+        out = orchestrate.ensure(create=bool(create), max_new=max_new)
+    except orchestrate.OrchestrateError as e:
+        raise HTTPException(400, str(e)[:400])
+    return out
+
+
+@router.get("/gpu/pods")
+def gpu_pods():
+    return orchestrate.public_pods() | {"attached": gpu_pod.public()}
+
+
+@router.post("/batches/{bid}/start")
+def start_batch(bid: int, sync: bool = Query(False)):
+    """Queue this batch and let the elastic L40S scheduler assign episodes to pods."""
+    d = db()
+    b = d.one("SELECT * FROM cleanup_batches WHERE id=?", (bid,))
+    if not b:
+        raise HTTPException(404, "batch not found")
+    t = now()
+    n = 0
+    for e in d.q("SELECT id FROM cleanup_episodes WHERE batch_id=? AND state IN ('IMPORTED','FAILED')", (bid,)):
+        d.update("cleanup_episodes", e["id"], state="QUEUED", message="waiting for an L40S", updated=t)
+        n += 1
+    d.update("cleanup_batches", bid, state="running", started=t)
+    scheduler.ensure_loop(db)
+    planned = scheduler.tick(d, execute=not sync)
+    if sync:
+        # tests: one tick only, no background loop
+        return {"batch_id": bid, "queued": n, "engine": "minimax", "elastic": scheduler.snapshot(d),
+                "plan": planned}
+    return {"batch_id": bid, "queued": n, "engine": "minimax", "elastic": scheduler.snapshot(d),
+            "plan": planned}
+
+
+@router.post("/batches/{bid}/run-local")
+def run_local(bid: int):
+    """OpenCV on this Mac — tests only. Production Start cleanup never uses this."""
+    d = db()
+    b = d.one("SELECT * FROM cleanup_batches WHERE id=?", (bid,))
+    if not b:
+        raise HTTPException(404, "batch not found")
+    d.update("cleanup_batches", bid, state="running", started=now())
+    ran = _run_batch(bid, allow_local=True)
+    return {"batch_id": bid, "ran": ran, "engine": "local"}
+
+
+@router.post("/detect-style")
+async def detect_style(file: UploadFile = File(...)):
+    """Sample a clip on this Mac and name the burned-in look. No GPU."""
+    suffix = Path(file.filename or "clip.mp4").suffix or ".mp4"
+    tmp = Path(tempfile.mkdtemp(prefix="caption-style-"))
+    dest = tmp / f"clip{suffix}"
+    try:
+        dest.write_bytes(await file.read())
+        from .worker.build_caption_mask import resolve_caption_style
+        style, report = resolve_caption_style(dest, "auto")
+        return {"style": style, "label": next((s["label"] for s in style_choices() if s["id"] == style), style),
+                "report": report}
+    except Exception as ex:
+        raise HTTPException(400, str(ex)[:400])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@router.post("/episodes/{eid}/retry")
+def retry_ep(eid: int):
+    d = db()
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    if not e:
+        raise HTTPException(404, "episode not found")
+    d.update("cleanup_episodes", eid, state="IMPORTED", reason=None, message="retry", updated=now())
+    try:
+        row = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+        pol = _policy(d, row["batch_id"])
+        return _run_one(d, row, max_seconds=pol["max_seconds"], caption_style=pol["caption_style"])
+    except Exception as ex:
+        d.update("cleanup_episodes", eid, state="FAILED", reason=str(ex)[:500], updated=now())
+        raise HTTPException(400, str(ex)[:300])
+
+
+@router.get("/reviews")
+def list_reviews():
+    d = db()
+    return d.q(
+        "SELECT r.*, e.show_code, e.number FROM cleanup_reviews r "
+        "JOIN cleanup_episodes e ON e.id=r.episode_id WHERE r.decision IS NULL ORDER BY r.id DESC LIMIT 200")
+
+
+@router.post("/reviews/{rid}/decision")
+def decide(rid: int, body: dict):
+    d = db()
+    r = d.one("SELECT * FROM cleanup_reviews WHERE id=?", (rid,))
+    if not r:
+        raise HTTPException(404, "review not found")
+    d.update("cleanup_reviews", rid, decision=(body or {}).get("decision") or "approve",
+             decided=now(), operator=(body or {}).get("operator") or "")
+    open_n = d.one("SELECT COUNT(*) AS n FROM cleanup_reviews WHERE episode_id=? AND decision IS NULL",
+                   (r["episode_id"],))["n"]
+    if open_n == 0:
+        d.update("cleanup_episodes", r["episode_id"], state="DONE", reason=None, message="reviews resolved", updated=now())
+    return {"ok": True, "open": open_n}
+
+
+@router.get("/episodes/{eid}")
+def get_episode(eid: int):
+    d = db()
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    if not e:
+        raise HTTPException(404, "episode not found")
+    e = _decorate(e)
+    e["reviews"] = d.q("SELECT * FROM cleanup_reviews WHERE episode_id=? ORDER BY id", (eid,))
+    e["r2"] = {"configured": storage.configured(), "cleaned_key": e.get("cleaned_key") or ""}
+    return e
+
+
+@router.get("/episodes/{eid}/file/{name}")
+def episode_file(eid: int, name: str):
+    d = db()
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    if not e:
+        raise HTTPException(404, "episode not found")
+    allowed = {
+        "cleaned.mp4": e.get("cleaned_key"),
+        "geometry.json": e.get("geometry_key"),
+        "qc.json": e.get("qc_key"),
+    }
+    key = allowed.get(name)
+    if not key:
+        raise HTTPException(404, "file not found")
+    media = "video/mp4" if name.endswith(".mp4") else "application/json"
+    p = Path(key)
+    if p.is_file():
+        return FileResponse(p, media_type=media, filename=name)
+    work = Path(os.environ.get("CLEANUP_WORK") or "/tmp/cleanup-platform-work") / (e.get("show_code") or "SHOW") / f"ep{e['number']}" / f"c{e['id']}"
+    local = work / name
+    if local.is_file():
+        return FileResponse(local, media_type=media, filename=name)
+    if storage.configured() and not str(key).startswith("/"):
+        url = _public_url(key)
+        if url:
+            from fastapi.responses import RedirectResponse
+            return RedirectResponse(url)
+    raise HTTPException(404, "file is not on this machine or R2")
+
+
+def validate_episode_geometry(work_dir, geo_path, *, source_id=None, cleaned_id=None, width=None, height=None, fps=None):
+    from .geometry import load_geometry, validate_geometry
+    geo = load_geometry(geo_path)
+    return geo, validate_geometry(geo, source_id=source_id, cleaned_id=cleaned_id,
+                                  width=width, height=height, fps=fps)

@@ -1,0 +1,135 @@
+"""Cleanup product API: sheet import, local engine, results xlsx. Does not start matching."""
+import json
+from pathlib import Path
+
+import pytest
+
+
+def test_detect_style_on_yellow_clip(env, tmp_path):
+    pytest.importorskip("cv2")
+    import subprocess
+    import numpy as np
+    h = w = 240
+    n = 16
+    raw = tmp_path / "yellow.raw"
+    fr = np.zeros((h, w, 3), np.uint8)
+    fr[:] = (20, 20, 20)
+    fr[180:210, 40:200] = (0, 220, 255)
+    raw.write_bytes(np.repeat(fr[None], n, axis=0).tobytes())
+    path = tmp_path / "yellow.mp4"
+    subprocess.check_call([
+        "ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{w}x{h}", "-r", "25", "-i", str(raw), "-frames:v", str(n),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+    ])
+    r = env["client"].post("/api/cleanup/detect-style", files={"file": ("yellow.mp4", path.read_bytes(), "video/mp4")})
+    assert r.status_code == 200, r.text
+    assert r.json()["style"] == "yellow_text"
+
+
+def test_cleanup_status(env):
+    r = env["client"].get("/api/cleanup/status")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["engine"] in ("local", "minimax", "gpu-required")
+    assert "counts" in body
+    ids = {s["id"] for s in body["caption_styles"]}
+    assert ids == {"auto", "yellow_text", "white_text", "white_bg_black_text", "black_bg_white_text"}
+
+
+def test_import_sheet_and_results(env, tmp_path, monkeypatch):
+    pytest.importorskip("cv2")
+    c = env["client"]
+    vid = tmp_path / "ep18.mp4"
+    import subprocess
+    subprocess.check_call([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x160:rate=25:duration=1",
+        "-f", "lavfi", "-i", "sine=duration=1", "-pix_fmt", "yuv420p", str(vid),
+    ])
+    sheet = tmp_path / "clean.csv"
+    sheet.write_text(
+        "Episode number,Source video\n18,file://" + str(vid) + "\n", encoding="utf-8")
+    monkeypatch.setenv("CLEANUP_WORK", str(tmp_path / "work"))
+    data = sheet.read_bytes()
+    preview = c.post("/api/cleanup/imports", files={"file": ("clean.csv", data, "text/csv")})
+    assert preview.status_code == 200, preview.text
+    token = preview.json()["import_id"]
+    applied = c.post(
+        f"/api/cleanup/imports/{token}/apply",
+        files={"file": ("clean.csv", data, "text/csv")},
+        data={"defaults": json.dumps({"show_id": "CLN", "allow_file": True, "caption_style": "yellow"})},
+    )
+    assert applied.status_code == 200, applied.text
+    bid = applied.json()["batch_id"]
+    assert applied.json()["ok"] == 1
+    imported = c.get(f"/api/cleanup/batches/{bid}").json()
+    assert imported["policy"]["caption_style"] == "yellow_text"
+    started = c.post(f"/api/cleanup/batches/{bid}/run-local")
+    assert started.status_code == 200, started.text
+    batch = c.get(f"/api/cleanup/batches/{bid}").json()
+    ep = batch["episodes"][0]
+    assert ep["state"] in ("DONE", "REVIEW")
+    geo = c.get(f"/api/cleanup/episodes/{ep['id']}/file/geometry.json")
+    assert geo.status_code == 200, geo.text
+    g = geo.json()
+    assert g["width"] == 160 and g["height"] == 160
+    assert g["frames"] and "box_xyxy_px" in g["frames"][0]
+    xlsx = c.get(f"/api/cleanup/batches/{bid}/results.xlsx")
+    assert xlsx.status_code == 200
+    assert xlsx.content[:2] == b"PK"
+    detail = c.get(f"/api/cleanup/episodes/{ep['id']}")
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["cleaned_url"].endswith("/file/cleaned.mp4")
+    assert body["preview_url"]
+    assert c.get(body["cleaned_url"]).status_code == 200
+
+
+def test_cleanup_object_key_has_no_spaces(monkeypatch):
+    monkeypatch.setenv("R2_PREFIX", "dub-studio-mac")
+    from dubstudio.cleanup import api as capi
+    k = capi.object_key("kotu us ", 127, "cleaned.mp4")
+    assert " " not in k
+    assert "kotu-us" in k and k.endswith("/ep127/cleaned.mp4")
+    url = capi._public_url(k)
+    assert url.startswith("https://") and k in url
+
+
+def test_cleanup_schema_adds_message_to_old_table(tmp_path):
+    import sqlite3
+    from dubstudio.cleanup import schema
+    from dubstudio.db import DB
+
+    p = tmp_path / "old.db"
+    c = sqlite3.connect(p)
+    c.execute(
+        """CREATE TABLE cleanup_episodes (
+      id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL, show_code TEXT NOT NULL,
+      number INTEGER NOT NULL, workflow TEXT NOT NULL DEFAULT 'motion',
+      state TEXT NOT NULL DEFAULT 'IMPORTED', reason TEXT)"""
+    )
+    c.commit()
+    c.close()
+    d = DB(p)
+    schema.ensure(d)
+    eid = d.insert(
+        "cleanup_episodes", batch_id=1, show_code="X", number=1, workflow="motion", state="IMPORTED"
+    )
+    d.update("cleanup_episodes", eid, state="RUNNING", message="probing source", progress=0.05)
+    row = d.one("SELECT state, message, progress FROM cleanup_episodes WHERE id=?", (eid,))
+    assert row["state"] == "RUNNING" and row["message"] == "probing source"
+
+
+def test_bad_sheet_is_rejected(env):
+    c = env["client"]
+    data = b"Name,Notes\na,b\n"
+    preview = c.post("/api/cleanup/imports", files={"file": ("bad.csv", data, "text/csv")})
+    token = preview.json()["import_id"]
+    applied = c.post(
+        f"/api/cleanup/imports/{token}/apply",
+        files={"file": ("bad.csv", data, "text/csv")},
+        data={"defaults": "{}"},
+    )
+    assert applied.status_code == 200
+    assert applied.json()["ok"] == 0
+    assert applied.json()["bad"]
