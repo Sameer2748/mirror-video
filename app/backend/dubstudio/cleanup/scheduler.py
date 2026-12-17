@@ -117,18 +117,27 @@ def tick(db, *, execute=True, run_one=None):
                 try:
                     orchestrate.resume(a["id"], a["name"])
                     p = orchestrate.wait_runtime(a["id"])
-                    orchestrate.bootstrap_minimax(p)
+                    try:
+                        orchestrate.bootstrap_minimax(p)
+                    except orchestrate.OrchestrateError:
+                        pass
                 except orchestrate.OrchestrateError:
                     # Same-host GPU is often gone; replace that slot with a new L40S.
                     stamp = time.strftime("%Y%m%d%H%M%S")
                     created = orchestrate.create_l40s(f"subtitle-platform-auto-{stamp}")
                     p = orchestrate.wait_runtime(created["id"])
-                    orchestrate.bootstrap_minimax(p)
+                    try:
+                        orchestrate.bootstrap_minimax(p)
+                    except orchestrate.OrchestrateError:
+                        pass
             elif a["action"] == "create":
                 stamp = time.strftime("%Y%m%d%H%M%S")
                 created = orchestrate.create_l40s(f"subtitle-platform-auto-{stamp}")
                 p = orchestrate.wait_runtime(created["id"])
-                orchestrate.bootstrap_minimax(p)
+                try:
+                    orchestrate.bootstrap_minimax(p)
+                except orchestrate.OrchestrateError:
+                    pass
         except orchestrate.OrchestrateError:
             break
     for a in planned["stop"]:

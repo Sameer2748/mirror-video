@@ -201,8 +201,14 @@ def _fetch_source(url: str, dest: Path):
         out = dest / src.name
         shutil.copy2(src, out)
         return out
-    from .. import linksheet
-    return Path(linksheet.fetch(url, dest, "src_video"))
+    if p.scheme in ("http", "https"):
+        from .. import linksheet
+        return Path(linksheet.fetch(url, dest, "src_video"))
+    if storage.configured():
+        out = dest / (Path(p.path).name or "source.mp4")
+        storage.download(url, out)
+        return out
+    raise RuntimeError("source file not found")
 
 
 def _store(path: Path, key: str):
@@ -404,7 +410,8 @@ async def upload_clips(
         raise HTTPException(400, "attach at least one video")
     d = db()
     t = now()
-    root = Path(os.environ.get("CLEANUP_WORK") or "/tmp/cleanup-platform-work") / "uploads" / str(int(t))
+    lib = envfile.get("DUBSTUDIO_LIBRARY") or os.environ.get("CLEANUP_WORK") or "/tmp/cleanup-platform-work"
+    root = Path(lib) / "cleanup_uploads" / str(int(t))
     root.mkdir(parents=True, exist_ok=True)
     bid = d.insert(
         "cleanup_batches", show_code=show_code or "LIVE",
@@ -419,9 +426,14 @@ async def upload_clips(
         suffix = Path(f.filename or "clip.mp4").suffix or ".mp4"
         dest = root / f"ep{i}{suffix}"
         dest.write_bytes(raw)
+        video_url = dest.resolve().as_uri()
+        if storage.configured():
+            key = object_key(show_code or "LIVE", i, f"src{suffix}")
+            _store(dest, key)
+            video_url = key
         d.insert(
             "cleanup_episodes", batch_id=bid, show_code=show_code or "LIVE", number=i,
-            workflow="motion", video_url=dest.resolve().as_uri(), state="IMPORTED",
+            workflow="motion", video_url=video_url, state="IMPORTED",
             created=t, updated=t, message=f.filename or dest.name,
         )
         n += 1
