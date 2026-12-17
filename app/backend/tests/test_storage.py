@@ -181,6 +181,8 @@ def test_storage_clean_keeps_the_running_episode(env, tmp_path):
     e2 = c.post(f"/api/shows/{s['id']}/episodes", json={"number": 2, "output_dir": str(tmp_path / "out2")}).json()
     main.db().update("episodes", e1["id"], status="processing", work_dir=str(live), output_dir=str(tmp_path / "out1"))
     main.db().update("episodes", e2["id"], status="review", work_dir=str(parked), output_dir=str(tmp_path / "out2"))
+    main.db().insert("jobs", episode_id=e1["id"], step="mksrt_dub", status="running", run=1, ord=1,
+                     needs=[], resource="cpu")
     main.db().insert("assets", episode_id=e2["id"], kind="src_video", path=str(parked_vid), role="input",
                      r2_key="shows/DISKCLN/ep2/old.mp4", size=parked_vid.stat().st_size)
     out = c.post("/api/storage/clean").json()
@@ -1115,6 +1117,38 @@ def test_disk_report_reads_this_box(tmp_path, monkeypatch):
     assert out["free_gb"] == 5.2
     assert out["used_gb"] == 194.8
     assert out["total_gb"] == 200.0
+
+
+def test_purge_idle_work_drops_other_episode_folders(tmp_path):
+    from dubstudio import storage
+    from dubstudio.db import DB
+    lib = tmp_path / "library"
+    work = lib / "work"
+    live = work / "BODDEUS_ep1"
+    other = work / "TBK_ep203"
+    out_other = tmp_path / "out203"
+    live.mkdir(parents=True)
+    other.mkdir(parents=True)
+    out_other.mkdir()
+    (live / "src.mp4").write_bytes(b"LIVE")
+    (other / "proxy.mp4").write_bytes(b"P" * 80)
+    (out_other / "old.mp4").write_bytes(b"O" * 40)
+    (work / "_885_mksrt_dub_work_in.tar.gz").write_bytes(b"T" * 30)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    live_id = db.insert("episodes", show_id=sid, number=1, status="processing",
+                        work_dir=str(live), output_dir=str(tmp_path / "out1"))
+    db.insert("episodes", show_id=sid, number=203, status="processing",
+              work_dir=str(other), output_dir=str(out_other))
+    live_tar = work / f"_{live_id}_episode_cpu_work_in.tar.gz"
+    live_tar.write_bytes(b"N" * 20)
+    out = storage.purge_idle_work(db, lib, keep_episode_ids={live_id}, log=lambda m: None)
+    assert out["freed"] >= 80 + 40 + 30
+    assert (live / "src.mp4").exists()
+    assert live_tar.exists()
+    assert not other.exists()
+    assert not out_other.exists()
+    assert not (work / "_885_mksrt_dub_work_in.tar.gz").exists()
 
 
 def test_maybe_daily_cleanup_runs_once_per_day(tmp_path, monkeypatch):

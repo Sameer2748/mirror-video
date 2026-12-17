@@ -1494,6 +1494,72 @@ def daily_cleanup(db, library, now_ts=None, min_age=DONE_AGE, keep_episode_ids=N
 TIGHT_FREE = 20 * 10**9  # an episode needs ~10 GB; under this, drop parked local media now
 
 
+def purge_idle_work(db, library, keep_episode_ids=None, log=print):
+    """Drop every local work/output folder except the episode that is running.
+
+    The 200 GB Render disk stayed at ~5 GB free because parked cleanup only deleted a few
+    named files, while leftover processing folders still held proxy, lips, and packs."""
+    keep = set(keep_episode_ids or ())
+    lib = Path(library)
+    work_root = lib / "work" if (lib / "work").is_dir() else lib
+    keep_dirs = set()
+    try:
+        rows = db.q("SELECT id, work_dir, output_dir FROM episodes") if db is not None else []
+    except Exception:
+        rows = []
+    for e in rows:
+        if e.get("id") in keep:
+            for d in (e.get("work_dir"), e.get("output_dir")):
+                if d:
+                    keep_dirs.add(_resolved(d))
+    freed, gone = 0, []
+
+    def drop_tree(p):
+        nonlocal freed
+        if not p or not Path(p).exists():
+            return
+        p = Path(p)
+        if _resolved(p) in keep_dirs:
+            return
+        try:
+            sz = _dir_bytes(p) if p.is_dir() else p.stat().st_size
+        except OSError:
+            sz = 0
+        try:
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink()
+        except OSError:
+            return
+        if sz:
+            freed += sz
+            gone.append(p.name)
+
+    for e in rows:
+        if e.get("id") in keep:
+            continue
+        drop_tree(e.get("work_dir"))
+        drop_tree(e.get("output_dir"))
+    try:
+        for p in work_root.iterdir():
+            if p.name.startswith("."):
+                continue
+            if p.is_file() and p.name.endswith(".tar.gz"):
+                if any(p.name.startswith(f"_{kid}_") for kid in keep):
+                    continue
+                drop_tree(p)
+                continue
+            if p.is_dir():
+                drop_tree(p)
+    except OSError:
+        pass
+    if log:
+        sample = ", ".join(gone[:8]) or "nothing extra"
+        log(f"idle-work purge: {freed / 1e9:.2f} GB ({sample}{'…' if len(gone) > 8 else ''})")
+    return {"freed": freed, "removed": gone, "episodes": len(gone)}
+
+
 def free_parked_media(db, keep_episode_ids=None, log=print):
     """Drop local inputs/segs of episodes that are not processing: they are already in R2.
 

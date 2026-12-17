@@ -55,6 +55,9 @@ def test_one_cpu_chain_uses_live_steps_and_waits_for_decisions_and_facemap(monke
     assert any(str(c).endswith("dubstitch.py") for c in sheet)
     lip = dict(named)["lip_gpu"]
     assert any(str(c).endswith("lipgpu.py") for c in lip)
+    wait_d = dict(named)["wait_decisions"]
+    assert "WAITING spec.py" in wait_d[2]
+    assert wait_d[-2] == "{WORK}/decisions.json"
     assert order.index("wait_facemap") > order.index("lip_gpu")
     handoff = dict(named)["wait_facemap"]
     assert "HANDOFF uploaded" in handoff[2]

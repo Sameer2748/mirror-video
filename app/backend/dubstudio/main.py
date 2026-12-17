@@ -3287,12 +3287,15 @@ def storage_clean():
     daily = storage.maybe_daily_cleanup(db(), cfg.library, keep_episode_ids=busy, force=True,
                                         log=lambda m: notes.append(str(m)))
     parked = storage.free_parked_media(db(), keep_episode_ids=busy, log=lambda m: notes.append(str(m)))
+    purged = storage.purge_idle_work(db(), cfg.library, keep_episode_ids=busy,
+                                     log=lambda m: notes.append(str(m)))
     disk = storage.disk_report(cfg.library)
     return {
         "ok": True,
         "keep": sorted(set(busy)),
         "daily": daily or {},
         "parked": parked or {},
+        "purged": purged or {},
         "disk": disk,
         "notes": notes[:20],
     }
