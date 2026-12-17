@@ -244,7 +244,7 @@ function srcTextFor(s0: number, s1: number, sents: Sentence[]) {
 
 const STEPNAME: Record<string, string> = { lip_gpu: "Lip scan", lip_mesh: "Lip scan", mksrt_dub: "Whisper", mksrt_src: "Whisper",
   words_src: "Whisper", words_dub: "Whisper", analyze: "Matching", render: "Render", transitions: "Transitions", subs_dub: "Subtitles",
-  subs_en: "Subtitles", proxy: "Preview copy", bookends: "Opening + ending", verify: "Sync check", check: "Final check" };
+  subs_en: "Subtitles", proxy: "Preview copy", bookends: "Opening", verify: "Sync check", check: "Final check" };
 const modKey = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl+";
 // "1:02.5", "62.5", "01:02:03.4" -> ms (null when empty or unreadable)
 function parseTime(x: string): number | null {

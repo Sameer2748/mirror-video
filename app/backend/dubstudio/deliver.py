@@ -15,7 +15,7 @@ from xml.sax.saxutils import escape
 from . import presets, timeline as tlm
 
 RENDER_STEPS = ("render", "verify", "bookends", "transitions", "subs_dub", "subs_en", "check")
-STEP_LABEL = {"render": "rendering clips", "verify": "checking sync", "bookends": "opening + ending",
+STEP_LABEL = {"render": "rendering clips", "verify": "checking sync", "bookends": "opening",
               "transitions": "transitions", "subs_dub": "dub subtitle video", "subs_en": "English subtitle video",
               "check": "final check"}
 

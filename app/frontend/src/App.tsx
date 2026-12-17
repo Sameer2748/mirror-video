@@ -184,9 +184,9 @@ function Sidebar({ me, onOut }: { me: User | null; onOut: () => void }) {
       <Link to="/" className="brand"><BrandMark /><span>Mirror Video<small>review · edit · render</small></span></Link>
       <NavLink to="/" end className="nav-item">◫ All shows</NavLink>
       <NavLink to="/shows/new" className="nav-item">＋ New show</NavLink>
+      {manas && <NavLink to="/cleanup" className="nav-item">▣ Cleanup</NavLink>}
       {manas && <NavLink to="/renders" className="nav-item">▤ Render queue{active ? <><span className="grow" /><span className="chip chip-blue" style={{ padding: "1px 7px" }}>{active}</span></> : null}</NavLink>}
       {manas && <NavLink to="/account" className="nav-item">◉ Accounts</NavLink>}
-      {manas && <NavLink to="/cleanup" className="nav-item">▣ Cleanup</NavLink>}
       <NavLink to="/settings" className="nav-item">⚙ Settings</NavLink>
       {manas && <ProcessingSwitch />}
       {shows.length > 0 && <div className="side-label">Shows</div>}
