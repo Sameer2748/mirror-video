@@ -30,7 +30,7 @@ def materialize_key():
     pem = (envfile.get("CLEANUP_GPU_KEY_PEM") or "").replace("\\n", "\n").strip()
     path = (envfile.get("CLEANUP_GPU_KEY") or "").strip()
     if pem:
-        dest = Path(path) if path and not path.startswith("-----") else Path("/var/tmp/cleanup_gpu_ed25519")
+        dest = Path(path) if path and not path.startswith("-----") else Path("/tmp/cleanup_gpu_ed25519")
         dest.parent.mkdir(parents=True, exist_ok=True)
         body = pem if pem.endswith("\n") else pem + "\n"
         if not dest.is_file() or dest.read_text() != body:
