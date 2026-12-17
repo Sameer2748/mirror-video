@@ -695,6 +695,11 @@ class Runner:
             overflow.extend(rest[room:])
         if not overflow:
             return
+        from . import episode_cpu
+        keep = episode_cpu.episode_ids()
+        overflow = [r for r in overflow if r["id"] not in keep]
+        if not overflow:
+            return
         # P4: do not park at queued=now (back of WBT/TGS). Sit in front of the existing line.
         ahead = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
         front = (ahead["q"] - len(overflow) * 0.001) if ahead and ahead.get("q") is not None else now()
@@ -1329,7 +1334,11 @@ class Runner:
             if self._one_cpu_watch(eid)[1]:
                 continue
             ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
-            if not ep or ep["status"] != "processing":
+            if not ep:
+                continue
+            if ep["status"] == "queued":
+                self.db.update("episodes", eid, status="processing", queued=None, updated=now())
+            elif ep["status"] != "processing":
                 continue
             jobs = self._jobs_for_run(eid)
             by = {row["step"]: row for row in jobs}
