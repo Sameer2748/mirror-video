@@ -69,6 +69,18 @@ def test_gpu_run_uses_codex_native_worker_not_720():
     assert crop[2] % 1 == 0 and crop[0] == 0
 
 
+def test_minimax_ready_needs_python_and_ready_file(monkeypatch):
+    monkeypatch.setattr("dubstudio.cleanup.gpu_pod.materialize_key", lambda: "/tmp/k")
+    monkeypatch.setattr(orchestrate.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "NEED\n"})())
+    assert orchestrate.minimax_ready({
+        "name": "subtitle-platform-auto-1", "ports": [{"ip": "1.2.3.4", "port": 22}],
+    }) is False
+    monkeypatch.setattr(orchestrate.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "READY\n"})())
+    assert orchestrate.minimax_ready({
+        "name": "subtitle-platform-auto-1", "ports": [{"ip": "1.2.3.4", "port": 22}],
+    }) is True
+
+
 def test_bootstrap_skips_when_ready(monkeypatch):
     monkeypatch.setattr(orchestrate, "list_cleanup_pods", lambda: [])
     monkeypatch.setattr("dubstudio.cleanup.gpu_pod.materialize_key", lambda: "/tmp/k")

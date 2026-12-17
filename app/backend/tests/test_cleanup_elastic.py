@@ -138,6 +138,7 @@ def test_tick_assigns_queued_episode_to_idle_keep_1(tmp_path, monkeypatch):
         "enabled": True, "name": "subtitle-platform-keep-1", "host": "1.1.1.1", "port": 22,
         "user": "root", "key": str(tmp_path / "k"), "workdir": "/w",
     })
+    monkeypatch.setattr(orchestrate, "minimax_ready", lambda pod: True)
     (tmp_path / "k").write_text("x")
     got = []
 
@@ -196,6 +197,7 @@ def test_tick_creates_when_resume_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrate, "create_l40s", fake_create)
     monkeypatch.setattr(orchestrate, "wait_runtime", lambda pid: fresh)
     monkeypatch.setattr(orchestrate, "bootstrap_minimax", lambda pod: {"ok": True, "action": "already"})
+    monkeypatch.setattr(orchestrate, "minimax_ready", lambda pod: True)
     monkeypatch.setattr("dubstudio.cleanup.gpu_pod.config", lambda: {
         "enabled": True, "name": "subtitle-platform-keep-1", "host": "1.1.1.1", "port": 22,
         "user": "root", "key": str(tmp_path / "k"), "workdir": "/w",
@@ -214,6 +216,40 @@ def test_tick_creates_when_resume_fails(tmp_path, monkeypatch):
         time.sleep(0.05)
     assert state["created"] == 1
     assert set(got) == {"k", "new"}
+
+
+def test_tick_skips_assign_until_minimax_ready(tmp_path, monkeypatch):
+    scheduler._busy.clear()
+    scheduler._idle_since.clear()
+    scheduler._bootstrapping.clear()
+    db = DB(tmp_path / "c.db")
+    ensure(db)
+    bid = db.insert("cleanup_batches", show_code="X", state="running", created=1)
+    eid = db.insert(
+        "cleanup_episodes", batch_id=bid, show_code="X", number=1, workflow="motion",
+        video_url="file:///x.mp4", state="QUEUED", priority=100, created=1, updated=1,
+    )
+    monkeypatch.setattr(orchestrate, "list_cleanup_pods", lambda: [{
+        "id": "a", "name": "subtitle-platform-auto-1", "status": "RUNNING", "keep": False,
+        "ports": [{"ip": "1.1.1.2", "port": 22}],
+    }])
+    monkeypatch.setattr(orchestrate, "minimax_ready", lambda pod: False)
+    kicked = []
+    monkeypatch.setattr(orchestrate, "bootstrap_minimax", lambda pod: kicked.append(pod["id"]) or {"ok": True})
+    monkeypatch.setattr("dubstudio.cleanup.gpu_pod.config", lambda: {
+        "enabled": True, "name": "subtitle-platform-auto-1", "host": "1.1.1.2", "port": 22,
+        "user": "root", "key": str(tmp_path / "k"), "workdir": "/w",
+    })
+    (tmp_path / "k").write_text("x")
+    got = []
+    scheduler.tick(db, execute=True, run_one=lambda d, ep, pod: got.append(1))
+    for _ in range(40):
+        if kicked:
+            break
+        time.sleep(0.05)
+    assert got == []
+    assert db.one("SELECT state FROM cleanup_episodes WHERE id=?", (eid,))["state"] == "QUEUED"
+    assert kicked == ["a"]
 
 
 def test_recover_running_without_worker_goes_back_to_queue(tmp_path):
