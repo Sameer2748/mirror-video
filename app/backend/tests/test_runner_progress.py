@@ -119,6 +119,55 @@ def test_abandon_scratch_run_retries_the_failed_step_of_the_previous_run(tmp_pat
     assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
 
 
+def test_leftover_check_row_closes_when_final_check_already_passed(tmp_path, monkeypatch):
+    """BOD ep3: CHAIN OK and masters in R2, check still 'on this episode's CPU' at 36/41."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=3, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    render_log = tmp_path / "render.log"
+    render_log.write_text("OK  clean.mp4\nFINAL CHECK PASSED\nCHAIN OK\n")
+    t0 = 1_000.0
+    for kind, name in (("clean", "c.mp4"), ("dub_subs", "de.mp4")):
+        db.insert("uploads", episode_id=eid, kind=kind, name=name, status="done",
+                  created=t0, finished=t0, size=1, sent=1)
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="failed",
+              needs=[], resource="cpu", message="FAIL qc", log_path=str(tmp_path / "mksrt.log"))
+    db.insert("jobs", episode_id=eid, run=1, step="render", ord=2, status="done",
+              needs=[], resource="cpu", log_path=str(render_log))
+    cid = db.insert("jobs", episode_id=eid, run=1, step="check", ord=3, status="running",
+                    needs=[], resource="cpu", started=t0,
+                    message="on this episode's CPU", log_path=str(tmp_path / "check.log"))
+    db.insert("jobs", episode_id=eid, run=1, step="notes", ord=4, status="waiting",
+              needs=["check"], resource="cpu")
+    db.insert("jobs", episode_id=eid, run=1, step="publish", ord=5, status="waiting",
+              needs=["notes"], resource="cpu")
+    db.insert("jobs", episode_id=eid, run=1, step="cleanup", ord=6, status="waiting",
+              needs=["publish"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._cloud_upload = lambda eid: None
+    r.start_next = lambda: None
+    monkeypatch.setattr("dubstudio.cloud.masters_already_up", lambda show, ep: True)
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    monkeypatch.setattr("dubstudio.storage.clean_scratch", lambda *a, **k: None)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (cid,))
+    assert r._check_already_passed(j) is True
+    assert r._step_already_finished(j) is True
+    r._close_finished_orphan(j, release=True)
+    assert db.one("SELECT status FROM jobs WHERE id=?", (cid,))["status"] == "done"
+    assert db.one("SELECT status FROM jobs WHERE step='mksrt_dub' AND episode_id=?",
+                  (eid,))["status"] == "skipped"
+    r._episode_status()
+    # notes/publish/cleanup still waiting, so the episode stays processing — CPU is free.
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
+    for step in ("notes", "publish", "cleanup"):
+        db.update("jobs", db.one("SELECT id FROM jobs WHERE step=?", (step,))["id"], status="done")
+    r._episode_status()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "done"
+
+
 def test_a_running_retry_is_processing_even_if_a_later_step_is_still_failed(tmp_path, monkeypatch):
     """Retrying render used to keep the table on Failed because the old transitions row was still
     failed, even while the new tail was on a rented machine."""
