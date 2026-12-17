@@ -261,6 +261,15 @@ def commands(runner, j):
             add("wait_decisions", _wait_decisions(spec_url, dec_url))
             continue
         if step == "review":
+            # Box-subs translate only needs analyze (same as the Mac match visit). Pack it
+            # before wait_review so review_ok can auto-press. Dynamic-SRT translate stays
+            # in the render tail (it needs the post-review cards).
+            tr = by.get("translate")
+            if (tr and tr["status"] not in ("done", "skipped")
+                    and not runner._translate_needs_dynsrt(tr)):
+                tcmd = (tr.get("params") or {}).get("cmd")
+                if tcmd:
+                    add(*runner._translate_visit_cmd(tr, runner._expand(tcmd)))
             url = storage.presign(storage.work_key(show, ep, "review_ok.json"), cloud.SIGN_S)
             put = storage.presign(storage.work_key(show, ep, EDIT_LIST_NAME), cloud.SIGN_S, method="PUT")
             add("wait_review", _wait_review(url, put))
@@ -294,7 +303,8 @@ def commands(runner, j):
         cmd = (sj.get("params") or {}).get("cmd")
         if not cmd:
             continue
-        if step == "translate" and runner._translate_needs_dynsrt(sj):
+        if step == "translate":
+            # Already packed before wait_review, or it needs dynsrt and rides the tail.
             continue
         add(step, runner._expand(cmd))
     return named, covered, order
