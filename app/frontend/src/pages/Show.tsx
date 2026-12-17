@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, Batch, Episode, Show, SUB_STYLE_LABEL, useLive } from "../api";
 import { Chip, ErrorBox, fmtWhen, Picker, uploadFile } from "../ui";
+import { humanFail } from "../visits";
 
 export default function ShowPage() {
   const { sid } = useParams(); const nav = useNavigate();
@@ -193,7 +194,7 @@ export default function ShowPage() {
                   : <Chip status={e.display_status || e.status} extra={(e.display_status || e.status) === "processing" && e.progress != null ? `${Math.round(e.progress * 100)}%` : undefined} />}</td>
                 <td className="muted small-text" style={{ maxWidth: 340 }}>
                   {downloading ? (imp.message || "downloading")
-                    : (e.step_label || "") + (e.step_message ? ` — ${e.step_message}` : "")}
+                    : (e.step_label || "") + (humanFail(e.step_message) ? ` — ${humanFail(e.step_message)}` : "")}
                 </td>
                 <td style={{ width: 160 }}>{downloading
                   ? null

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, Episode, Job, useLive } from "../api";
 import { Bar, Chip, ErrorBox, fmtDur, JOB_STATUS } from "../ui";
-import { groupJobs, liveLabel, VisitGroup } from "../visits";
+import { groupJobs, liveLabel, humanFail, srcVideoSilent, VisitGroup } from "../visits";
 
 const ACTIVE = ["running", "waiting", "needs_input"];
 
@@ -46,6 +46,13 @@ export default function Processing({ ep, reload, goMatching }: { ep: Episode; re
           {!ended && <button className="danger" onClick={() => confirm("Stop every step of this episode?") && act(() => api.post(`/api/episodes/${ep.id}/cancel`))}>Cancel all</button>}
           {ended && <button onClick={() => confirm("Start a new run of every step? Each tool resumes or redoes its own work.") && act(() => api.post(`/api/episodes/${ep.id}/process`))}>Process again</button>}
         </div>
+        {(ep.status === "failed" || srcVideoSilent(ep.assets)) && (
+          <div className="warn" style={{ marginTop: 10 }}>
+            {srcVideoSilent(ep.assets) || /no audio/i.test(humanFail(ep.jobs.find((j) => j.status === "failed")?.message))
+              ? <><b>Source video has no audio.</b> Re-upload a file that includes the English soundtrack, then Process again.</>
+              : <><b>Failed.</b> {humanFail(ep.jobs.find((j) => j.status === "failed")?.message)}</>}
+          </div>
+        )}
         {needs && needs.step === "story_beat" && (
           <div className="warn" style={{ display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start" }}>
             <b>Story is not matching this source video.</b>
@@ -119,7 +126,7 @@ function VisitRow({ g, now, open, openJob, toggle, toggleJob, cancel, retry }: {
   const color = g.status === "failed" ? "red" : g.status === "done" ? "green" : g.status === "needs_input" ? "yellow" : "";
   const bar = g.jobs.length ? g.done / g.jobs.length + (live && live.status === "running" ? (live.progress || 0) / g.jobs.length : 0) : 0;
   const msg = live && ["running", "failed", "needs_input"].includes(live.status)
-    ? (g.jobs.length > 1 ? `${live.label}: ${live.message || live.status}` : (live.message || ""))
+    ? (g.jobs.length > 1 ? `${live.label}: ${humanFail(live.message) || live.status}` : (humanFail(live.message) || ""))
     : "";
   return (
     <div className={`step visit ${g.status}`}>

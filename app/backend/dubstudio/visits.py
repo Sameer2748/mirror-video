@@ -30,6 +30,16 @@ RANK = {"running": 0, "needs_input": 1, "failed": 2, "waiting": 3, "blocked": 4,
         "cancelled": 5, "done": 6, "skipped": 7}
 
 
+def human_job_message(msg):
+    """IndexError on empty EN SRT is the same as a silent source video — say that, not a traceback."""
+    t = msg or ""
+    if any(p in t for p in ("no audio stream", "0 sentences", "sents[-1]", "cannot make an SRT",
+                             "English soundtrack", "heard 0 words")):
+        from .scan import SRC_NO_AUDIO
+        return SRC_NO_AUDIO
+    return t
+
+
 def visit_of(step):
     return BY_STEP.get(step)
 
@@ -85,7 +95,7 @@ def live_for_jobs(jobs):
     if not pick:
         return {"step": None, "label": None, "message": None, "visit": None}
     inner = (pick.get("params") or {}).get("label") or pick.get("label") or pick.get("step")
-    msg = pick.get("message") or ""
+    msg = human_job_message(pick.get("message") or "")
     return {
         "step": pick.get("step"),
         "label": label_for_step(pick.get("step"), inner),

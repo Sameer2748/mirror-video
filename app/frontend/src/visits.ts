@@ -76,7 +76,22 @@ export function liveLabel(jobs: Job[]) {
     || groups.find((x) => x.status === "waiting");
   if (!g) return "";
   const inner = g.live && g.jobs.length > 1 ? g.live.label : "";
-  const msg = g.live?.message || "";
+  const msg = humanFail(g.live?.message || "");
   const head = inner && inner !== g.def.title ? `${g.def.title} · ${inner}` : g.def.title;
   return msg ? `${head} — ${msg}` : head;
+}
+
+/** Match crash on a silent source video — say that, not IndexError. */
+export function humanFail(msg?: string | null) {
+  const t = msg || "";
+  if (/no audio stream|0 sentences|sents\[-1\]|cannot make an SRT|English soundtrack|heard 0 words/i.test(t)) {
+    return "Source video has no audio. Re-upload a file that includes the English soundtrack.";
+  }
+  return t;
+}
+
+export function srcVideoSilent(assets?: { kind?: string; probe?: { video?: unknown; audio?: unknown } | null }[]) {
+  const a = (assets || []).find((x) => x.kind === "src_video");
+  const pr = a?.probe;
+  return !!(pr && pr.video && !pr.audio);
 }

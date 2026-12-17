@@ -1220,6 +1220,19 @@ class Runner:
             print("R2 upload:", str(ex)[:200])
 
     # ---------- one job ----------
+    def _src_video_silent(self, ep_id):
+        a = self.db.one("SELECT probe FROM assets WHERE episode_id=? AND kind='src_video' AND role='input'",
+                        (ep_id,))
+        pr = (a or {}).get("probe") if isinstance((a or {}).get("probe"), dict) else {}
+        return bool(pr.get("video") and not pr.get("audio"))
+
+    def _user_fail_message(self, j, raw):
+        if self._src_video_silent(j.get("episode_id")) or any(
+                p in (raw or "") for p in ("sents[-1]", "0 sentences", "no audio stream", "cannot make an SRT")):
+            from .scan import SRC_NO_AUDIO
+            return SRC_NO_AUDIO
+        return raw
+
     def _set(self, j, **vals):
         self.db.update("jobs", j["id"], **vals)
         if "status" in vals:
@@ -1518,7 +1531,8 @@ class Runner:
                 if curj and self._step_already_finished(curj):
                     self._close_finished_orphan(curj, release=False)
                 else:
-                    self._set(j, status="failed", finished=now(), message=f"{type(e).__name__}: {e}")
+                    self._set(j, status="failed", finished=now(),
+                              message=self._user_fail_message(j, f"{type(e).__name__}: {e}"))
         finally:
             with self.lock:
                 self.procs.pop(job_id, None)
@@ -2646,7 +2660,9 @@ class Runner:
         for k, a in enumerate(rows):
             self._set(j, progress=k / max(len(rows), 1), message=f"checking {Path(a['path']).name}")
             info, probs = scan.check_asset(a["kind"], a["path"])
-            if probs and a.get("r2_key") and storage.configured():
+            # R2 fallback is for "file not on this box". Do not wipe a real probe
+            # problem (KOTU Black 18: local/R2 video has duration but no audio).
+            if probs and not Path(a["path"]).exists() and a.get("r2_key") and storage.configured():
                 head = storage.head(a["r2_key"])
                 old = a.get("probe") if isinstance(a.get("probe"), dict) else {}
                 if head and old.get("duration"):

@@ -4,7 +4,7 @@ import { api, Episode, Upload, useLive } from "../api";
 import { base, Chip, ErrorBox, fmtDur, fmtSize, Picker, uploadEpisodeFile } from "../ui";
 import { acceptOf, isKindFile, KIND_EXTS } from "./bulkFiles";
 import Processing from "./Processing";
-import { liveLabel } from "../visits";
+import { liveLabel, humanFail, srcVideoSilent } from "../visits";
 import Matching from "./Matching";
 import { RenderRow } from "./Renders";
 
@@ -47,6 +47,8 @@ export default function EpisodePage() {
   const go = (t: string) => nav(`/episodes/${eid}/${t}`);
   const canEdit = ep.jobs.some((j) => j.step === "groups" && j.status === "done");
   const prog = ep.jobs.length ? ep.jobs.reduce((a, j) => a + (["done", "skipped"].includes(j.status) ? 1 : j.progress || 0), 0) / ep.jobs.length : 0;
+  const failedMsg = humanFail(ep.jobs.find((j) => j.status === "failed")?.message);
+  const noAudio = srcVideoSilent(ep.assets) || /no audio/i.test(failedMsg);
 
   return (
     <div className="page">
@@ -59,6 +61,14 @@ export default function EpisodePage() {
           <div className="muted small-text" style={{ marginTop: 6 }}>{liveLabel(ep.jobs)}</div>
         )}
       </div>
+      {noAudio && (
+        <div className="warn" style={{ marginBottom: 16 }}>
+          <b>Source video has no audio.</b> English matching needs the soundtrack — re-upload this episode’s video with sound (same as the other TK02 files), then Process again.
+        </div>
+      )}
+      {ep.status === "failed" && !noAudio && failedMsg && (
+        <div className="warn" style={{ marginBottom: 16 }}><b>Failed.</b> {failedMsg}</div>
+      )}
       {ep.status === "queued" && (
         <div className="callout">
           <div className="grow"><b>In the queue{ep.queue_position && ep.queue_position > 1 ? ` · ${ep.queue_position - 1} episode(s) ahead` : " · next"}.</b>{" "}
@@ -96,7 +106,7 @@ export default function EpisodePage() {
 
 // ---------------- Files ----------------
 const KINDS: { kind: string; label: (d: string, s: string) => string; need?: boolean; hint: string }[] = [
-  { kind: "src_video", label: (_, s) => `${s} source video`, need: true, hint: "the original episode video" },
+  { kind: "src_video", label: (_, s) => `${s} source video`, need: true, hint: "the original episode video (must include the English soundtrack)" },
   { kind: "dub_audio", label: (d) => `${d} dub audio`, need: true, hint: "the dubbed audio track" },
   { kind: "dub_srt", label: (d) => `${d} SRT`, hint: "optional: made by Whisper from the audio when missing" },
   { kind: "src_srt", label: (_, s) => `${s} SRT`, hint: "optional: made by Whisper from the video when missing" },
@@ -110,7 +120,8 @@ function describe(kind: string, info: any) {
   if (info.error) return info.error;
   if (kind === "src_video" || kind === "dub_audio") {
     const v = info.video ? ` · ${info.video.width}×${info.video.height} · ${info.video.fps} fps` : "";
-    return `${fmtDur(info.duration)}${v}`;
+    const silent = kind === "src_video" && info.video && !info.audio ? " · no audio" : "";
+    return `${fmtDur(info.duration)}${v}${silent}`;
   }
   if (kind.endsWith("_srt")) return `${info.cues} cues · ends ${fmtDur(info.last_end_s)}${info.language ? ` · looks ${info.language}` : ""}`;
   if (kind.endsWith("_script")) return `${info.chars} characters${info.language ? ` · looks ${info.language}` : ""}`;
