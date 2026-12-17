@@ -341,6 +341,10 @@ class Runner:
         start instead of 20 boxes sitting idle (P8). Tests leave the flag off."""
         n = max(1, envfile.number("MAX_ACTIVE_EPISODES", 1))
         if envfile.flag("DUBSTUDIO_ONE_CPU", False):
+            # An explicit cap is the number of episodes to run. Unset stays at the 52 workers.
+            raw = (envfile.get("MAX_ACTIVE_EPISODES") or "").strip()
+            if raw.isdigit():
+                return max(1, int(raw))
             return max(n, 52)
         if not envfile.flag("DUBSTUDIO_FILL_CPUS", False):
             return n
