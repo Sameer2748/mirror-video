@@ -1427,10 +1427,12 @@ class Runner:
                 self._set(head, message=f"one CPU not started: {ex}"[:200])
                 print(f"one CPU: episode {eid} not started: {ex}", flush=True)
                 continue
-            # before_render is in covered[0] when packing from render with an auto
-            # sheet. That is not a job row. Start from the first waiting job in
-            # the pack (render), not only when it is covered[0].
-            if not named or head["step"] not in covered:
+            # before_render / clean_master are in covered[0] when packing from render
+            # with an auto sheet or a clean master already in R2. Those are not job
+            # rows. Start from the waiting render row even if it is not in covered.
+            if not named:
+                continue
+            if head["step"] not in covered and head["step"] != "render":
                 continue
             print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
             self._one_cpu_packing.add(eid)
