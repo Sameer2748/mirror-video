@@ -2316,6 +2316,23 @@ def stage_dubstitch(work):
     return dest
 
 
+def point_lipgpu_at_staged(cmd, work):
+    """The image's lipgpu.py is not today's file. Copy this repo's into the job."""
+    src = None
+    here = Path(__file__).resolve()
+    for folder in (here.parents[1] / "pipeline_tools", here.parents[3] / "pipeline_tools"):
+        if (folder / "lipgpu.py").is_file():
+            src = folder / "lipgpu.py"
+            break
+    if src is None:
+        return cmd
+    dest_dir = Path(work) / "_pipe"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "lipgpu.py"
+    shutil.copy2(src, dest)
+    return [str(dest) if str(c).endswith("lipgpu.py") else c for c in (cmd or [])]
+
+
 def point_dubstitch_at_staged(cmd, work):
     """Rewrite a command so the worker runs the copy we just staged under W/_pipe."""
     script = stage_dubstitch(work)
@@ -3281,6 +3298,9 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
         if any(str(c).endswith("lipmerge.py") for c in (cmd or [])):
             cmd = point_lipmerge_at_staged(cmd, W)
             log("lip merge: this box's lipmerge.py travels with the job (the rented image drops a 1-frame gap)")
+        if any(str(c).endswith("lipgpu.py") for c in (cmd or [])):
+            cmd = point_lipgpu_at_staged(cmd, W)
+            log("lip scan: this box's lipgpu.py travels with the job (one CPU, not the image copy)")
         if any(str(c).endswith("dubstitch.py") for c in (cmd or [])):
             cmd = point_dubstitch_at_staged(cmd, W)
             staged = True

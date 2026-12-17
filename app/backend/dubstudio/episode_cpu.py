@@ -30,8 +30,13 @@ _WAIT = (
 )
 
 
+def one_cpu_on():
+    """True when every episode uses one CPU. DUBSTUDIO_ONE_CPU=1."""
+    return envfile.flag("DUBSTUDIO_ONE_CPU", False)
+
+
 def episode_ids():
-    """Episode ids that run every CPU step on one box. Cached for a few seconds."""
+    """Explicit episode ids. Cached for a few seconds. Ignored when one_cpu_on()."""
     global _CACHE
     now = time.time()
     if now - _CACHE[0] < 15:
@@ -44,6 +49,13 @@ def episode_ids():
             ids.add(int(part))
     _CACHE = (now, frozenset(ids))
     return _CACHE[1]
+
+
+def wants(episode_id):
+    """This episode runs its CPU steps as one job, using the same scripts the live steps ship."""
+    if one_cpu_on():
+        return True
+    return int(episode_id) in episode_ids()
 
 
 def _wait(rel, url):
