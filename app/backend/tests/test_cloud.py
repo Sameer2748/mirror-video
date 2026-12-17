@@ -267,6 +267,18 @@ def test_lip_max_is_not_clamped_by_slots(monkeypatch):
     assert cloud.lip_episode_budget(30, 8) == 5
 
 
+def test_split_pool_lip_budget_leaves_other_cpus_for_sheet(monkeypatch):
+    """5 lips × 8 = 40 ate the other pool. Reserve 16 → at most 3 lips on a 40-box pool."""
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu", "RUNPOD_CPU_RENDER_ENDPOINT": "rnd"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 40, "DUBSTUDIO_RENDER_MAX": 12,
+        "DUBSTUDIO_LIP_MAX_EPISODES": 5, "DUBSTUDIO_OTHER_RESERVE": 16,
+    }.get(k, d))
+    assert cloud.cpu_pools_split()
+    assert cloud.lip_episode_budget(40, 8) == 3
+
+
 def test_render_hungry_only_when_packing_or_on_a_machine(monkeypatch):
     monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
         "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 52, "DUBSTUDIO_RENDER_MAX": 25,
@@ -314,6 +326,39 @@ def test_split_render_pool_does_not_block_other_work(monkeypatch):
     assert not cloud.allow_cpu_send("lip_gpu", 0, 36, False, 8)
     assert cloud.counts_against_cpu_slots("mksrt_src")
     assert not cloud.counts_against_cpu_slots("render")
+
+
+def test_lip_boxes_from_message_counts_running_pieces_not_always_eight():
+    assert cloud.lip_boxes_from_message("0 of 8 pieces: 5 on a machine, 3 waiting for a free machine") == 5
+    assert cloud.lip_boxes_from_message("0 of 8 pieces: waiting for a free machine") == 0
+    assert cloud.lip_boxes_from_message("6 of 8 pieces: 2 on a machine") == 2
+    assert cloud.lip_boxes_from_message("7 of 8 pieces: on a machine") == 1
+    assert cloud.lip_boxes_from_message("starting") == 8
+
+
+def test_cpu_boxes_in_use_does_not_treat_five_waiting_lips_as_forty(monkeypatch):
+    settings = {"RUNPOD_API_KEY": "k", "RUNPOD_CPU_ENDPOINT": "cpu", "RUNPOD_CPU_RENDER_ENDPOINT": "rnd"}
+    monkeypatch.setattr(cloud.envfile, "get", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
+        "CLOUD_PIECES": 8, "DUBSTUDIO_CPU_WORKERS": 40, "DUBSTUDIO_RENDER_MAX": 12,
+    }.get(k, d))
+    monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
+        "workers": {"running": 10, "idle": 3}, "jobs": {"inProgress": 10}})
+    jobs = [
+        {"status": "running", "step": "lip_gpu",
+         "message": "0 of 8 pieces: 5 on a machine, 3 waiting for a free machine"},
+        {"status": "running", "step": "lip_gpu",
+         "message": "0 of 8 pieces: waiting for a free machine"},
+        {"status": "running", "step": "lip_gpu", "message": "0 of 8 pieces: 8 on a machine"},
+        {"status": "running", "step": "sheet", "message": "cut: waiting for a free machine"},
+        {"status": "running", "step": "render", "message": "render tail: waiting for a free machine"},
+    ]
+    render_n, other_n = cloud.cpu_boxes_in_use(jobs)
+    assert other_n == 13
+    assert render_n == 1
+    assert not cloud.allow_cpu_send("lip_gpu", render_n, 36, False, 8)
+    assert cloud.allow_cpu_send("mksrt_src", render_n, other_n, False, 1)
+    assert cloud.allow_cpu_send("render", render_n, other_n, False, 1)
 
 
 def test_farm_has_no_workers():
