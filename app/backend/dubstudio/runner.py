@@ -1432,6 +1432,7 @@ class Runner:
         self._recover_missing_work()
         self._release_person_gates()
         self._relabel_cpu_failures()
+        self._close_renders_already_in_cloud()
         self._enforce_cap()
         # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
@@ -1969,6 +1970,55 @@ class Runner:
         if qc:
             return "; ".join(qc)[:180]
         return f"{name or 'this step'} failed"
+
+    def _close_renders_already_in_cloud(self):
+        """A finished render can sit on 'on a machine' after QC exits. The three videos are already up."""
+        import re
+        from . import cloud
+        rows = self.db.q("SELECT * FROM jobs WHERE status='running' AND step='render' LIMIT 30")
+        uuid_re = re.compile(r"job ([0-9a-f]{8}-[0-9a-f-]{20,})")
+        for j in rows:
+            msg = j.get("message") or ""
+            if "on a machine" not in msg and "waiting for a free" not in msg:
+                continue
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+            except Exception:
+                continue
+            if not cloud.masters_already_up(show, ep):
+                continue
+            text = ""
+            path = j.get("log_path")
+            if path and Path(path).is_file():
+                try:
+                    text = Path(path).read_text(encoding="utf-8", errors="replace")[-4000:]
+                except Exception:
+                    text = ""
+            ids = uuid_re.findall(text)
+            if not ids:
+                continue
+            try:
+                st = cloud.status(ids[-1], kind="cpu") or {}
+            except Exception:
+                continue
+            if st.get("status") != "COMPLETED":
+                continue
+            prm = dict(j.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", j["id"], params=prm)
+            self._set(j, status="done", progress=1, finished=now(),
+                      message="the three videos are already in the cloud")
+            qc_note = self._qc_fail_line(path)
+            sheet = self.db.one(
+                "SELECT log_path FROM jobs WHERE episode_id=? AND run=? AND step='sheet'",
+                (j["episode_id"], j["run"]))
+            if not qc_note and sheet:
+                qc_note = self._qc_fail_line(sheet.get("log_path"))
+            qc = self.db.one(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? AND step='qc'",
+                (j["episode_id"], j["run"]))
+            if qc and qc.get("status") in ("waiting", "running") and qc_note:
+                self._set(qc, status="failed", finished=now(), message=qc_note)
 
     def _relabel_cpu_failures(self):
         """A finished CPU job used to leave the failure on the sheet row. Put it on the step that exited."""
