@@ -1750,7 +1750,11 @@ class Runner:
         if j["step"] in ("fetch", "ingest", "notes", "publish", "cleanup",
                          "story_beat", "decisions", "review", "facemap"):
             return False
-        named, covered, order = episode_cpu.commands(self, j)
+        try:
+            named, covered, order = episode_cpu.commands(self, j)
+        except Exception as ex:
+            self._set(j, message=f"one CPU not started: {ex}"[:200])
+            return True
         if not named or j["step"] not in covered:
             return False
         if j["step"] != covered[0]:
