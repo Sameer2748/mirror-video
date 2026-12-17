@@ -168,6 +168,29 @@ def test_leftover_check_row_closes_when_final_check_already_passed(tmp_path, mon
     assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "done"
 
 
+def test_leftover_fail_wait_facemap_is_skipped_when_facemap_already_finished(tmp_path, monkeypatch):
+    """BOD 76–83: the one-CPU row stayed FAIL wait_facemap after face map finished, so the table said Failed."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=76, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="failed",
+              needs=[], resource="cpu", message="FAIL wait_facemap")
+    db.insert("jobs", episode_id=eid, run=1, step="facemap", ord=2, status="done",
+              needs=[], resource="gpu")
+    db.insert("jobs", episode_id=eid, run=1, step="scene_edit", ord=3, status="waiting",
+              needs=["facemap"], resource="cpu")
+    db.insert("jobs", episode_id=eid, run=1, step="check", ord=4, status="waiting",
+              needs=["scene_edit"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._skip_stale_one_cpu_fails(eid, 1)
+    assert db.one("SELECT status FROM jobs WHERE step='mksrt_dub'")["status"] == "skipped"
+    r._episode_status()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
+
+
 def test_a_running_retry_is_processing_even_if_a_later_step_is_still_failed(tmp_path, monkeypatch):
     """Retrying render used to keep the table on Failed because the old transitions row was still
     failed, even while the new tail was on a rented machine."""

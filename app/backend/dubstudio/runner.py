@@ -1053,16 +1053,21 @@ class Runner:
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (ep_id, run))
         by = {row["step"]: row for row in jobs}
         chk = by.get("check")
-        if not chk or chk.get("status") not in DONE:
-            return
+        check_done = bool(chk and chk.get("status") in DONE)
         for row in jobs:
             if row.get("status") != "failed":
                 continue
-            msg = row.get("message") or ""
+            msg = (row.get("message") or "").strip()
             if not msg.startswith("FAIL "):
                 continue
-            self._set(row, status="skipped", progress=1, finished=now(),
-                      message="leftover FAIL on the one-CPU sheet row; later steps finished")
+            rest = msg[5:].strip()
+            skip = check_done
+            if not skip and rest.startswith("wait_"):
+                waited = by.get(rest[5:])
+                skip = bool(waited and waited.get("status") in DONE)
+            if skip:
+                self._set(row, status="skipped", progress=1, finished=now(),
+                          message="leftover FAIL on the one-CPU sheet row; later steps finished")
 
     def _step_already_finished(self, j):
         """True when restarting this running row would redo work the next step is waiting on."""
