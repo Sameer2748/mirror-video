@@ -204,6 +204,10 @@ def lip_episode_budget(cpu_slots=None, n_pieces=None):
 
     DUBSTUDIO_LIP_MAX_EPISODES is the cap (live is 5). 0 uses cpu_slots/8 only.
     Do not clamp the env cap by slots/8 — that kept LIP_MAX=5 at 3 when slots were 30.
+
+    Split pools: also leave DUBSTUDIO_OTHER_RESERVE boxes on the 40-CPU pool for
+    sheet/match (default 16 → at most 3 lips). 5×8 ate the whole other pool and
+    278 sheet episodes sat idle next to 3 free workers.
     """
     slots = int(cpu_slots if cpu_slots is not None else envfile.number("DUBSTUDIO_CPU_SLOTS", 8))
     n = int(n_pieces if n_pieces is not None else pieces())
@@ -211,7 +215,13 @@ def lip_episode_budget(cpu_slots=None, n_pieces=None):
     cap = int(envfile.number("DUBSTUDIO_LIP_MAX_EPISODES", 2))
     if cap <= 0:
         return by_slots
-    return max(1, cap)
+    cap = max(1, cap)
+    if cpu_pools_split():
+        other = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 40)))
+        reserve = max(0, int(envfile.number("DUBSTUDIO_OTHER_RESERVE", 16)))
+        by_headroom = max(1, (other - reserve) // max(1, n))
+        return min(cap, by_headroom)
+    return cap
 
 
 def cpu_job_weight(step):
@@ -258,8 +268,30 @@ def cpu_farm():
             "other": workers - render_max, "split": False}
 
 
+def lip_boxes_from_message(message, n_pieces=None):
+    """How many of this lip scan's 8 machines are actually executing.
+
+    Counting every running lip_gpu as 8 (cpu_job_weight) made 5 lips look like 40
+    busy boxes while only ~9 tickets were IN_PROGRESS, so sheet/render never sent.
+    """
+    n = int(n_pieces if n_pieces is not None else pieces())
+    low = (message or "").lower()
+    numbered = re.search(r"(\d+)\s+on a machine", low)
+    if numbered:
+        return max(0, min(n, int(numbered.group(1))))
+    if "waiting for a free machine" in low and "on a machine" not in low:
+        return 0
+    frac = re.search(r"(\d+)\s+of\s+(\d+)\s+pieces", low)
+    if frac and "on a machine" in low:
+        done, total = int(frac.group(1)), int(frac.group(2))
+        return max(0, min(n, total - done))
+    if "on a machine" in low or "on one rented" in low:
+        return n
+    return n
+
+
 def cpu_boxes_in_use(jobs):
-    """Real boxes occupied now. Lip on a machine still counts as 8, unlike cpu_send_weight."""
+    """Real boxes occupied now. A lip scan counts pieces on a machine, not always 8."""
     try:
         ghosts_cpu = farm_has_no_workers(health_cached("cpu"))
     except Exception:
@@ -278,7 +310,10 @@ def cpu_boxes_in_use(jobs):
         ghosts = ghosts_render if k == "cpu_render" else ghosts_cpu
         if ghosts and waiting_on_rented_cpu(o.get("message")):
             continue
-        w = cpu_job_weight(o.get("step"))
+        if o.get("step") == "lip_gpu":
+            w = lip_boxes_from_message(o.get("message"))
+        else:
+            w = cpu_job_weight(o.get("step"))
         if k == "cpu_render" or o.get("step") == "render":
             render += w
         else:
