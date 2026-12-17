@@ -1950,15 +1950,15 @@ class Runner:
                       message="ready for review: open the editor, check the clips, then press Render")
             return None
         if "wait_decisions" in text:
-            self._cover_cpu_decisions(show, ep)
+            self._cover_cpu_decisions(j, show, ep)
         if j.get("status") == "needs_input":
             self._set(j, status="running")
             self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
         if "wait_facemap" in text:
             return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
 
-    def _cover_cpu_decisions(self, show, ep):
-        """The CPU is waiting for spec.py. Cover leftover Case A / unmatched rows and PUT that file."""
+    def _cover_cpu_decisions(self, j, show, ep):
+        """The CPU is waiting for spec.py. Same as local AUTO_GATES: Claude matching first, then leftover cover."""
         from .pipeline import decisions as dec
         work = Path(ep["work_dir"])
         try:
@@ -1968,15 +1968,17 @@ class Runner:
         if not (work / "prep.json").is_file():
             return
         try:
-            if dec.missing(work) is None:
-                dec.cover_flagged(work)
-            elif dec.missing(work):
+            miss = dec.missing(work)
+            if miss:
+                self._auto_ai(j, work)
+            miss = dec.missing(work)
+            if miss:
                 dec.cover_flagged(work)
             self._write_spec(work)
             spec = work / "spec.py"
             if spec.is_file():
                 storage.put_file(spec, storage.work_key(show, ep, "spec.py"))
-            for rel in ("decisions.json", "prep.json"):
+            for rel in ("decisions.json", "prep.json", "ai_auto.json"):
                 p = work / rel
                 if p.is_file():
                     storage.put_file(p, storage.work_key(show, ep, rel))
