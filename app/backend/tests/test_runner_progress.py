@@ -751,6 +751,39 @@ def test_kick_sends_render_even_if_failed_whisper_has_watch_ids(tmp_path, monkey
     assert started == ["render"]
 
 
+def test_kick_sends_render_when_tail_starts_at_clean_master(tmp_path, monkeypatch):
+    """Retry from render when the clean master is already in R2. The pack is
+    clean_master → transitions, so covered has no 'render' and used to skip the episode."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.one_cpu_on", lambda: True)
+    monkeypatch.setattr("dubstudio.episode_cpu.wants", lambda episode_id: True)
+    monkeypatch.setattr("dubstudio.cloud.pack_limit", lambda kind: 8)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="GS", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=3, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="ingest", ord=1, status="done",
+              needs=[], resource="cpu", params={})
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=2, status="failed",
+              needs=[], resource="cpu", params={})
+    jid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=20, status="waiting",
+                    needs=[], resource="cpu", params={})
+    db.insert("jobs", episode_id=eid, run=1, step="transitions", ord=21, status="waiting",
+              needs=[], resource="cpu", params={})
+    monkeypatch.setattr("dubstudio.episode_cpu.commands",
+                        lambda runner, j: ([("clean_master", ["x"]), ("transitions", ["y"])],
+                                           ["clean_master", "transitions"],
+                                           ["clean_master", "transitions"]))
+    r = Runner(db)
+    started = []
+    r._start_episode_cpu = lambda *a, **k: started.append(a[0]["step"])
+    r._kick_one_cpu()
+    th = r._job_threads.get(jid)
+    if th is not None:
+        th.join(2)
+    assert started == ["render"]
+
+
 def test_skipped_story_beat_still_allows_analyze_rematch(tmp_path, monkeypatch):
     """Rerun-from analyze marks story_beat skipped. That must not empty the match visit."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
