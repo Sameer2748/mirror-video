@@ -2010,6 +2010,9 @@ class Runner:
             return True
         anchor, watch = self._one_cpu_watch(j["episode_id"])
         if watch:
+            # Face map is the GPU visit. The CPU only waits for its file (wait_facemap).
+            if j["step"] == "facemap":
+                return False
             return j["step"] in (watch.get("covered") or [])
         by = self._jobs_by_step(j)
         self._skip_en_subs_job(by)
@@ -2408,7 +2411,7 @@ class Runner:
         fm = by.get("facemap")
         if all((work / n).is_file() for n in need):
             if fm and fm["status"] == "waiting":
-                self._set(fm, message="face map files are here; sending them to a GPU")
+                self._start_waiting_facemap(fm)
             return None
         waited = time.time() - status_at if status_at else 0
         restarts = int((j.get("params") or {}).get("facemap_restarts") or 0)
@@ -2418,6 +2421,28 @@ class Runner:
         if fm and fm["status"] == "waiting":
             self._set(fm, message="face map is waiting for the lip files from this CPU")
         return None
+
+    def _start_waiting_facemap(self, fm):
+        """The CPU is blocked on wait_facemap. Actually send the GPU job; rewriting the
+        message used to leave 8 idle GPUs while BOD 91 sat on STEP wait_facemap."""
+        packing = cloud.packing_now(self.db.q(
+            "SELECT episode_id, status, step, message FROM jobs WHERE status='running'"))
+        if packing.get("gpu", 0) >= cloud.pack_limit("gpu"):
+            self._set(fm, message="face map files are here; waiting for a GPU pack slot")
+            return
+        cap = cloud.gpu_send_cap(getattr(cfg, "gpu_slots", 1))
+        gpu_busy = self.db.one(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status='running' AND resource='gpu'")
+        if int((gpu_busy or {}).get("n") or 0) >= cap:
+            self._set(fm, message="face map files are here; waiting for a free GPU")
+            return
+        self._set(fm, status="running", started=now(), progress=0,
+                  message="sending the face map to a GPU")
+        th = threading.Thread(target=self._run_job, args=(fm["id"],), daemon=True,
+                              name=f"job-{fm['id']}")
+        with self.lock:
+            self._job_threads[fm["id"]] = th
+        th.start()
 
     def _redo_cpu_for_facemap(self, j, watch):
         """The CPU is waiting for a face map it never handed the files for. Cancel it and run again."""
