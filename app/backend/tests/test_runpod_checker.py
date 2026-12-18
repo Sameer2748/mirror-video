@@ -62,3 +62,29 @@ def test_a_closed_visit_with_a_live_runpod_job_is_cancelled(tmp_path, monkeypatc
     assert cancelled == ["old"]
     r.check_runpod()
     assert cancelled == ["old"]           # checked once, not cancelled again every pass
+
+
+def test_a_cpu_held_for_review_is_released_and_not_sent_again(tmp_path, monkeypatch):
+    from dubstudio import runner as runner_mod
+    d, r, ep, ids, cancelled = _setup(tmp_path, monkeypatch, {"rp1": "IN_PROGRESS"})
+    for step in ("rows.json", "manifest_groups.json"):
+        (tmp_path / step).write_text("{}")
+    review = d.insert("jobs", episode_id=ep, run=1, step="review", ord=9, status="needs_input", needs=[],
+                      params={}, message="17 rows have no matching footage: fill it in the editor, then press Render")
+    render = d.insert("jobs", episode_id=ep, run=1, step="render", ord=10, status="waiting", needs=["review"], params={})
+    watch = {"ids": ["rp1"], "visit_name": "episode_cpu", "kind": "cpu",
+             "order": ["sheet", "groups", "wait_review", "render"], "covered": ["sheet", "groups", "render"]}
+    d.update("jobs", ids["sheet"], status="needs_input", params={"cmd": ["x"], "cloud_watch": watch})
+    vl.open_visit(d, ep, 1, ids["sheet"], watch["covered"])
+    vl.posted(d, ep, "rp1")
+    monkeypatch.setattr(runner_mod.storage, "work_key", lambda show, ep, rel: rel)
+    monkeypatch.setattr(runner_mod.storage, "download", lambda key, dest: __import__("pathlib").Path(dest).write_text("STEP wait_review"))
+    assert r.release_person_waits() == []            # held only a moment: the gate may still auto-render
+    for k in r._suspects:
+        r._suspects[k] -= 3600
+    out = r.release_person_waits()
+    assert out and "released" in out[0] and cancelled == ["rp1"]
+    st = {row["step"]: row["status"] for row in d.q("SELECT step, status FROM jobs WHERE episode_id=?", (ep,))}
+    assert st["sheet"] == "done" and st["groups"] == "done" and st["review"] == "needs_input" and st["render"] == "waiting"
+    assert d.one("SELECT state FROM cpu_visits WHERE episode_id=?", (ep,))["state"] == "released"
+    assert r._person_gate_open(d.q("SELECT * FROM jobs WHERE episode_id=?", (ep,)))

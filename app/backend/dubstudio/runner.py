@@ -207,11 +207,12 @@ class Runner:
 
     def _checker_loop(self):
         while not self.stop.is_set():
-            try:
-                for line in self.check_runpod():
-                    print(f"runpod checker: {line}", flush=True)
-            except Exception:
-                traceback.print_exc()
+            for check in (self.check_runpod, self.release_person_waits):
+                try:
+                    for line in check():
+                        print(f"runpod checker: {line}", flush=True)
+                except Exception:
+                    traceback.print_exc()
             self.stop.wait(self.CHECK_EVERY_S)
 
     def _runpod_state(self, rid):
@@ -220,12 +221,91 @@ class Runner:
         except Exception:
             return "GONE"
 
-    def _suspect(self, key):
+    def _suspect(self, key, for_s=None):
         """True once a problem has been seen for SUSPECT_FOR_S. Collecting a finished visit drops the
         row's RunPod link a moment before the record closes; that gap is not a lost visit."""
         seen = self.__dict__.setdefault("_suspects", {})
         first = seen.setdefault(key, now())
-        return now() - first >= self.SUSPECT_FOR_S
+        return now() - first >= (self.SUSPECT_FOR_S if for_s is None else for_s)
+
+    # A CPU waiting here for a person is released once the gate row has held it this long.
+    PERSON_GATES = (("wait_review", "review"), ("wait_story_beat", "story_beat"), ("wait_decisions", "decisions"))
+    RELEASE_AFTER_S = 120
+
+    @staticmethod
+    def _person_gate_open(rows):
+        """A review, story-beat or decisions row is waiting for a person."""
+        return any(r.get("step") in ("review", "story_beat", "decisions") and r.get("status") == "needs_input"
+                   for r in rows or [])
+
+    def release_person_waits(self):
+        """Free the CPU of an episode held for a person. Steps before the wait stay; Render (or the
+        story-beat / decisions answer) starts a new visit from the first waiting step. -> lines."""
+        from . import episode_cpu
+        out, seen_now = [], set()
+        for a in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input') AND params LIKE ?",
+                           ('%"visit_name": "episode_cpu"%',)):
+            watch = ((a.get("params") or {}) or {}).get("cloud_watch") or {}
+            ids = watch.get("ids") or []
+            if not ids:
+                continue
+            eid = a["episode_id"]
+            rows = {r["step"]: r for r in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (eid, a["run"]))}
+            gate = next(((w, rows[s]) for w, s in self.PERSON_GATES
+                         if rows.get(s) and rows[s]["status"] == "needs_input"), None)
+            if not gate:
+                continue
+            show, ep, _ = self.episode_context(eid)
+            try:
+                dest = Path("/tmp") / f"one_cpu_{eid}.txt"
+                storage.download(storage.work_key(show, ep, "one_cpu_status.txt"), dest)
+                text = dest.read_text(encoding="utf-8").strip()
+            except Exception:
+                continue
+            if text != "STEP " + gate[0]:
+                continue
+            key = ("release", eid, ids[0])
+            seen_now.add(key)
+            if not self._suspect(key, self.RELEASE_AFTER_S):
+                continue
+            self._release_cpu_for_person(a, watch, rows, text, show, ep)
+            out.append(f"episode {eid}: CPU released while {gate[1]} waits for a person")
+        sus = self.__dict__.get("_suspects", {})
+        for key in [k for k in sus if isinstance(k, tuple) and k[:1] == ("release",)]:
+            if key not in seen_now:
+                sus.pop(key, None)
+        return out
+
+    def _release_cpu_for_person(self, anchor, watch, rows, text, show, ep):
+        from . import episode_cpu
+        ids = list(watch.get("ids") or [])
+        finished = episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], text)
+        try:
+            self._pull_work_sync(show, ep)
+        except Exception:
+            pass
+        for jid in ids:
+            try:
+                cloud.cancel(jid, kind=watch.get("kind") or "cpu")
+            except Exception:
+                pass
+        prm = dict(anchor.get("params") or {})
+        prm.pop("cloud_watch", None)
+        self.db.update("jobs", anchor["id"], params=prm)
+        for name in watch.get("covered") or []:
+            sj = rows.get(name)
+            if not sj or sj["status"] in DONE or sj["status"] == "failed":
+                continue
+            fresh = dict(sj, params=prm) if sj["id"] == anchor["id"] else sj
+            if name in finished and self._done_if_stored(fresh, show, ep, check_out=True):
+                continue
+            if fresh["status"] in ("running", "needs_input"):
+                self._set(fresh, status="waiting", progress=0, finished=None,
+                          message="waiting for a person; a CPU is sent again after that")
+        if anchor["step"] not in (watch.get("covered") or []) and anchor["status"] in ("running", "needs_input"):
+            self._set(anchor, status="done", progress=1, finished=now(), message="done on this episode's CPU")
+        self._visit("close", anchor["episode_id"], "released", error="released while a person reviews",
+                    runpod_ids=ids)
 
     def check_runpod(self):
         """Make RunPod and the visit records agree. -> one line per thing fixed."""
@@ -1750,6 +1830,9 @@ class Runner:
             if any(row["status"] == "running" for row in jobs):
                 continue
             if self._pack_failed(jobs):
+                continue
+            # A released CPU is not sent again while a person still has to act; it would only wait again.
+            if self._person_gate_open(jobs):
                 continue
             if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids")
                    for row in jobs if row["status"] in ("running", "needs_input")):
