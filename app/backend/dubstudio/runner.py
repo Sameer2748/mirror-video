@@ -924,7 +924,7 @@ class Runner:
                     f"GROUP BY j.episode_id", ids):
                 agg_by[r["episode_id"]] = r
             for j in d.q(
-                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.resource, j.needs, j.ord FROM jobs j "
+                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.resource, j.needs, j.ord, j.params FROM jobs j "
                     f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
                     f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
                     f"WHERE j.status IN ('running','needs_input','failed','waiting','blocked') "
@@ -940,17 +940,9 @@ class Runner:
             steps = int(agg.get("steps") or 0)
             done = int(agg.get("steps_done") or 0)
             msg = live["message"] or ""
-            # A posted visit stays Working even if the episode row was parked back to queued.
-            on_cpu = any(_cloud.job_on_a_machine(j) for j in jobs)
-            working = False
-            if on_cpu:
-                working = True
-            elif r["status"] == "processing" and not self._person_gate_kind(jobs):
-                if self._farm_in_flight(jobs):
-                    working = True
-                else:
-                    nxt = self._next_startable(jobs)
-                    working = bool(nxt and _cloud.farm_lane(nxt.get("step"), nxt.get("resource")))
+            # Working is only an episode a CPU is executing. Posted-but-queued stays in the line.
+            on_cpu = any(_cloud.executing_on_cpu(j) for j in jobs)
+            working = on_cpu
             out.append({**r, "working": working, "step": live["step"],
                         "step_label": live["label"], "step_message": msg[:400] if msg else live["message"],
                         "display_status": display_status(r["status"], jobs),
@@ -961,7 +953,7 @@ class Runner:
         from . import spend_gate
         st = spend_gate.status()
         return {"max_active": self.max_active(), "working": [e for e in out if e["working"]],
-                "waiting": [e for e in out if e["status"] == "queued" and not e["working"]],
+                "waiting": [e for e in out if not e["working"] and e["status"] in ("queued", "processing")],
                 "paused": bool(st.get("paused")), "processing_off": bool(st.get("processing_off")),
                 "pause_message": st.get("message") if st.get("paused") else None}
 
@@ -2576,6 +2568,10 @@ class Runner:
                 return
             stalled = (cloud.stall_watch_if_queued(watch, snap, j.get("started"), kind=kind)
                        or cloud.stall_watch_if_silent(watch, snap, j.get("started")))
+            if snap.get("on_machine"):
+                watch["runpod_state"] = "IN_PROGRESS"
+            elif snap.get("waiting"):
+                watch["runpod_state"] = "IN_QUEUE"
             self._save_cloud_watch(j, watch)
             if not stalled:
                 # The one-CPU job posts its own step (STEP lip_gpu, STEP wait_facemap).
