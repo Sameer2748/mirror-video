@@ -144,3 +144,15 @@ def test_heal_names_the_subs_master_even_with_no_local_output_folder(tmp_path):
     c = json.loads((W / "config.json").read_text())
     assert c["clean_final"].endswith("BTRDEMOTION_EP57_DE_final_clean.mp4")
     assert any(p.endswith("BTRDEMOTION_EP57_DE_final_de_subs.mp4") for p in c["subs_outputs"])
+
+
+def test_a_one_cpu_review_wait_is_ready_for_review_not_check_matching():
+    from dubstudio.visits import display_status
+    wait = [{"step": "mksrt_dub", "status": "needs_input",
+             "message": "ready for review: open the editor, check the clips, then press Render"},
+            {"step": "render", "status": "waiting", "message": ""}]
+    assert display_status("needs_input", wait) == "review"
+    matching = [{"step": "decisions", "status": "needs_input", "message": "3 rows to decide"}]
+    assert display_status("needs_input", matching) == "needs_input"
+    story = [{"step": "story_beat", "status": "needs_input", "message": "Story is not matching this source video"}]
+    assert display_status("needs_input", story) == "needs_input"

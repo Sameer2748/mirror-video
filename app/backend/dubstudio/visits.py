@@ -64,6 +64,15 @@ def job_on_cpu(job):
     return True
 
 
+REVIEW_WAITS = ("ready for review", "STEP wait_review", "black gap", "rows have no matching footage")
+
+
+def _review_wait(j):
+    """A one-CPU review wait sits on the CPU's row, not on `review`. It is not a matching question."""
+    msg = (j.get("message") or "").strip()
+    return j.get("step") == "review" or any(w in msg for w in REVIEW_WAITS)
+
+
 def display_status(ep_status, jobs):
     """Outer list chip: Processing only on a CPU; Waiting if queued for a box; Failed if a visit died."""
     jobs = list(jobs or [])
@@ -76,8 +85,8 @@ def display_status(ep_status, jobs):
     if any(j.get("status") == "failed" for j in jobs):
         return "failed"
     if any(j.get("status") == "needs_input" for j in jobs):
-        waiting = [j["step"] for j in jobs if j.get("status") == "needs_input"]
-        return "review" if waiting == ["review"] else "needs_input"
+        held = [j for j in jobs if j.get("status") == "needs_input"]
+        return "review" if all(_review_wait(j) for j in held) else "needs_input"
     if ep_status == "processing" and any(j.get("status") == "waiting" for j in jobs):
         return "waiting"
     return ep_status
