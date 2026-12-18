@@ -80,3 +80,16 @@ def test_a_skipped_step_passes_on_what_it_was_waiting_for():
     deps = r._deps_through_skipped({"episode_id": 9, "run": 1, "needs": ["bookends"]})
     assert [d["step"] for d in deps] == ["verify"]
     assert r._deps_through_skipped({"episode_id": 9, "run": 1, "needs": []}) == []
+
+
+def test_render_keeps_the_watch_of_the_cpu_waiting_in_review():
+    """Render rewrote every row's params and the waiting CPU was forgotten, so a second CPU started."""
+    from dubstudio.runner import Runner
+    row = {"params": {"cmd": ["old"], "ctx": {"W": "/w"},
+                      "cloud_watch": {"ids": ["f980"], "visit_name": "episode_cpu"}, "facemap_restarts": 1}}
+    fresh = {"cmd": ["new"], "fn": None, "label": "x", "duration": 1, "ai": False, "ctx": {"W": "/w2"}}
+    out = Runner._keep_runtime_params(row, fresh)
+    assert out["cmd"] == ["new"] and out["ctx"] == {"W": "/w2"}
+    assert out["cloud_watch"]["ids"] == ["f980"]
+    assert out["facemap_restarts"] == 1
+    assert Runner._keep_runtime_params({"params": None}, fresh) == fresh
