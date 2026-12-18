@@ -1,5 +1,6 @@
 """A row the website stops following must not leave its RunPod job running."""
 import threading
+from pathlib import Path
 
 
 class _DB:
@@ -57,12 +58,12 @@ def test_a_pack_error_fails_that_step_and_does_not_raise(monkeypatch):
     r._set = _set
 
     def boom(*a, **k):
-        raise RuntimeError("retry needs X_sentences.srt from the previous step and it is not in R2")
+        raise RuntimeError("tar build failed: disk full")
     r._start_episode_cpu = boom
     r._pack_one_cpu(dict(row), [("mksrt_dub", ["x"])], ["mksrt_dub"], ["mksrt_dub"])
     r._job_threads[5].join(5)
     assert db.rows[5]["status"] == "failed"
-    assert db.rows[5]["message"].startswith("could not send to a CPU: retry needs X_sentences.srt")
+    assert db.rows[5]["message"].startswith("could not send to a CPU: tar build failed")
     assert 1793 not in r._one_cpu_packing
     assert r._pack_failed(list(db.rows.values()))
     assert not r._pack_failed([{"status": "failed", "message": "FAIL qc"}])
@@ -186,3 +187,71 @@ def test_a_step_is_done_only_when_its_files_are_stored(tmp_path, monkeypatch):
     assert r._done_if_stored(groups, {}, ep)
     # Visits from before the /out upload are not held on /out files.
     assert r._step_missing_files({"step": "translate", "params": {"cmd": ["--out", str(O / "x.srt")]}}, {}, ep) == []
+
+
+def test_failure_summaries_are_the_real_reason():
+    from dubstudio.runner import Runner
+    s = Runner._error_summary
+    assert s("FAIL check\nexit 1\nOK clean\nFINAL CHECK FAILED:\n  missing /out/B_EP57_DE_final_de_subs.mp4\n") \
+        == "missing /out/B_EP57_DE_final_de_subs.mp4"
+    assert s("FAIL sheet\nexit 1\nTraceback (most recent call last):\n  File x\nFileNotFoundError: [Errno 2] "
+             "No such file or directory: '/work/prep.json'") .startswith("FileNotFoundError")
+    assert "DUB#0" in s("FAIL sheet\nexit 1\ndecisions incomplete or inconsistent:\n  DUB#0 is unmatched\n")
+    assert s("FAIL qc\nexit 1\nQC 3 Story sync: FAIL (12 findings)") == "QC 3 Story sync: FAIL (12 findings)"
+    assert Runner._lost_input("No such file or directory: '/work/prep.json'") == "prep.json"
+    assert Runner._lost_input("No such file or directory: '/work/input/dub.mp3'") is None
+    assert Runner._lost_input("retry needs manifest.json from the previous step and it is not in R2. Do") == "manifest.json"
+
+
+def test_only_the_step_that_broke_fails_and_the_cpu_is_freed(tmp_path, monkeypatch):
+    from dubstudio import runner as runner_mod
+    rows = [{"id": 1, "episode_id": 9, "run": 1, "step": "sheet", "status": "running", "started": 1.0,
+             "log_path": str(tmp_path / "a.log"), "params": {"cloud_watch": {"ids": ["rp1"]}}},
+            {"id": 2, "episode_id": 9, "run": 1, "step": "translate", "status": "running", "log_path": "", "params": {}},
+            {"id": 3, "episode_id": 9, "run": 1, "step": "check", "status": "waiting",
+             "log_path": str(tmp_path / "c.log"), "params": {}}]
+    db = _DB(rows)
+    r = _runner(db)
+    r.episode_context = lambda eid: ({"code": "B"}, {"id": eid, "work_dir": str(tmp_path), "output_dir": str(tmp_path)}, {})
+    r._jobs_by_step = lambda j: {x["step"]: dict(db.rows[x["id"]]) for x in rows}
+    r._set = lambda j, **k: db.rows[j["id"]].update(k)
+    r._visit = lambda *a, **k: None
+    released = []
+    r._release_runpod = lambda j, keep=(): released.append(j["id"])
+    r._object_mtime = lambda key: 100.0
+    files = {"one_cpu_status.txt": "FAIL check",
+             "one_cpu_error.txt": "FAIL check\nexit 1\nFINAL CHECK FAILED:\n  missing /out/X_final_de_subs.mp4"}
+    monkeypatch.setattr(runner_mod.storage, "work_key", lambda show, ep, rel: rel)
+    monkeypatch.setattr(runner_mod.storage, "download", lambda key, dest: Path(dest).write_text(files[key]))
+    watch = {"ids": ["rp1"], "order": ["sheet", "translate", "check"], "covered": ["sheet", "translate", "check"]}
+    r._fail_one_cpu_step(dict(rows[0]), watch, "RuntimeError: episode_cpu failed")
+    assert db.rows[3]["status"] == "failed" and "missing /out/X_final_de_subs.mp4" in db.rows[3]["message"]
+    assert db.rows[1]["status"] == "done" and db.rows[2]["status"] == "done"
+    assert released == [1]
+    assert "FINAL CHECK FAILED" in (tmp_path / "c.log").read_text()
+
+
+def test_the_chain_driver_still_compiles():
+    from dubstudio import cloud
+    compile(cloud.CHAIN_DRIVER, "_cloud_chain.py", "exec")
+    assert "def fail_visit" in cloud.CHAIN_DRIVER and "error_put" in cloud.CHAIN_DRIVER
+
+
+def test_a_lost_earlier_file_restarts_the_episode_once():
+    row = {"id": 5, "episode_id": 1793, "run": 2, "step": "words_src", "status": "waiting", "params": {}}
+    db = _DB([row])
+    r = _runner(db)
+    r._set = lambda j, **k: db.rows[j["id"]].update(k)
+    r._release_runpod = lambda j, keep=(): 0
+    notes = {}
+    db.one = lambda sql, args=(): {"note": notes.get("note")} if "episodes" in sql else dict(db.rows.get(args[0], {}) or {})
+    orig = db.update
+    def upd(table, rid, **kw):
+        if table == "episodes":
+            notes.update(kw)
+        return orig(table, rid, **kw)
+    db.update = upd
+    assert r._restart_from_scratch(1793, "prep.json was not in storage")
+    assert notes["status"] == "queued" and notes["resume"] is None and notes["note"].startswith(r.SCRATCH_NOTE)
+    assert db.rows[5]["status"] == "cancelled"
+    assert not r._restart_from_scratch(1793, "prep.json was not in storage")

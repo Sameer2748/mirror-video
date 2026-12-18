@@ -3798,6 +3798,42 @@ def pull_saved_work():
 remember_files()
 pull_place()
 pull_saved_work()
+def run_step(cmd, limit):
+    """Run one step, print its output as it comes, keep the last lines for the failure report."""
+    import collections, threading
+    tail = collections.deque(maxlen=80)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+
+    def pump():
+        for line in p.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            tail.append(line.rstrip("\\n"))
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    try:
+        rc = p.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        t.join(5)
+        return None, list(tail)
+    t.join(5)
+    return rc, list(tail)
+
+def fail_visit(name, why, tail, rc=1):
+    """The website shows this step, and these lines, as the failure. Only this step failed."""
+    post_status("FAIL " + name)
+    url = jobs.get("error_put")
+    if url:
+        try:
+            body = "FAIL %s\\n%s\\n%s" % (name, why, "\\n".join(tail[-80:]))
+            req = urllib.request.Request(url, data=body.encode("utf-8", "replace"), method="PUT")
+            urllib.request.urlopen(req, timeout=30).read()
+        except Exception as e:
+            print("error report: %s" % e, flush=True)
+    push_work()
+    sys.exit(rc or 1)
+
 for item in jobs["steps"]:
     name, cmd = item["name"], prefer_staged(item["cmd"])
     print(f"=== {name} ===", flush=True)
@@ -3805,27 +3841,24 @@ for item in jobs["steps"]:
     pull_missing(cmd)
     resumes = 0
     while True:
-        try:
-            p = subprocess.run(cmd, timeout=step_limit(name))
-        except subprocess.TimeoutExpired:
+        rc, tail = run_step(cmd, step_limit(name))
+        if rc is None:
             print(f"{name}: still running after {step_limit(name)} s — stopping this visit", flush=True)
-            sys.exit(1)
-        if p.returncode == 3:
+            fail_visit(name, f"still running after {step_limit(name)} s", tail)
+        if rc == 3:
             resumes += 1
             if resumes > 2:
                 print(f"{name}: not finished after {resumes} resumes — stopping this visit", flush=True)
-                sys.exit(1)
+                fail_visit(name, f"not finished after {resumes} resumes", tail)
             print(f"(resuming {name} {resumes})", flush=True)
             continue
-        if p.returncode != 0:
+        if rc != 0:
             # verify exits 1 when one picture does not match. The videos are already on this machine;
             # stopping here throws the render away and the next step never sees the clean master.
             if name in ("verify", "scene_sheet"):
-                print(f"({name} exit {p.returncode}: noted, the visit continues)", flush=True)
+                print(f"({name} exit {rc}: noted, the visit continues)", flush=True)
                 break
-            post_status("FAIL " + name)
-            push_work()
-            sys.exit(p.returncode)
+            fail_visit(name, f"exit {rc}", tail, rc)
         break
     push_work()
 print("CHAIN OK", flush=True)
@@ -4037,6 +4070,8 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
         try:
             payload["status_put"] = storage.presign(
                 storage.work_key(show, ep, "one_cpu_status.txt"), SIGN_S, method="PUT")
+            payload["error_put"] = storage.presign(
+                storage.work_key(show, ep, "one_cpu_error.txt"), SIGN_S, method="PUT")
             payload["work_sync_put"] = storage.presign(
                 storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S, method="PUT")
             loose_work, loose_out = _loose_output_puts(show, ep)

@@ -1703,6 +1703,9 @@ class Runner:
                 if fresh and fresh["status"] in ("running", "waiting"):
                     self._set(fresh, status="failed", finished=now(),
                               message=f"could not send to a CPU: {ex}"[:400])
+                lost = self._lost_input(str(ex))
+                if lost:
+                    self._restart_from_scratch(eid, f"{lost} was not in storage")
             finally:
                 self._one_cpu_packing.discard(eid)
         th = threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}")
@@ -2476,18 +2479,111 @@ class Runner:
         if not text.startswith(("STEP ", "FAIL ")):
             text = ""
         name = text.split(" ", 1)[1].strip() if text else ""
+        report = self._cpu_error_report(show, ep, j)
+        if report.startswith("FAIL ") and not name:
+            name = report.splitlines()[0][5:].strip()
+        detail = self._error_summary(report) or (self._step_fail_line(j, name) if name else str(reason)[:300])
         by = self._jobs_by_step(j)
+        failed_row = by.get(name) if name else None
         if name:
-            for done_name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], "FAIL " + name):
+            finished = episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], "FAIL " + name)
+            for done_name in finished:
                 sj = by.get(done_name)
                 if sj and sj["id"] != j["id"] and sj["status"] not in DONE:
                     self._set(sj, status="done", progress=1, finished=now(), message="done on this episode's CPU")
-            sj = by.get(name)
-            if sj and sj["id"] != j["id"] and sj["status"] != "failed":
-                self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
-        self._set(j, status="failed", finished=now(), message=("FAIL " + name) if name else str(reason)[:180])
-        self._visit("close", j["episode_id"], "failed", error=reason or text, step=name or None,
-                        runpod_ids=(watch or {}).get("ids") or None)
+            if failed_row and failed_row["id"] != j["id"]:
+                self._set(failed_row, status="failed", finished=now(), message=f"{name}: {detail}"[:300])
+                self._log_report(failed_row, report)
+                # The row that started the visit is not the step that broke.
+                if j.get("step") in finished or j.get("step") in (watch.get("covered") or [])[:1]:
+                    self._set(j, status="done", progress=1, finished=now(), message="done on this episode's CPU")
+                else:
+                    self._set(j, status="failed", finished=now(), message=f"FAIL {name}: {detail}"[:300])
+            else:
+                self._set(j, status="failed", finished=now(), message=f"{name}: {detail}"[:300])
+        else:
+            self._set(j, status="failed", finished=now(), message=detail[:300])
+        self._log_report(j, report)
+        self._visit("close", j["episode_id"], "failed", error=report or reason or text, step=name or None,
+                    runpod_ids=(watch or {}).get("ids") or None)
+        fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+        if fresh:
+            self._release_runpod(fresh)
+        lost = self._lost_input(report)
+        if lost:
+            self._restart_from_scratch(j["episode_id"], f"{lost} was not in storage")
+
+    SCRATCH_NOTE = "restarted from scratch: "
+
+    def _cpu_error_report(self, show, ep, j):
+        """The failing step's last output lines, uploaded by the CPU. Empty if older than this visit."""
+        key = storage.work_key(show, ep, "one_cpu_error.txt")
+        try:
+            at = self._object_mtime(key)
+            if not at or (j.get("started") and at + 15 < float(j["started"])):
+                return ""
+            dest = Path("/tmp") / f"one_cpu_error_{ep['id']}.txt"
+            storage.download(key, dest)
+            return dest.read_text(encoding="utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _error_summary(report):
+        """One line a person can act on: the final-check problem, the QC fail, or the traceback's last line."""
+        lines = [ln.rstrip() for ln in (report or "").splitlines()[1:] if ln.strip()]
+        if not lines:
+            return ""
+        picks = []
+        if any("FINAL CHECK FAILED" in ln for ln in lines):
+            i = max(k for k, ln in enumerate(lines) if "FINAL CHECK FAILED" in ln)
+            picks = [ln.strip() for ln in lines[i + 1:i + 4] if ln.startswith(" ")]
+        if not picks:
+            picks = [ln.strip() for ln in lines if ln.startswith("QC ") and "FAIL" in ln][:3]
+        if not picks:
+            errs = [ln.strip() for ln in lines if re.match(r"^\s*[A-Za-z_.]*(Error|Exception)\b", ln)]
+            picks = errs[-1:]
+        if not picks and any("decisions incomplete" in ln for ln in lines):
+            i = next(k for k, ln in enumerate(lines) if "decisions incomplete" in ln)
+            picks = [lines[i].strip()] + [ln.strip() for ln in lines[i + 1:i + 3]]
+        if not picks:
+            picks = [lines[-1].strip()]
+        return "; ".join(picks)[:300]
+
+    @staticmethod
+    def _lost_input(report):
+        """A file an earlier step made that the failing step could not find: the run needs a fresh start."""
+        m = re.search(r"No such file or directory: '/work/([^']+\.(?:json|srt|py))'", report or "")
+        if m and not m.group(1).startswith(("_", "input/")):
+            return m.group(1)
+        m = re.search(r"retry needs (\S+) from the previous step and it is not in R2", report or "")
+        return m.group(1) if m else None
+
+    def _log_report(self, row, report):
+        path = (row or {}).get("log_path")
+        if not (path and report):
+            return
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n--- the CPU's own output for the failed step ---\n" + report + "\n")
+        except OSError:
+            pass
+
+    def _restart_from_scratch(self, eid, why):
+        """A required earlier file is gone from storage: start the episode again, once."""
+        ep = self.db.one("SELECT note FROM episodes WHERE id=?", (eid,)) or {}
+        if (ep.get("note") or "").startswith(self.SCRATCH_NOTE):
+            return False
+        for row in self.db.q(
+                "SELECT * FROM jobs WHERE episode_id=? AND status IN ('waiting','running','needs_input','blocked')", (eid,)):
+            self._set(row, status="cancelled", finished=now(), message="cancelled for a new run")
+            self._release_runpod(row)
+        self.db.update("episodes", eid, status="queued", queued=now(), resume=None,
+                       note=(self.SCRATCH_NOTE + why)[:200], updated=now())
+        bus.publish("episode_status", eid, status="queued")
+        print(f"episode {eid}: {self.SCRATCH_NOTE}{why}", flush=True)
+        return True
 
     def _object_mtime(self, key):
         try:
