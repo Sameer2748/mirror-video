@@ -3029,3 +3029,12 @@ def test_whisper_writes_the_sentences_srt_that_words_reads_first(monkeypatch):
     # A retry of words alone still needs the earlier upload.
     assert cloud.resolve_chain_media(
         {"code": "X"}, {"number": 8}, "ROTBFRUS_EP8_EN_sentences.srt", ["words_src"])[0] == "missing"
+
+
+def test_proxy_writes_the_editor_dub_preview_on_the_work_disk(monkeypatch):
+    """The second proxy ffmpeg writes dub_preview.m4a. Its output must map to /work, or ffmpeg fails."""
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", lambda key: None)
+    assert cloud.resolve_chain_media(
+        {"code": "BODDEUS"}, {"number": 80}, "dub_preview.m4a", ["mksrt_dub", "mksrt_src", "proxy"])[0] == "work"
