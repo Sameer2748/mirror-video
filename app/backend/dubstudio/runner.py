@@ -2790,6 +2790,9 @@ class Runner:
                 "SELECT * FROM jobs WHERE episode_id=? AND status IN ('waiting','running','needs_input','blocked')", (eid,)):
             self._set(row, status="cancelled", finished=now(), message="cancelled for a new run")
             self._release_runpod(row)
+        # The old run's failure is not the episode's state any more; say what happens instead.
+        for row in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND status='failed'", (eid,)):
+            self._set(row, status="cancelled", message=f"starting again from scratch: {why}"[:300])
         self.db.update("episodes", eid, status="queued", queued=now(), resume=None,
                        note=(self.SCRATCH_NOTE + why)[:200], updated=now())
         bus.publish("episode_status", eid, status="queued")
