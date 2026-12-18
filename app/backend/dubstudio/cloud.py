@@ -494,6 +494,27 @@ def job_on_a_machine(job):
     return bool(_watch_ids(job))
 
 
+def executing_on_cpu(job):
+    """True only when a worker is actually running this episode.
+
+    Posted (`one CPU:`) and `waiting for a free machine` are still in the queue.
+    The processing list is this set, not a second list."""
+    if (job or {}).get("status") != "running":
+        return False
+    msg = (job or {}).get("message") or ""
+    if msg.startswith("FAIL") or msg.startswith("sending") or "waiting for a free machine" in msg.lower():
+        return False
+    if msg.startswith("STEP ") or "on this episode's CPU" in msg:
+        return True
+    params = (job or {}).get("params") or {}
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except (TypeError, ValueError):
+            params = {}
+    return ((params or {}).get("cloud_watch") or {}).get("runpod_state") == "IN_PROGRESS"
+
+
 def episodes_on_a_machine(jobs):
     return len({j.get("episode_id") for j in jobs or [] if job_on_a_machine(j)})
 

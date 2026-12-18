@@ -772,8 +772,13 @@ def test_queue_shows_a_cpu_visit_even_when_the_episode_row_is_queued(tmp_path, m
                    work_dir=str(tmp_path / "a"), output_dir=str(tmp_path / "oa"))
     db.insert("jobs", episode_id=on, run=1, step="scene_edit", ord=1, status="running",
               needs=[], resource="cpu",
-              message="one CPU: scene_edit, translate, before_render",
-              params={"cloud_watch": {"ids": ["cpu-44"], "visit_name": "episode_cpu"}})
+              message="STEP scene_edit",
+              params={"cloud_watch": {"ids": ["cpu-44"], "visit_name": "episode_cpu", "runpod_state": "IN_PROGRESS"}})
+    posted = db.insert("episodes", show_id=sid, number=55, status="processing", queued=1.5,
+                       work_dir=str(tmp_path / "c"), output_dir=str(tmp_path / "oc"))
+    db.insert("jobs", episode_id=posted, run=1, step="translate", ord=1, status="running",
+              needs=[], resource="cpu", message="one CPU: translate, render",
+              params={"cloud_watch": {"ids": ["cpu-55"], "runpod_state": "IN_QUEUE"}})
     idle = db.insert("episodes", show_id=sid, number=71, status="queued", queued=2,
                      work_dir=str(tmp_path / "b"), output_dir=str(tmp_path / "ob"))
     db.insert("jobs", episode_id=idle, run=1, step="mksrt_dub", ord=1, status="waiting",
@@ -782,8 +787,8 @@ def test_queue_shows_a_cpu_visit_even_when_the_episode_row_is_queued(tmp_path, m
     r._keep_awake = lambda on: None
     view = r.queue_view(db)
     assert [e["number"] for e in view["working"]] == [44]
-    assert view["working"][0]["step_message"].startswith("one CPU:")
-    assert [e["number"] for e in view["waiting"]] == [71]
+    assert view["working"][0]["step_message"].startswith("STEP ")
+    assert [e["number"] for e in view["waiting"]] == [55, 71]
 
 
 def test_retry_of_fail_line_starts_at_that_step_not_the_visit_head(tmp_path, monkeypatch):
@@ -834,8 +839,8 @@ def test_queue_view_loads_every_episode_jobs_in_two_queries(tmp_path, monkeypatc
 
     db.q, db.one = q, one
     view = r.queue_view(db)
-    assert {e["id"] for e in view["working"]} == set(ids)
-    assert view["waiting"] == []
+    assert {e["id"] for e in view["working"]} == set()
+    assert {e["id"] for e in view["waiting"]} == set(ids)
     assert len(job_sql) == 2
 
 
