@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS link_imports (
   src_url TEXT NOT NULL, audio_url TEXT NOT NULL, script_url TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'waiting', message TEXT, created REAL, started REAL, finished REAL);
 CREATE INDEX IF NOT EXISTS ix_link_imports_show ON link_imports(show_id, id);
+CREATE TABLE IF NOT EXISTS cpu_visits (
+  id INTEGER PRIMARY KEY, episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  run INTEGER, anchor_job INTEGER, runpod_id TEXT, state TEXT NOT NULL, step TEXT, covered TEXT,
+  error TEXT, started REAL, updated REAL, finished REAL);
+CREATE INDEX IF NOT EXISTS ix_cpu_visits_ep ON cpu_visits(episode_id, id);
+CREATE INDEX IF NOT EXISTS ix_cpu_visits_state ON cpu_visits(state);
 CREATE INDEX IF NOT EXISTS ix_batches_show ON batches(show_id);
 CREATE INDEX IF NOT EXISTS ix_jobs_ep ON jobs(episode_id, run);
 CREATE INDEX IF NOT EXISTS ix_jobs_status ON jobs(status);
@@ -124,6 +130,7 @@ ADDED_COLUMNS = (("shows", "owner_id", "INTEGER REFERENCES users(id)"),
                  ("episodes", "batch_id", "INTEGER REFERENCES batches(id)"))  # set when the episode was made in a bulk run
 
 JSON_COLS = {"profile", "probe", "needs", "params", "data", "body", "cues", "style", "outputs", "check_result", "clip", "frames",
+             "covered",
              "images", "result", "policy"}
 
 

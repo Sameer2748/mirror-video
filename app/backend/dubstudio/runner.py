@@ -7,7 +7,7 @@ from .db import now
 from .events import bus
 from .pipeline import steps as pipeline_steps, decisions as dec
 from .pipeline import story_beat as story_beat
-from . import cloud, deliver, envfile, scan, storage, timeline
+from . import cloud, deliver, envfile, scan, storage, timeline, visit_log
 
 DONE = {"done", "skipped"}
 ACTIVE = {"running"}
@@ -1151,6 +1151,8 @@ class Runner:
             sj = self.db.one("SELECT * FROM jobs WHERE id=?", (i,))
             if sj and sj.get("status") not in DONE:
                 self._set(sj, status="done", progress=1, finished=now(), message=msg)
+        if watch.get("visit_name") == "episode_cpu":
+            self._visit("close", j["episode_id"], "done", runpod_ids=watch.get("ids") or None)
         if watch:
             prm = dict(j.get("params") or {})
             prm.pop("cloud_watch", None)
@@ -1170,6 +1172,14 @@ class Runner:
             self._set(j, status="cancelled", finished=now(), message="cancelled")
             self._release_runpod(j)
 
+    def _visit(self, fn, *args, **kwargs):
+        """Write the episode's visit record. A record error is logged; it never stops the pipeline."""
+        try:
+            return getattr(visit_log, fn)(self.db, *args, **kwargs)
+        except Exception as ex:
+            print(f"visit record {fn}: {type(ex).__name__}: {ex}"[:300], flush=True)
+            return None
+
     def _release_runpod(self, j, keep=()):
         """Stop the RunPod jobs this row still holds. A cancelled or replaced row is never read again."""
         from . import cloud
@@ -1183,6 +1193,8 @@ class Runner:
                 cloud.cancel(jid, kind=kind)
             except Exception:
                 pass
+        self._visit("close", j["episode_id"], "cancelled", error="RunPod job cancelled by the website",
+                        runpod_ids=ids)
         prm = dict(j.get("params") or {})
         prm.pop("cloud_watch", None)
         self.db.update("jobs", j["id"], params=prm)
@@ -1679,12 +1691,14 @@ class Runner:
         if getattr(self, "_one_cpu_packing", None) is None:
             self._one_cpu_packing = set()
         self._one_cpu_packing.add(eid)
+        self._visit("open_visit", eid, head.get("run"), head["id"], covered)
 
         def go():
             try:
                 self._start_episode_cpu(head, named, covered, order)
             except Exception as ex:
                 print(f"one CPU: episode {eid} could not be sent: {ex}", flush=True)
+                self._visit("close", eid, "failed", error=f"could not send to a CPU: {ex}")
                 fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (head["id"],))
                 if fresh and fresh["status"] in ("running", "waiting"):
                     self._set(fresh, status="failed", finished=now(),
@@ -2258,6 +2272,7 @@ class Runner:
         fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
         watch = ((fresh.get("params") or {}) or {}).get("cloud_watch") or {}
         if not watch:
+            self._visit("close", j["episode_id"], "cancelled", error="pack stopped before it was posted")
             return
         watch["stall_s"] = 4 * 3600
         watch["visit_name"] = "episode_cpu"
@@ -2265,6 +2280,7 @@ class Runner:
         watch["order"] = order
         watch["anchor_step"] = j["step"]
         self._save_cloud_watch(fresh, watch)
+        self._visit("posted", j["episode_id"], (watch.get("ids") or [None])[0])
         self._set(fresh, message="one CPU: " + ", ".join(covered[:6]))
 
     def _note_episode_cpu(self, j, watch):
@@ -2289,6 +2305,7 @@ class Runner:
         if started and status_at and status_at + 15 < started:
             return
         self._set(j, message=text.strip()[:180])
+        self._visit("note_status", j["episode_id"], text)
         self._pull_work_sync(show, ep)
         by = self._jobs_by_step(j)
         self._paint_one_cpu_step(j, text, by)
@@ -2469,6 +2486,8 @@ class Runner:
             if sj and sj["id"] != j["id"] and sj["status"] != "failed":
                 self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
         self._set(j, status="failed", finished=now(), message=("FAIL " + name) if name else str(reason)[:180])
+        self._visit("close", j["episode_id"], "failed", error=reason or text, step=name or None,
+                        runpod_ids=(watch or {}).get("ids") or None)
 
     def _object_mtime(self, key):
         try:
@@ -2788,6 +2807,8 @@ class Runner:
         return "; ".join(qc)[:180]
 
     def _finish_cloud_watch(self, j, watch):
+        if watch.get("visit_name") == "episode_cpu":
+            self._visit("close", j["episode_id"], "done", runpod_ids=watch.get("ids") or None)
         ids = watch.get("to_mark") or []
         if ids:
             rows = [self.db.one("SELECT * FROM jobs WHERE id=?", (i,)) for i in ids]
