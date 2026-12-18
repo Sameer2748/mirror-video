@@ -2023,6 +2023,21 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
         prepare_cut_decisions(W, log=log)
 
 
+def _work_path_this_visit_writes(path, work_dir):
+    """A file this visit creates is opened under /work, not /files/F0.
+
+    Tokenising a missing dub SRT or proxy to /files made translate, sharpness,
+    transitions and subs_dub die with FileNotFoundError (BOD 14, 46, 70)."""
+    p = Path(path)
+    root = Path(work_dir)
+    try:
+        rel = p.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        name = p.name
+        rel = name
+    return "/work/" + rel
+
+
 def prepare_cut_decisions(W, log=print):
     """After R2 fetch, rewrite spec.py so mkdec cannot restore overlapping automatic matches.
 
@@ -3753,11 +3768,27 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     assert_chain_python_is_packed(packed, W)
     files.update(_files_named_in_config(W, O, files, want_script=want_script))
     files.update(_input_asset_files(db, ep, files, want_script=want_script))
+    place = []
+    kept = {}
+    for token, path in list(files.items()):
+        try:
+            _file_in_cloud(db, show, ep, Path(path))
+        except FileNotFoundError:
+            if _missing_get_is_fatal(name, path):
+                raise
+            worker = _work_path_this_visit_writes(path, W)
+            for item in packed:
+                item["cmd"] = [worker if a == token else a for a in item["cmd"]]
+            log(f"{Path(path).name} is not in storage; this visit writes {worker}")
+            continue
+        kept[token] = path
+    files.clear()
+    files.update(kept)
     place = _media_place_list(files, W, O)
     for item, path in zip(place, files.values()):
         try:
             item["url"] = storage.presign(_file_in_cloud(db, show, ep, Path(path)), SIGN_S)
-        except Exception:
+        except FileNotFoundError:
             pass
     places = dict(WORKER_PLACES)
     for token, path in files.items():

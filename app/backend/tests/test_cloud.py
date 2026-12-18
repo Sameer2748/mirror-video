@@ -2561,6 +2561,15 @@ def test_episode_cpu_posts_without_unpacking_old_tars(monkeypatch):
     cloud.ensure_work_for_cloud(show, ep, "episode_cpu", log=lambda m: None)
 
 
+def test_a_missing_srt_stays_on_the_work_path():
+    """Translate opened /files/F0/DE.srt. The dub SRT is written on the CPU at /work."""
+    from dubstudio import cloud
+    work = "/app/output/library/work/BODDEUS_ep74"
+    path = work + "/BODDEUS_EP74_DE.srt"
+    assert cloud._work_path_this_visit_writes(path, work) == "/work/BODDEUS_EP74_DE.srt"
+    assert cloud._work_path_this_visit_writes(work + "/proxy_540.mp4", work) == "/work/proxy_540.mp4"
+
+
 def test_facemap_pack_skips_a_missing_dub_srt():
     """BOD 91: GPU pack died on sentences.srt which the face map does not open."""
     from pathlib import Path
