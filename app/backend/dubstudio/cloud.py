@@ -2058,6 +2058,7 @@ def _steps_that_write(rel):
     produced = {
         "proxy_540.mp4": {"proxy"},
         "proxy.mp4": {"proxy"},
+        "dub_preview.m4a": {"proxy"},
         "clean_noglow.mp4": {"bookends", "before_render", "render"},
         "video_groups.mp4": {"render", "before_render"},
         "video_groups.auto.mp4": {"render", "before_render"},
@@ -3942,7 +3943,7 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
                 exact[token] = key
                 kept[token] = path
                 continue
-            if Path(rel).name == "dub_preview.m4a":
+            if Path(rel).name == "dub_preview.m4a" and not readers:
                 log("dub preview is only for the editor; this visit does not download it")
                 continue
             if readers or _missing_get_is_fatal(name, path):
@@ -3958,7 +3959,7 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
             # Config and the asset list name every input. A translate retry does not
             # open the dub audio. A missing file blocks the pack only when a command
             # in this job actually reads it.
-            if p.name == "dub_preview.m4a":
+            if p.name == "dub_preview.m4a" and not used:
                 log("dub preview is only for the editor; this visit does not download it")
                 continue
             if used and _missing_get_is_fatal(name, path):
