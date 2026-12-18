@@ -486,7 +486,12 @@ def _episode_full(eid):
     e["jobs"] = db().q("SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord", (eid, run)) if run else []
     e["status"] = _status_if_in_flight(e["status"], e["jobs"])
     from .visits import display_status
-    e["display_status"] = display_status(e["status"], e["jobs"])
+    from . import visit_log
+    try:
+        e["cpu_visit"] = visit_log.live(db(), eid)
+    except Exception:
+        e["cpu_visit"] = None
+    e["display_status"] = visit_log.chip(e["cpu_visit"]) or display_status(e["status"], e["jobs"])
     for j in e["jobs"]:
         j["label"] = (j.get("params") or {}).get("label", j["step"]); j.pop("params", None)
         if j["step"] == "check" and j["status"] in ("done", "failed"):
@@ -743,6 +748,11 @@ def _decorate_episodes(eps):
             f"SELECT episode_id, kind FROM assets WHERE episode_id IN ({ph}) AND role='input'", ids):
         have_by_ep.setdefault(a["episode_id"], set()).add(a["kind"])
     qpos = _queue_positions() if any(e.get("status") == "queued" for e in eps) else {}
+    from . import visit_log
+    try:
+        visits_by_ep = visit_log.live_by_episode(db(), live_ids)
+    except Exception:
+        visits_by_ep = {}
     for e in eps:
         eid = e["id"]
         st = e.get("status")
@@ -765,7 +775,7 @@ def _decorate_episodes(eps):
             continue
         js = jobs_by_ep.get(eid) or []
         e["status"] = _status_if_in_flight(st, js)
-        e["display_status"] = display_status(e["status"], js)
+        e["display_status"] = visit_log.chip(visits_by_ep.get(eid)) or display_status(e["status"], js)
         agg = agg_by.get(eid)
         if agg:
             steps = int(agg["steps"] or 0)
