@@ -566,7 +566,7 @@ def gpu_send_cap(cfg_slots=1):
     boxes = int(w.get("running") or 0) + int(w.get("idle") or 0)
     if boxes <= 0:
         return want
-    return max(1, min(16, boxes))
+    return max(1, min(16, boxes, machine_target("gpu")))
 
 
 def farm_has_no_workers(snap):

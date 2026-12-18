@@ -1556,6 +1556,14 @@ class Runner:
             n += 1
         return n
 
+    def _cpu_holders(self):
+        """Episodes that hold one of the CPUs: a live visit record (packing, on a CPU, waiting for the
+        face map or a person), plus visits from before the record existed, found from their rows."""
+        held = set(self._visit("holding_cpu") or ())
+        rows = self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')")
+        held |= {j.get("episode_id") for j in rows if cloud.job_on_a_machine(j)}
+        return held
+
     def _one_cpu_packs_in_flight(self):
         """Tars still being built. A send with no RunPod id after 3 minutes is stuck, not a slot."""
         packing = getattr(self, "_one_cpu_packing", None) or set()
@@ -1598,10 +1606,10 @@ class Runner:
         packing = getattr(self, "_one_cpu_packing", None)
         if packing is None:
             self._one_cpu_packing = packing = set()
-        running = self.db.q("SELECT * FROM jobs WHERE status='running'")
+        building = self._one_cpu_packs_in_flight()
         room = cloud.assign_room(
-            cloud.episodes_on_a_machine(running),
-            len(self._one_cpu_packs_in_flight()),
+            len(self._cpu_holders() | building),
+            len(building),
             cloud.machine_target("cpu"),
             cloud.packs_at_once("cpu"))
         sent = 0
