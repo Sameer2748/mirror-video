@@ -4706,15 +4706,20 @@ class Runner:
                         show, ep, _ = self.episode_context(j["episode_id"])
                         if not (Path(work) / "manifest_groups.json").is_file():
                             storage.fetch_work_files(show, ep, force=True)
+                        if not (Path(work) / "decisions.json").is_file():
+                            storage.fetch_work_files(show, ep, force=True)
                         v1 = timeline.build_v1(work)
                         fill = bool(v1 and timeline.needs_editor_fill(v1))
-                        if v1 and not fill:
+                        missing = dec.not_found_rows(work)
+                        if v1 and not fill and not missing:
                             timeline.request_render(work, v1.get("version") or 1)
-                            self._set(j, message="no middle gap: first draft render started")
+                            self._set(j, message="no gap and every row matched: first draft render started")
                             continue
-                        if fill:
+                        if fill or missing:
+                            why = (f"{len(missing)} rows have no matching footage" if missing and not fill
+                                   else "black gap in the cut")
                             self._set(j, status="needs_input",
-                                      message="black gap in the cut: fill it in the editor, then press Render")
+                                      message=f"{why}: fill it in the editor, then press Render")
                             self.db.update("episodes", j["episode_id"], status="review",
                                            queued=None, resume=None, updated=now())
                             bus.publish("episode_status", j["episode_id"], status="review")
@@ -4722,7 +4727,8 @@ class Runner:
                     except Exception:
                         pass
             cur = self.db.one("SELECT status, message FROM jobs WHERE id=?", (j["id"],))
-            if (cur.get("message") or "").startswith("black gap"):
+            held = cur.get("message") or ""
+            if held.startswith("black gap") or "no matching footage" in held:
                 time.sleep(1.0)
                 continue
             if cur["status"] != "needs_input" or cur["message"] != msg:

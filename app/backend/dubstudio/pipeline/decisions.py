@@ -55,6 +55,15 @@ def gap_counts(work):
     return g, n
 
 
+def not_found_rows(work):
+    """Dub rows decided as no matching footage. A first draft is not rendered while any are left."""
+    try:
+        D = json.loads((Path(work) / "decisions.json").read_text())
+    except (OSError, ValueError):
+        return []
+    return sorted(int(i) for i in (D.get("gap") or {}))
+
+
 def too_many_gaps(work, max_frac=MAX_GAP_SHARE):
     """Do not stop the run here.
 
