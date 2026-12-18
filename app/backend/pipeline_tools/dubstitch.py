@@ -4040,45 +4040,96 @@ def cmd_dynsrt(a):
     dynsubs.make_plan(a.work, words, a.out, find_font(a.font, a.size), (W, H), size=a.size)
     cfg = load(a.work, "config.json"); cfg["dynamic_srt"] = os.path.abspath(a.out); save(a.work, "config.json", cfg)
 
-def _resolve_output_path(p, cfg, work=None):
-    """The file on this machine, even when config.json still names the worker's `/out/...`.
-
-    `subs_outputs` is keyed by the video path. Unpacking used to rewrite values but not keys, so
-    check looked for `/out/SHOW_EPN_IT_final_en_subs.mp4` after the files had landed next to the
-    clean master (IMTS EP69/70)."""
-    if p and os.path.isfile(p):
-        return os.path.abspath(p)
-    name = os.path.basename(p or "")
-    if not name:
-        return p
+def _output_search_dirs(work, cfg):
+    """Folders that can hold the masters after a cloud unpack or a GET into `/out`."""
     dirs = []
-    for key in ("clean_final", "sheet_out", "groups_review"):
+    for key in ("clean_final", "sheet_out", "groups_review", "video_out"):
         q = cfg.get(key)
         if q:
             dirs.append(os.path.dirname(q))
     if work:
         dirs.append(work)
+    if os.path.isdir("/out"):
+        dirs.append("/out")
+    seen, out = set(), []
     for d in dirs:
+        if d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _resolve_output_path(p, cfg, work=None):
+    """The file on this machine, even when config.json still names the worker's `/out/...`.
+
+    `subs_outputs` is keyed by the video path. Unpacking used to rewrite values but not keys, so
+    check looked for `/out/SHOW_EPN_IT_final_en_subs.mp4` after the files had landed next to the
+    clean master (IMTS EP69/70). A check-only retry GETs the same names into `/out` while config
+    still points at the website output folder (BOD skip-bookends check)."""
+    if p and os.path.isfile(p):
+        return os.path.abspath(p)
+    name = os.path.basename(p or "")
+    if not name:
+        return p
+    for d in _output_search_dirs(work, cfg):
         cand = os.path.join(d, name)
         if os.path.isfile(cand):
             return os.path.abspath(cand)
     return p
 
 
+def _find_clean_master(work, cfg):
+    """The no-subs master, including the render itself when opening/ending were skipped."""
+    cands = []
+    for key in ("clean_final", "video_out", "clean_nofx"):
+        p = cfg.get(key)
+        if p:
+            cands.append(_resolve_output_path(p, cfg, work))
+    for d in _output_search_dirs(work, cfg):
+        cands.append(os.path.join(d, "clean_noglow.mp4"))
+        cands.extend(sorted(glob.glob(os.path.join(d, "*_final_clean.mp4"))))
+    for p in cands:
+        if p and os.path.isfile(p) and not str(p).endswith("_subs.mp4"):
+            return os.path.abspath(p)
+    return None
+
+
+def _find_subtitled_videos(work, cfg):
+    found, seen = [], set()
+    for p in list((cfg.get("subs_outputs") or {}).keys()):
+        r = _resolve_output_path(p, cfg, work)
+        if r and os.path.isfile(r):
+            ap = os.path.abspath(r)
+            if ap not in seen:
+                seen.add(ap)
+                found.append(ap)
+    for d in _output_search_dirs(work, cfg):
+        for p in sorted(glob.glob(os.path.join(d, "*_final_*_subs.mp4"))):
+            ap = os.path.abspath(p)
+            if ap not in seen:
+                seen.add(ap)
+                found.append(ap)
+    return found
+
+
 def _heal_subs_outputs(cfg, work=None):
     """Rewrite leftover `/out/...` keys in `subs_outputs` (and `clean_final`) to files on this disk."""
     changed = False
-    clean = cfg.get("clean_final")
-    q = _resolve_output_path(clean, cfg, work)
-    if q and q != clean:
-        cfg["clean_final"] = q
+    clean = _find_clean_master(work, cfg)
+    if clean and clean != cfg.get("clean_final"):
+        cfg["clean_final"] = clean
         changed = True
     healed = {}
     for p, meta in (cfg.get("subs_outputs") or {}).items():
         r = _resolve_output_path(p, cfg, work)
         if r != p:
             changed = True
-        healed[r] = meta
+        if r:
+            healed[r] = meta
+    for p in _find_subtitled_videos(work, cfg):
+        if p not in healed:
+            healed[p] = {}
+            changed = True
     if healed:
         cfg["subs_outputs"] = healed
     return changed
@@ -4130,9 +4181,22 @@ def cmd_check(a):
     cfg = load(a.work, "config.json"); bad = []
     if _heal_subs_outputs(cfg, a.work):
         save(a.work, "config.json", cfg)
-    clean = cfg.get("clean_final"); subs = cfg.get("subs_outputs") or {}
-    vids = ([("clean", clean)] if clean else []) + [(os.path.basename(v["srt"]), p) for p, v in subs.items()]
-    if not clean or not os.path.exists(clean): bad.append("no clean master (run `bookends --out ...`)")
+    clean = cfg.get("clean_final")
+    if not clean or not os.path.exists(clean):
+        clean = _find_clean_master(a.work, cfg)
+        if clean:
+            cfg["clean_final"] = clean
+            save(a.work, "config.json", cfg)
+    subs = cfg.get("subs_outputs") or {}
+    if not any(os.path.exists(p) for p in subs):
+        found = _find_subtitled_videos(a.work, cfg)
+        if found:
+            subs = {p: (subs.get(p) or {"srt": p}) for p in found}
+            cfg["subs_outputs"] = subs
+            save(a.work, "config.json", cfg)
+    vids = ([("clean", clean)] if clean else []) + [
+        (os.path.basename((v or {}).get("srt") or p), p) for p, v in subs.items()]
+    if not clean or not os.path.exists(clean): bad.append("no clean master")
     have = [p for p in subs if os.path.exists(p)]
     if len(have) < a.expect_subs: bad.append(f"only {len(have)} subtitled videos, expected {a.expect_subs}")
     ref = probe_duration_ms(clean) if clean and os.path.exists(clean) else None
