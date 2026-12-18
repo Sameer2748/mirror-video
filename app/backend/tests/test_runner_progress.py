@@ -218,6 +218,47 @@ def test_excess_sending_packs_are_put_back_so_runpod_gets_real_jobs(tmp_path, mo
     assert left == ["running", "running", "waiting", "waiting", "waiting"]
 
 
+def test_cpu_wait_facemap_starts_the_gpu_job(tmp_path, monkeypatch):
+    """BOD 91: files were here, but the tick only rewrote the message and 8 GPUs stayed idle."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.pack_limit", lambda kind: 4)
+    monkeypatch.setattr("dubstudio.cloud.gpu_send_cap", lambda n=1: 8)
+    db = DB(tmp_path / "t.db")
+    work = tmp_path / "w"
+    (work / "lips_nets").mkdir(parents=True)
+    (work / "lips_nets" / "ranges.json").write_text("[]")
+    (work / "broll_library").mkdir()
+    (work / "broll_library" / "broll_library.json").write_text("{}")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=91, status="processing",
+                    work_dir=str(work), output_dir=str(tmp_path / "o"))
+    cpu = {"id": 1, "episode_id": eid, "run": 1, "step": "mksrt_dub", "status": "running",
+           "params": {}}
+    fm_id = db.insert("jobs", episode_id=eid, run=1, step="facemap", ord=20, status="waiting",
+                      needs=["library", "lip_gpu"], resource="gpu",
+                      message="face map files are here; sending them to a GPU")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    started = []
+
+    class T:
+        def __init__(self, target=None, args=(), daemon=None, name=None):
+            self.args = args
+        def start(self):
+            started.append(self.args)
+
+    monkeypatch.setattr("dubstudio.runner.threading.Thread", T)
+    r._facemap_from_cpu(cpu, {}, {"code": "BODDEUS"},
+                        {"id": eid, "number": 91, "work_dir": str(work)},
+                        {"facemap": db.one("SELECT * FROM jobs WHERE id=?", (fm_id,))},
+                        time.time())
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (fm_id,))
+    assert row["status"] == "running"
+    assert "sending the face map to a GPU" in (row.get("message") or "")
+    assert started == [(fm_id,)]
+
+
 def test_leftover_fail_wait_facemap_is_skipped_when_facemap_already_finished(tmp_path, monkeypatch):
     """BOD 76–83: the one-CPU row stayed FAIL wait_facemap after face map finished, so the table said Failed."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
