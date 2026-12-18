@@ -2549,6 +2549,18 @@ def test_work_file_already_in_r2_is_a_link_not_a_download(monkeypatch):
     assert got == [] or all(str(k).endswith("config.json") for k in got)
 
 
+def test_episode_cpu_posts_without_unpacking_old_tars(monkeypatch):
+    from dubstudio import cloud
+    show = {"code": "BODDEUS", "id": 1}
+    ep = {"id": 14, "number": 14, "work_dir": "/tmp/does-not-exist-bod14b"}
+    monkeypatch.setattr(cloud.storage, "configured", lambda: True)
+    monkeypatch.setattr(cloud.storage, "head", lambda key: None)
+    monkeypatch.setattr(cloud.storage, "presign", lambda key, seconds=3600, method="GET": "https://r2/x")
+    monkeypatch.setattr(cloud, "required_work_files", lambda name: ["manifest_groups.json"])
+    monkeypatch.setattr(cloud.storage, "fetch_work_files", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unpacked")))
+    cloud.ensure_work_for_cloud(show, ep, "episode_cpu", log=lambda m: None)
+
+
 def test_facemap_pack_skips_a_missing_dub_srt():
     """BOD 91: GPU pack died on sentences.srt which the face map does not open."""
     from pathlib import Path

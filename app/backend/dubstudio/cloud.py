@@ -1989,8 +1989,9 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
             linked.append(n)
             continue
         only_in_old_tar.append(n)
-    if only_in_old_tar:
-        # Loose object missing. One unpack of the newest work tar can still hold it.
+    # One-CPU and face map must post. Unpacking an old 276-file tar here is what
+    # kept the job on "sending" and off the RunPod queue (BOD 14).
+    if only_in_old_tar and name not in ("episode_cpu", "facemap"):
         try:
             storage.fetch_work_files(
                 show, ep, log=log, force=True, need_edit_list="manifest_groups.json" in only_in_old_tar,
@@ -1999,6 +2000,9 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
             log(f"could not fetch work files: {ex}")
         if "manifest_groups.json" in need:
             storage.promote_edit_list(W)
+    elif only_in_old_tar:
+        log("skipping old work tars; posting the CPU job with links")
+        only_in_old_tar = []
     if linked:
         log(f"{len(linked)} work file link(s), not downloaded onto this website")
     for n in only_in_old_tar:
