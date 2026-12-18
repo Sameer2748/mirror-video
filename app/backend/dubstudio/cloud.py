@@ -2935,6 +2935,19 @@ def _loose_output_puts(show, ep):
     return work, out
 
 
+def _missing_get_is_fatal(name, path):
+    """True when packing must stop because this GET is an input the worker will open.
+
+    Face map reads the source video, library JSON and lip nets. Config still names the
+    dub SRT; that file lives on the CPU and is not in R2 as a GET (BOD 91)."""
+    p = Path(path)
+    if "input" in p.parts or p.suffix.lower() in SCRIPT_EXT:
+        return True
+    if p.suffix.lower() == ".srt" and name != "facemap":
+        return True
+    return False
+
+
 def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeout=7200, preset_files=None, kind="cpu",
                 release_log=None, retry_wait=60, defer_wait=False):
     """Run one pipeline step on a rented machine. -> the worker's answer.
@@ -3066,8 +3079,8 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
                 # A previous failed render leaves video_out in config.json. Signing that
                 # key when R2 has no object is clipstry EP4: worker GET 404 in ~17s.
                 # Previous-step SRTs are inputs. Packing without a GET left BOD ep2 FileNotFound
-                # on the CPU after the cut.
-                if "input" in p.parts or p.suffix.lower() in SCRIPT_EXT or p.suffix.lower() == ".srt":
+                # on the CPU after the cut. Face map does not burn SRTs.
+                if _missing_get_is_fatal(name, p):
                     raise
                 log(f"{p.name} is not in the cloud yet; this visit writes it")
                 continue

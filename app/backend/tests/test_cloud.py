@@ -2530,6 +2530,17 @@ def test_check_finds_subtitle_videos_when_subs_outputs_keys_still_say_out(tmp_pa
     assert "/out/IMTSDEUS_EP69_IT_final_en_subs.mp4" not in cfg["subs_outputs"]
 
 
+def test_facemap_pack_skips_a_missing_dub_srt():
+    """BOD 91: GPU pack died on sentences.srt which the face map does not open."""
+    from pathlib import Path
+    from dubstudio import cloud
+    srt = Path("/app/output/library/work/BODDEUS_ep91/BODDEUS_EP91_DE_sentences.srt")
+    assert cloud._missing_get_is_fatal("facemap", srt) is False
+    assert cloud._missing_get_is_fatal("mksrt_dub", srt) is True
+    video = Path("/app/output/library/work/BODDEUS_ep91/input/src_video/ep.mp4")
+    assert cloud._missing_get_is_fatal("facemap", video) is True
+
+
 def test_heal_finds_masters_when_config_never_got_bookends_paths(tmp_path):
     """BOD skip-bookends: check looked for bookends `clean_final` and 0 subs_outputs."""
     import importlib.util
