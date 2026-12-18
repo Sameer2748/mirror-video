@@ -860,8 +860,10 @@ def stall_watch_if_queued(watch, snap, started=None, kind="cpu"):
         return None
     if not idle_ignoring_queue(kind):
         return None
-    if open_idle_count(kind) > 0:
-        return "idle workers ignored the queue"
+    # Idle boxes are supposed to take this ticket. Health often still says
+    # inQueue=0 for the first poll after /run (BOD 14/15: sent, then cancelled
+    # while 40 CPUs were idle, then packed again and never stayed on a machine).
+    # Only resend after the ticket has actually sat IN_QUEUE.
     stuck = max(0, int(envfile.number("DUBSTUDIO_QUEUE_STUCK_SECONDS", 45)))
     if watch.get("queued_since") is None:
         watch["queued_since"] = time.time()
@@ -1867,11 +1869,15 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
             need.append(n)
     want_list = "manifest_groups.json" in need
     json_need = [n for n in need if Path(n).suffix.lower() not in GET_EXT]
-    try:
-        storage.fetch_work_files(
-            show, ep, log=log, force=True, need_edit_list=want_list, need_files=json_need)
-    except Exception as ex:
-        log(f"could not fetch work files: {ex}")
+    # A 32-step pack called this again for every step and re-downloaded the same
+    # tar (BOD ep15: 180 times, no POST). Files already on this box stay.
+    already = bool(json_need) and all((W / n).is_file() for n in json_need)
+    if not already:
+        try:
+            storage.fetch_work_files(
+                show, ep, log=log, force=True, need_edit_list=want_list, need_files=json_need)
+        except Exception as ex:
+            log(f"could not fetch work files: {ex}")
     if want_list:
         storage.promote_edit_list(W)
     missing = []

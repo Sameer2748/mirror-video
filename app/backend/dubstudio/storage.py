@@ -1052,6 +1052,9 @@ def _fetch_work_from_tars(show, ep, W, objects, prefix, log=None, need_edit_list
         tars.append(o)
     tars.sort(key=lambda o: o.get("modified") or "", reverse=True)
     tars.sort(key=lambda o: 0 if "_work_out" in Path(o.get("key") or "").name else 1)
+    # One episode accumulates a tar per visit. Walking all of them re-downloads the
+    # same 17 files until the pack never POSTs (BOD ep15, 180 times, RunPod queue empty).
+    tars = tars[:8]
     got = 0
     tmp = Path(W) / "_unpack_tars"
     try:
@@ -1074,8 +1077,16 @@ def _fetch_work_from_tars(show, ep, W, objects, prefix, log=None, need_edit_list
                 tar_path.unlink(missing_ok=True)
             for rel in rels:
                 got += 1
+                dest = Path(W) / rel
+                key = work_key(show, ep, rel)
                 try:
-                    put_file(Path(W) / rel, work_key(show, ep, rel))
+                    meta = head(key)
+                except Exception:
+                    meta = None
+                if meta and int(meta.get("size") or 0) == dest.stat().st_size:
+                    continue
+                try:
+                    put_file(dest, key)
                 except Exception:
                     pass
     finally:
