@@ -1441,6 +1441,32 @@ class Runner:
             n += 1
         return n
 
+    def _reap_excess_one_cpu_packs(self):
+        """Keep only pack_limit tars on this disk. 50+ at once never POST to RunPod."""
+        limit = max(1, cloud.pack_limit("cpu"))
+        rows = []
+        for j in self.db.q("SELECT * FROM jobs WHERE status='running'"):
+            if not self._is_one_cpu_pack_row(j):
+                continue
+            if ((j.get("params") or {}) or {}).get("cloud_watch", {}).get("ids"):
+                continue
+            rows.append(j)
+        by_ep = {}
+        for j in sorted(rows, key=lambda r: (r.get("started") or 0, r.get("id") or 0)):
+            by_ep.setdefault(j["episode_id"], j)
+        extra = list(by_ep.values())
+        if len(extra) <= limit:
+            return 0
+        packing = getattr(self, "_one_cpu_packing", None)
+        n = 0
+        for j in extra[limit:]:
+            self._set(j, status="waiting", progress=0,
+                      message="too many packs on this disk; sending again")
+            if packing:
+                packing.discard(j["episode_id"])
+            n += 1
+        return n
+
     def _one_cpu_packs_in_flight(self):
         """In-memory pack threads plus leftover sending rows still on this tick."""
         packing = getattr(self, "_one_cpu_packing", None) or set()
@@ -1454,6 +1480,7 @@ class Runner:
         """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
         from . import episode_cpu
         self._reap_dead_one_cpu_packs()
+        self._reap_excess_one_cpu_packs()
         if episode_cpu.one_cpu_on():
             ids = [r["id"] for r in self.db.q(
                 "SELECT id FROM episodes WHERE status='processing' ORDER BY queued, number, id")]
@@ -3208,6 +3235,10 @@ class Runner:
             def prog(done, total, info):
                 self._set(j, message=cloud.step_wait_message(progress, info))
 
+            fresh = self.db.one("SELECT status FROM jobs WHERE id=?", (j["id"],))
+            if not fresh or fresh.get("status") != "running":
+                log("pack aborted before send")
+                return
             self._set(j, message=f"sending {name} to one rented machine")
             res = cloud.run_chain(self.db, show, ep, named, cfg, log=log, on_progress=prog,
                                   timeout=timeout or cfg.step_max_seconds or 7200, name=name,

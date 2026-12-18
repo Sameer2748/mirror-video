@@ -432,10 +432,11 @@ def pack_limit(kind):
         base = max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
         farm = "cpu"
     idle = open_idle_count(farm)
-    # Fill idle boxes so the 52-CPU farm stays busy. Render/GPU stay small; the
-    # one-CPU pool ceiling is the worker count (DUBSTUDIO_CPU_WORKERS).
-    cpu_slots = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 52)))
-    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, cpu_slots)
+    # This website builds the work tar. More than PACK_AT_ONCE tars at once never
+    # reach RunPod (52 idle boxes then show 1 running). Idle workers pick IN_QUEUE
+    # after a pack POSTs; fill 52 by submitting a few at a time, not 52 tars.
+    tar_cap = base
+    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, tar_cap)
     if idle:
         return max(base, min(idle, ceiling))
     return base
