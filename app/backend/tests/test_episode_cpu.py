@@ -67,9 +67,8 @@ def test_one_cpu_chain_uses_live_steps_and_waits_for_decisions_and_facemap(monke
     assert "manifest_groups.json" in review
 
 
-def test_one_cpu_packs_box_translate_before_wait_review(monkeypatch, tmp_path):
-    """BOD-style box subs: translate only needs analyze. One-CPU used to wait for review_ok
-    first, then never packed translate, so AUTO_GATES never pressed Render."""
+def test_one_cpu_packs_translate_after_fast_trim_not_inside_review(monkeypatch, tmp_path):
+    """Translate runs after the cut is finished. It is not packed inside the review wait."""
     from dubstudio import episode_cpu, storage
 
     monkeypatch.setattr(storage, "work_key", lambda show, ep, rel: f"k/{rel}")
@@ -108,16 +107,16 @@ def test_one_cpu_packs_box_translate_before_wait_review(monkeypatch, tmp_path):
          "params": {}, "needs": []},
         {"id": 2, "episode_id": 9, "run": 1, "step": "fast_trim", "status": "done",
          "params": {}, "needs": []},
-        {"id": 3, "episode_id": 9, "run": 1, "step": "review", "status": "waiting",
-         "params": {}, "needs": ["fast_trim", "translate"]},
         {"id": 4, "episode_id": 9, "run": 1, "step": "translate", "status": "waiting",
          "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "translate", "--work", "{WORK}"],
                     "fn": "translate", "ctx": {"W": str(tmp_path)}},
-         "needs": ["analyze"]},
+         "needs": ["fast_trim"]},
+        {"id": 3, "episode_id": 9, "run": 1, "step": "review", "status": "waiting",
+         "params": {}, "needs": ["fast_trim", "translate"]},
         {"id": 5, "episode_id": 9, "run": 1, "step": "render", "status": "waiting",
          "params": {"cmd": ["{py}", "{scripts}/dubstitch.py", "render"]}, "needs": ["review"]},
     ]
-    head = rows[2]
+    head = rows[1]
     named, covered, order = episode_cpu.commands(Runner(), head)
     names = [n for n, _ in named]
     assert names.index("translate") < names.index("wait_review")
