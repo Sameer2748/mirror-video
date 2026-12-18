@@ -1032,21 +1032,24 @@ class Runner:
         return False
 
     def _check_already_passed(self, j):
-        """True when check is still running but FINAL CHECK PASSED and the masters are already in R2.
+        """True when check can close because the masters are already in R2.
 
-        BOD ep3 sat at 36/41 'on this episode's CPU' after CHAIN OK. The watchdog treated the
-        leftover check row as a dead thread and packed again instead of marking the episode done."""
+        BOD ep3 sat at 36/41 'on this episode's CPU' after CHAIN OK. Skip-bookends
+        check later printed 'no clean master' on an empty /out after the same PUT."""
         if (j.get("step") or "") != "check":
             return False
         jobs = self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?",
                          (j["episode_id"], j["run"]))
-        if not self.final_check_result(jobs).get("passed"):
-            return False
         try:
             show, ep, _ = self.episode_context(j["episode_id"])
         except Exception:
             return False
-        return cloud.masters_already_up(show, ep)
+        if not cloud.masters_already_up(show, ep):
+            return False
+        res = self.final_check_result(jobs)
+        if res.get("passed"):
+            return True
+        return cloud.empty_machine_check_fail("\n".join(res.get("lines") or []))
 
     def _skip_stale_one_cpu_fails(self, ep_id, run):
         """A later successful tail leaves FAIL on the mksrt_dub sheet row. That must not block done."""
@@ -2138,11 +2141,14 @@ class Runner:
         import re
         from . import cloud
         rows = self.db.q(
-            "SELECT * FROM jobs WHERE status='running' AND step IN ('render','check') LIMIT 30")
+            "SELECT * FROM jobs WHERE step IN ('render','check') "
+            "AND status IN ('running','failed') LIMIT 80")
         uuid_re = re.compile(r"job ([0-9a-f]{8}-[0-9a-f-]{20,})")
         for j in rows:
             if j.get("step") == "check" and self._check_already_passed(j):
                 self._close_finished_orphan(j, release=True)
+                continue
+            if j.get("status") != "running":
                 continue
             msg = j.get("message") or ""
             if "on a machine" not in msg and "waiting for a free" not in msg:

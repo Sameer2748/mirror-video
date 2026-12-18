@@ -2530,6 +2530,25 @@ def test_check_finds_subtitle_videos_when_subs_outputs_keys_still_say_out(tmp_pa
     assert "/out/IMTSDEUS_EP69_IT_final_en_subs.mp4" not in cfg["subs_outputs"]
 
 
+def test_heal_finds_masters_when_config_never_got_bookends_paths(tmp_path):
+    """BOD skip-bookends: check looked for bookends `clean_final` and 0 subs_outputs."""
+    import importlib.util
+    script = Path(__file__).resolve().parents[1] / "pipeline_tools" / "dubstitch.py"
+    spec = importlib.util.spec_from_file_location("dubstitch_bod_check", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    work = tmp_path / "work"
+    work.mkdir()
+    clean = work / "BODDEUS_EP47_DE_final_clean.mp4"
+    de = work / "BODDEUS_EP47_DE_final_de_subs.mp4"
+    clean.write_bytes(b"c")
+    de.write_bytes(b"d")
+    cfg = {"clean_final": "", "subs_outputs": {}}
+    assert mod._heal_subs_outputs(cfg, str(work))
+    assert cfg["clean_final"] == str(clean)
+    assert str(de) in cfg["subs_outputs"]
+
+
 def test_a_missing_work_video_is_not_signed_for_get(tmp_path, monkeypatch):
     """clipstry EP4: config still named video_out after a failed render. Do not sign a key R2 does not have."""
     show, ep = _episode(tmp_path)
@@ -2648,6 +2667,10 @@ def test_visit_can_close_needs_chain_ok_and_r2_masters(monkeypatch):
     monkeypatch.setattr(cloud.storage, "masters_missing_from_cloud", lambda s, e: [])
     assert cloud.visit_can_close(show, ep, "still rendering") is False
     assert cloud.visit_can_close(show, ep, "FINAL CHECK PASSED\nCHAIN OK\n") is True
+    assert cloud.visit_can_close(
+        show, ep, "FINAL CHECK FAILED: no clean master / only 0 subtitled videos, expected 1") is True
+    assert cloud.empty_machine_check_fail(
+        "FINAL CHECK FAILED: streams ['video'], 1000 ms vs clean 2000 ms") is False
 
 
 def test_truncated_work_tar_after_chain_ok_does_not_rent_again(tmp_path, monkeypatch):

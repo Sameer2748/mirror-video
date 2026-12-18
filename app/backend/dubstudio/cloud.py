@@ -432,11 +432,10 @@ def pack_limit(kind):
         base = max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
         farm = "cpu"
     idle = open_idle_count(farm)
-    # Fill the idle machines. Cap so one website tick does not pack every free box at once
-    # (the work tar is built on this disk). 20 covers the v3 pool; render and GPU are smaller.
-    # Four packs at once. Twenty at once all tried to free the same disk and never
-    # reached RunPod, so the assigned episodes never got a CPU.
-    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, 4)
+    # Fill idle boxes so the 52-CPU farm stays busy. Render/GPU stay small; the
+    # one-CPU pool ceiling is the worker count (DUBSTUDIO_CPU_WORKERS).
+    cpu_slots = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 52)))
+    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, cpu_slots)
     if idle:
         return max(base, min(idle, ceiling))
     return base
@@ -765,16 +764,25 @@ def masters_already_up(show, ep):
         return False
 
 
+def empty_machine_check_fail(text):
+    """True when check only failed because this box had no videos (they are already in R2)."""
+    t = str(text or "")
+    return "no clean master" in t or "only 0 subtitled" in t
+
+
 def visit_can_close(show, ep, log_text=""):
     """True when the rented render tail already finished and the three masters are on R2.
 
     CHAIN OK or the final check is the normal close. QC can exit 1 after it has already
     saved the sheet and the worker has already PUT the three videos. Those masters are
-    enough to close. Renting again held the box while check and publish stayed waiting."""
+    enough to close. Renting again held the box while check and publish stayed waiting.
+    Skip-bookends check used to fail on an empty `/out` after the videos were already PUT."""
     text = str(log_text or "")
     if not masters_already_up(show, ep):
         return False
     if "CHAIN OK" in text or "FINAL CHECK PASSED" in text:
+        return True
+    if empty_machine_check_fail(text):
         return True
     # QC findings are a failed check, not a missing video. The line above already
     # required the three masters.

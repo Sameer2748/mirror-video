@@ -168,6 +168,34 @@ def test_leftover_check_row_closes_when_final_check_already_passed(tmp_path, mon
     assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "done"
 
 
+def test_empty_machine_check_fail_closes_when_masters_are_in_r2(tmp_path, monkeypatch):
+    """BOD skip-bookends: check printed no clean master on empty /out after the videos were PUT."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=47, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    check_log = tmp_path / "check.log"
+    check_log.write_text(
+        "FINAL CHECK FAILED: no clean master (run `bookends --out ...`) / "
+        "only 0 subtitled videos, expected 1\n")
+    t0 = 1_000.0
+    cid = db.insert("jobs", episode_id=eid, run=1, step="check", ord=3, status="failed",
+                    needs=[], resource="cpu", started=t0, finished=t0,
+                    message="FINAL CHECK FAILED", log_path=str(check_log))
+    db.insert("jobs", episode_id=eid, run=1, step="notes", ord=4, status="waiting",
+              needs=["check"], resource="cpu")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    monkeypatch.setattr("dubstudio.cloud.masters_already_up", lambda show, ep: True)
+    monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
+    j = db.one("SELECT * FROM jobs WHERE id=?", (cid,))
+    assert r._check_already_passed(j) is True
+    r._close_renders_already_in_cloud()
+    assert db.one("SELECT status FROM jobs WHERE id=?", (cid,))["status"] == "done"
+
+
 def test_leftover_fail_wait_facemap_is_skipped_when_facemap_already_finished(tmp_path, monkeypatch):
     """BOD 76–83: the one-CPU row stayed FAIL wait_facemap after face map finished, so the table said Failed."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
