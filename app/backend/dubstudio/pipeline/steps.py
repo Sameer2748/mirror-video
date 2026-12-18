@@ -174,6 +174,13 @@ def plan(show, episode, assets):
     add("use_scene", fn="use_scene", needs=["scene_edit"], resource="none", label="Use the scene edit")
     add("fast_trim", [py, str(PL / "fast_trim.py"), str(W)], ["use_scene"],
         label="Fast trim (over 1.25x, from last)")
+    # Translate after the cut is finished. Scene sheet, QC, and final check read this
+    # file. Starting it at analyze made the English subtitle before scene edit, and a
+    # later machine did not have it.
+    if not dynamic:
+        add("translate", [py, T("dubstitch.py"), "translate", "--work", str(W), "--srt", dub_sub, "--sl", dl, "--tl",
+                          presets.asr_lang(prof.get("translate_to", "en")), "--out", ctx["name_en_srt"]],
+            ["fast_trim"], resource="cpu", label="English translation", fn="translate")
     ctx.update(scene_dir=str(W / "scene"), library_dir=str(LIB), scene_parallel=8)
     # a test window: the scene edit (the expensive Claude step) only cuts the first N seconds. The profile's
     # `scene_until_s`, else DUBSTUDIO_SCENE_SECONDS. Empty = the whole episode, which is what a real run does.
@@ -226,9 +233,11 @@ def plan(show, episode, assets):
     add("subs_dub", [py, T("dubstitch.py"), "subs", "--work", str(W)] + style_args("dub") + ["--srt", dub_sub, "--out",
                      ctx["name_dub_subs"], "--max-lead", "0"] + font, [last] + (["dynsrt"] if dynamic else []), label=f"{D} subtitle video",
         duration=dur_dub)
-    add("translate", [py, T("dubstitch.py"), "translate", "--work", str(W), "--srt", dub_sub, "--sl", dl, "--tl",
-                      presets.asr_lang(prof.get("translate_to", "en")), "--out", ctx["name_en_srt"]], ["dynsrt"] if dynamic else ["analyze"], resource="cpu",
-        label="English translation", fn="translate")       # Google first; Claude when Google is blocked (runner)
+    if dynamic:
+        # Cards exist only after the editor, so this show translates after dynsrt.
+        add("translate", [py, T("dubstitch.py"), "translate", "--work", str(W), "--srt", dub_sub, "--sl", dl, "--tl",
+                          presets.asr_lang(prof.get("translate_to", "en")), "--out", ctx["name_en_srt"]],
+            ["dynsrt"], resource="cpu", label="English translation", fn="translate")
     add("subs_en", [py, T("dubstitch.py"), "subs", "--work", str(W)] + style_args("en") + ["--srt", ctx["en_srt_burn"],
                     "--out", ctx["name_en_subs"], "--max-lead", "0"] + font, ["subs_dub", "translate"],
         label="English subtitle video", duration=dur_dub)
