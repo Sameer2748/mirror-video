@@ -112,7 +112,12 @@ def live_for_jobs(jobs):
             if marked[0] == "FAIL" and pick.get("status") != "failed":
                 pick = dict(pick, status="failed", message=pick.get("message") or "this step failed")
             elif marked[0] == "STEP" and pick.get("status") not in ("done", "skipped", "failed"):
-                pick = dict(pick, status="running", message=pick.get("message") or "on this episode's CPU")
+                msg = pick.get("message") or ""
+                # The visit head is on this step. A painted row has no website
+                # thread; "worker thread died" is that false reset, not the step.
+                if "worker thread died" in msg:
+                    msg = "on this episode's CPU"
+                pick = dict(pick, status="running", message=msg or "on this episode's CPU")
     inner = (pick.get("params") or {}).get("label") or pick.get("label") or pick.get("step")
     msg = human_job_message(pick.get("message") or "")
     return {

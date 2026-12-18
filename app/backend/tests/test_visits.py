@@ -53,3 +53,15 @@ def test_empty_en_srt_crash_reads_as_no_audio():
     assert "IndexError" not in msg
     live = live_for_jobs([{"step": "mksrt_dub", "status": "failed", "message": "sents[-1]"}])
     assert "no audio" in (live["message"] or "").lower()
+
+
+def test_step_line_does_not_show_a_false_dead_worker():
+    """The visit head says STEP lip_gpu. The painted row's 'worker thread died' is not the step."""
+    live = live_for_jobs([
+        {"step": "mksrt_dub", "status": "running", "message": "STEP lip_gpu"},
+        {"step": "lip_gpu", "status": "waiting",
+         "message": "the worker thread died; trying again"},
+    ])
+    assert live["step"] == "lip_gpu"
+    assert "worker thread died" not in (live["message"] or "")
+    assert "on this episode's CPU" in (live["message"] or "")
