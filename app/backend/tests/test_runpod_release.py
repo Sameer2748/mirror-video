@@ -257,6 +257,20 @@ def test_a_lost_earlier_file_restarts_the_episode_once():
     assert not r._restart_from_scratch(1793, "prep.json was not in storage")
 
 
+def test_a_restart_replaces_the_old_failure_message():
+    rows = [{"id": 7, "episode_id": 5, "run": 1, "step": "sheet", "status": "failed",
+             "message": "sheet: FileNotFoundError: /work/prep.json", "params": {}}]
+    db = _DB(rows)
+    r = _runner(db)
+    r._set = lambda j, **k: db.rows[j["id"]].update(k)
+    r._release_runpod = lambda j, keep=(): 0
+    db.one = lambda sql, args=(): {"note": None}
+    db.q = lambda sql, args=(): [dict(x) for x in db.rows.values() if ("'failed'" in sql) == (x["status"] == "failed")]
+    r._restart_from_scratch(5, "prep.json was not in storage")
+    assert db.rows[7]["status"] == "cancelled"
+    assert db.rows[7]["message"] == "starting again from scratch: prep.json was not in storage"
+
+
 def test_cpu_holders_count_review_waits_and_records(monkeypatch):
     """A CPU waiting at review sits on a needs_input row; it still holds one of the 52 CPUs."""
     from dubstudio import runner as runner_mod
