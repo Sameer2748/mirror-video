@@ -196,6 +196,28 @@ def test_empty_machine_check_fail_closes_when_masters_are_in_r2(tmp_path, monkey
     assert db.one("SELECT status FROM jobs WHERE id=?", (cid,))["status"] == "done"
 
 
+def test_excess_sending_packs_are_put_back_so_runpod_gets_real_jobs(tmp_path, monkeypatch):
+    """50 tars on this disk never POST. Keep pack_limit sending, put the rest back to waiting."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.cloud.pack_limit", lambda kind: 2)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    ids = []
+    for n in range(5):
+        eid = db.insert("episodes", show_id=sid, number=n + 1, status="processing",
+                        work_dir=str(tmp_path / f"w{n}"), output_dir=str(tmp_path / f"o{n}"))
+        jid = db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="running",
+                        needs=[], resource="cpu", started=1000.0 + n,
+                        message="sending episode_cpu to one rented machine")
+        ids.append(jid)
+    assert r._reap_excess_one_cpu_packs() == 3
+    left = [db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] for jid in ids]
+    assert left == ["running", "running", "waiting", "waiting", "waiting"]
+
+
 def test_leftover_fail_wait_facemap_is_skipped_when_facemap_already_finished(tmp_path, monkeypatch):
     """BOD 76–83: the one-CPU row stayed FAIL wait_facemap after face map finished, so the table said Failed."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)

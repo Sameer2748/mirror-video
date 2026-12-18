@@ -541,14 +541,14 @@ def test_pack_limit_fills_idle_when_runpod_queue_is_empty(monkeypatch):
     from dubstudio import cloud
     monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
         "workers": {"idle": 13, "running": 24}, "jobs": {"inQueue": 0}})
-    assert cloud.pack_limit("other") == 13
+    assert cloud.pack_limit("other") == 3
     monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
         "workers": {"idle": 0, "running": 24}, "jobs": {"inQueue": 20}})
     assert cloud.pack_limit("other") == 3
 
 
-def test_pack_limit_fills_all_idle_cpu_workers(monkeypatch):
-    """Owner: 52 CPUs in parallel. A ceiling of 4 left 51 boxes idle."""
+def test_pack_limit_does_not_build_52_tars_on_this_disk(monkeypatch):
+    """Idle 51 must not pack 51 tars here. RunPod assigns those boxes from IN_QUEUE."""
     _split(monkeypatch)
     from dubstudio import cloud
     monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: {
@@ -557,7 +557,7 @@ def test_pack_limit_fills_all_idle_cpu_workers(monkeypatch):
     }.get(k, d))
     monkeypatch.setattr(cloud, "health_cached", lambda kind="cpu", ttl=5: {
         "workers": {"idle": 51, "running": 1}, "jobs": {"inQueue": 0}})
-    assert cloud.pack_limit("other") == 51
+    assert cloud.pack_limit("other") == 8
 
 
 def test_yield_does_not_park_ghost_match_ticket(tmp_path, monkeypatch):
