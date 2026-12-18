@@ -1418,19 +1418,48 @@ class Runner:
         self._cleanup_thread = threading.Thread(target=run, daemon=True, name="disk-cleanup")
         self._cleanup_thread.start()
 
+    def _is_one_cpu_pack_row(self, j):
+        msg = (j.get("message") or "").lower()
+        return "sending episode_cpu" in msg or "packing this episode" in msg
+
+    def _reap_dead_one_cpu_packs(self):
+        """A deploy leaves 'sending episode_cpu' running with no thread and no RunPod id.
+
+        Kick used to start more packs on top of those ghosts, so 35 tars sat on the website
+        while 51 CPUs were idle and the queue never moved."""
+        n = 0
+        for j in self.db.q("SELECT * FROM jobs WHERE status='running'"):
+            if not self._is_one_cpu_pack_row(j):
+                continue
+            if not self._worker_thread_dead(j):
+                continue
+            self._set(j, status="waiting", progress=0,
+                      message="pack thread gone; sending again")
+            n += 1
+        return n
+
+    def _one_cpu_packs_in_flight(self):
+        """In-memory pack threads plus leftover sending rows still on this tick."""
+        packing = getattr(self, "_one_cpu_packing", None) or set()
+        ids = set(packing)
+        for j in self.db.q("SELECT episode_id, message FROM jobs WHERE status='running'"):
+            if self._is_one_cpu_pack_row(j):
+                ids.add(j["episode_id"])
+        return ids
+
     def _kick_one_cpu(self):
         """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
         from . import episode_cpu
+        self._reap_dead_one_cpu_packs()
         if episode_cpu.one_cpu_on():
             ids = [r["id"] for r in self.db.q(
                 "SELECT id FROM episodes WHERE status='processing' ORDER BY queued, number, id")]
         else:
             ids = list(episode_cpu.episode_ids())
-        room = cloud.pack_limit("cpu")
         packing = getattr(self, "_one_cpu_packing", None)
         if packing is None:
             self._one_cpu_packing = packing = set()
-        room = max(0, room - len(packing))
+        room = max(0, cloud.pack_limit("cpu") - len(self._one_cpu_packs_in_flight()))
         sent = 0
         for eid in ids:
             if sent >= room:

@@ -725,6 +725,41 @@ def test_tick_does_not_requeue_a_live_starting_thread(tmp_path, monkeypatch):
     assert "worker thread died" in (row["message"] or "")
 
 
+def test_dead_sending_pack_is_reaped_before_kick_counts_it(tmp_path, monkeypatch):
+    """51 idle CPUs with 35 'sending episode_cpu' and no RunPod id: kick must not treat those as live packs."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.one_cpu_on", lambda: True)
+    monkeypatch.setattr("dubstudio.episode_cpu.wants", lambda episode_id: True)
+    monkeypatch.setattr("dubstudio.cloud.pack_limit", lambda kind: 2)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    ghost = db.insert("episodes", show_id=sid, number=97, status="processing",
+                      work_dir=str(tmp_path / "g"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=ghost, run=1, step="ingest", ord=1, status="done",
+              needs=[], resource="cpu")
+    gid = db.insert("jobs", episode_id=ghost, run=1, step="analyze", ord=2, status="running",
+                    needs=[], resource="cpu", started=time.time() - 400,
+                    message="sending episode_cpu to one rented machine")
+    live = db.insert("episodes", show_id=sid, number=24, status="processing",
+                     work_dir=str(tmp_path / "l"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=live, run=1, step="ingest", ord=1, status="done",
+              needs=[], resource="cpu")
+    hid = db.insert("jobs", episode_id=live, run=1, step="render", ord=2, status="waiting",
+                    needs=[], resource="cpu")
+    monkeypatch.setattr("dubstudio.episode_cpu.commands",
+                        lambda runner, j: ([("render", ["y"])], ["render"], ["render"]))
+    r = Runner(db)
+    started = []
+    r._start_episode_cpu = lambda *a, **k: started.append(a[0]["episode_id"])
+    r._kick_one_cpu()
+    th = r._job_threads.get(hid)
+    if th is not None:
+        th.join(2)
+    assert db.one("SELECT status FROM jobs WHERE id=?", (gid,))["status"] == "waiting"
+    assert started == [live]
+
+
 def test_one_cpu_pack_is_not_a_dead_worker(tmp_path, monkeypatch):
     """Sending one episode to a CPU takes minutes and has no RunPod id yet.
 
