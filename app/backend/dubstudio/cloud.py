@@ -486,8 +486,11 @@ def job_on_a_machine(job):
     if (job or {}).get("status") not in (None, "running", "needs_input"):
         return False
     msg = (job or {}).get("message") or ""
-    if msg.startswith("STEP "):
+    # "one CPU:" is written after the visit is posted. "sending" is still the website tar.
+    if msg.startswith("STEP ") or msg.startswith("one CPU:") or "on this episode's CPU" in msg:
         return True
+    if "waiting for a free machine" in msg.lower():
+        return False
     return bool(_watch_ids(job))
 
 

@@ -744,6 +744,67 @@ def test_tick_requeues_matching_wait_that_is_not_a_person(tmp_path, monkeypatch)
     assert j["status"] == "waiting" and j["attempt"] == 1
 
 
+def test_a_queued_cpu_visit_is_claimed_and_can_be_marked_done(tmp_path, monkeypatch):
+    """On a CPU but stored as queued: the finish scan never saw it, so it stayed queued."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=44, status="queued", queued=1,
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="running",
+              needs=[], resource="cpu", message="one CPU: mksrt_dub, mksrt_src")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._claim_cpu_episodes()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "processing"
+    db.update("jobs", db.one("SELECT id FROM jobs WHERE episode_id=?", (eid,))["id"],
+              status="done", progress=1)
+    r._episode_status()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "done"
+
+
+def test_queue_shows_a_cpu_visit_even_when_the_episode_row_is_queued(tmp_path, monkeypatch):
+    """51 episodes were on a CPU and stored as queued, so the board said waiting."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    on = db.insert("episodes", show_id=sid, number=44, status="queued", queued=1,
+                   work_dir=str(tmp_path / "a"), output_dir=str(tmp_path / "oa"))
+    db.insert("jobs", episode_id=on, run=1, step="scene_edit", ord=1, status="running",
+              needs=[], resource="cpu",
+              message="one CPU: scene_edit, translate, before_render",
+              params={"cloud_watch": {"ids": ["cpu-44"], "visit_name": "episode_cpu"}})
+    idle = db.insert("episodes", show_id=sid, number=71, status="queued", queued=2,
+                     work_dir=str(tmp_path / "b"), output_dir=str(tmp_path / "ob"))
+    db.insert("jobs", episode_id=idle, run=1, step="mksrt_dub", ord=1, status="waiting",
+              needs=[], resource="cpu", message="")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    view = r.queue_view(db)
+    assert [e["number"] for e in view["working"]] == [44]
+    assert view["working"][0]["step_message"].startswith("one CPU:")
+    assert [e["number"] for e in view["waiting"]] == [71]
+
+
+def test_retry_of_fail_line_starts_at_that_step_not_the_visit_head(tmp_path, monkeypatch):
+    """Retry on 'FAIL sharpness' must not set Whisper back to waiting."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=46, status="failed",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    head = db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="failed",
+                     needs=[], resource="cpu", message="FAIL sharpness")
+    sharp = db.insert("jobs", episode_id=eid, run=1, step="sharpness", ord=5, status="failed",
+                      needs=[], resource="cpu", message="sharpness failed")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r._room_for = lambda ep_id: False
+    r.retry(head)
+    assert db.one("SELECT status FROM jobs WHERE id=?", (head,))["status"] == "failed"
+    assert db.one("SELECT status, message FROM jobs WHERE id=?", (sharp,))["status"] == "waiting"
+
+
 def test_queue_view_loads_every_episode_jobs_in_two_queries(tmp_path, monkeypatch):
     """GET /api/queue used one jobs query per row and held the process lock that long (P5)."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
