@@ -156,3 +156,33 @@ def test_a_one_cpu_review_wait_is_ready_for_review_not_check_matching():
     assert display_status("needs_input", matching) == "needs_input"
     story = [{"step": "story_beat", "status": "needs_input", "message": "Story is not matching this source video"}]
     assert display_status("needs_input", story) == "needs_input"
+
+
+def test_a_step_is_done_only_when_its_files_are_stored(tmp_path, monkeypatch):
+    """BTR DE motion lost the English SRT: translate was marked done though R2 never had the file."""
+    from dubstudio import runner as runner_mod
+    W, O = tmp_path / "w", tmp_path / "o"
+    W.mkdir(); O.mkdir()
+    stored = set()
+    monkeypatch.setattr(runner_mod.storage, "work_key", lambda show, ep, rel: "w/" + rel)
+    monkeypatch.setattr(runner_mod.storage, "out_key", lambda show, ep, rel: "o/" + rel)
+    monkeypatch.setattr(runner_mod.storage, "head", lambda key: {"size": 9} if key in stored else None)
+    r = _runner(_DB([]))
+    sets = []
+    r._set = lambda j, **k: sets.append((j["step"], k.get("status"), k.get("message")))
+    ep = {"work_dir": str(W), "output_dir": str(O)}
+    translate = {"step": "translate", "params": {"cmd": ["x", "translate", "--out", str(O / "B_EP1_DE_english_google.srt")]}}
+    groups = {"step": "groups", "params": {"cmd": ["x"]}}
+
+    assert not r._done_if_stored(translate, {}, ep, check_out=True)
+    assert sets[-1][1] == "running" and "B_EP1_DE_english_google.srt" in sets[-1][2]
+    stored.add("o/B_EP1_DE_english_google.srt")
+    assert r._done_if_stored(translate, {}, ep, check_out=True)
+    assert sets[-1][1] == "done"
+
+    assert not r._done_if_stored(groups, {}, ep, final=True)
+    assert sets[-1][1] == "failed" and "manifest_groups.json" in sets[-1][2]
+    (W / "manifest_groups.json").write_text("{}")
+    assert r._done_if_stored(groups, {}, ep)
+    # Visits from before the /out upload are not held on /out files.
+    assert r._step_missing_files({"step": "translate", "params": {"cmd": ["--out", str(O / "x.srt")]}}, {}, ep) == []

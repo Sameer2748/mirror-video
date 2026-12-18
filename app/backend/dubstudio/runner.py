@@ -2309,12 +2309,12 @@ class Runner:
         self._pull_work_sync(show, ep)
         by = self._jobs_by_step(j)
         self._paint_one_cpu_step(j, text, by)
+        check_out = self._visit("live", j["episode_id"]) is not None
         for name in episode_cpu.finished_names(watch.get("order") or [], watch.get("covered") or [], text):
             sj = by.get(name)
             if not sj or sj["id"] == j["id"] or sj["status"] in DONE:
                 continue
-            self._set(sj, status="done", progress=1, finished=now(),
-                      message="done on this episode's CPU")
+            self._done_if_stored(sj, show, ep, check_out)
         if text.strip() == "STEP wait_review":
             self._pull_edit_list(show, ep)
             # The sheet step already finished. Leave the RunPod watch on this row, but do not
@@ -2806,8 +2806,74 @@ class Runner:
         qc = [ln.strip() for ln in lines if ln.startswith("QC ") and "FAIL" in ln]
         return "; ".join(qc)[:180]
 
+    # Small work files each step leaves for later steps. They come back in work_sync.tar.gz after
+    # every step. prep.json is not listed: a big one is not in the tar.
+    STEP_WORK_JSON = {
+        "sentences_src": ("sentences_src.json",), "sentences_dub": ("sentences_dub.json",),
+        "analyze": ("config.json",), "sheet": ("rows.json",), "manifest": ("manifest.json",),
+        "lipsync": ("lipsync.json",), "groups": ("manifest_groups.json",),
+        "lip_gpu": ("lips_nets/ranges.json",), "library": ("broll_library/broll_library.json",),
+    }
+
+    def _step_missing_files(self, sj, show, ep, check_out=False):
+        """Files this finished step should have left in storage and that are not there yet."""
+        W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
+        need = [("json", rel) for rel in self.STEP_WORK_JSON.get(sj.get("step"), ())]
+        cmd = [str(c) for c in (((sj.get("params") or {}) or {}).get("cmd") or [])]
+        if "--out" in cmd[:-1]:
+            p = Path(cmd[cmd.index("--out") + 1])
+            if p.suffix.lower() == ".srt":
+                if str(p).startswith(str(W) + "/"):
+                    need.append(("work", p.relative_to(W).as_posix()))
+                elif check_out and str(p).startswith(str(O) + "/"):
+                    need.append(("out", p.name))
+
+        def stored(kind, rel):
+            if kind == "json" and (W / rel).is_file():
+                return True
+            try:
+                key = storage.out_key(show, ep, rel) if kind == "out" else storage.work_key(show, ep, rel)
+                return bool(storage.head(key))
+            except Exception:
+                return False
+        return [rel for kind, rel in need if not stored(kind, rel)]
+
+    def _done_if_stored(self, sj, show, ep, check_out=False, final=False):
+        """Done only when the step's files are in storage. At the end of the visit a missing file fails it."""
+        missing = self._step_missing_files(sj, show, ep, check_out)
+        if not missing:
+            self._set(sj, status="done", progress=1, finished=now(), message="done on this episode's CPU")
+            return True
+        if final:
+            self._set(sj, status="failed", finished=now(),
+                      message=f"finished on the CPU but not in storage: {', '.join(missing)}"[:300])
+        else:
+            msg = f"finished on the CPU; waiting for {', '.join(missing)} in storage"[:300]
+            if (sj.get("message") or "") != msg:
+                self._set(sj, status="running", started=sj.get("started") or now(), message=msg)
+        return False
+
+    def _close_cpu_visit(self, j, watch):
+        """A finished CPU visit: every step it ran is done if its files are stored, failed if not."""
+        show, ep, _ = self.episode_context(j["episode_id"])
+        check_out = self._visit("live", j["episode_id"]) is not None
+        try:
+            self._pull_work_sync(show, ep)
+        except Exception:
+            pass
+        by = self._jobs_by_step(j)
+        for name in watch.get("covered") or []:
+            sj = by.get(name)
+            if not sj or sj["id"] == j["id"] or sj["status"] in DONE or sj["status"] == "failed":
+                continue
+            self._done_if_stored(sj, show, ep, check_out, final=True)
+
     def _finish_cloud_watch(self, j, watch):
         if watch.get("visit_name") == "episode_cpu":
+            try:
+                self._close_cpu_visit(j, watch)
+            except Exception as ex:
+                print(f"closing CPU visit of episode {j['episode_id']}: {ex}", flush=True)
             self._visit("close", j["episode_id"], "done", runpod_ids=watch.get("ids") or None)
         ids = watch.get("to_mark") or []
         if ids:
