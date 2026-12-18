@@ -1629,6 +1629,26 @@ class Runner:
             self._pack_one_cpu(head, named, covered, order)
             sent += 1
 
+    def _deps_through_skipped(self, j):
+        """A skipped step still waits for what it needed. Bookends is skipped at run creation,
+        and trans_plan (needs bookends) used to start before render had written anything."""
+        if not j.get("needs"):
+            return []
+        rows = {r["step"]: r for r in self.db.q(
+            "SELECT step, status, needs FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))}
+        out, seen, todo = [], set(), list(j["needs"])
+        while todo:
+            name = todo.pop(0)
+            if name in seen or name not in rows:
+                continue
+            seen.add(name)
+            row = rows[name]
+            if row["status"] == "skipped" and row.get("needs"):
+                todo.extend(row["needs"])
+                continue
+            out.append(row)
+        return out
+
     @staticmethod
     def _pack_failed(jobs):
         """This run's tar could not be built. Packing the next step would hit the same error; wait for Retry."""
@@ -1773,8 +1793,7 @@ class Runner:
                 self._set(j, status="cancelled", message="superseded by a newer run")
                 self._release_runpod(j)
                 continue
-            deps = self.db.q(f"SELECT step,status FROM jobs WHERE episode_id=? AND run=? AND step IN "
-                             f"({','.join('?' * len(j['needs']))})", [j["episode_id"], j["run"], *j["needs"]]) if j["needs"] else []
+            deps = self._deps_through_skipped(j)
             if any(d["status"] in ("failed", "cancelled", "blocked") for d in deps):
                 if j["status"] != "blocked":
                     self._set(j, status="blocked", message="waiting for a failed step")
