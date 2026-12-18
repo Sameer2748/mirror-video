@@ -276,6 +276,8 @@ class Runner:
             storage.drop_cloud_work(show, ep)
         except Exception:
             pass
+        for old in self.db.q("SELECT * FROM jobs WHERE episode_id=?", (ep_id,)):
+            self._release_runpod(old)
         ctx, plan = pipeline_steps.plan(show, ep, assets)
         with self.lock:
             run = (self.db.one("SELECT MAX(run) AS r FROM jobs WHERE episode_id=?", (ep_id,))["r"] or 0) + 1
@@ -1166,6 +1168,46 @@ class Runner:
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         if j and j["status"] in ("waiting", "needs_input", "running", "blocked"):
             self._set(j, status="cancelled", finished=now(), message="cancelled")
+            self._release_runpod(j)
+
+    def _release_runpod(self, j, keep=()):
+        """Stop the RunPod jobs this row still holds. A cancelled or replaced row is never read again."""
+        from . import cloud
+        watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+        ids = [i for i in (watch.get("ids") or []) if i not in keep]
+        if not ids:
+            return 0
+        kind = watch.get("kind") or cloud.kind_for(j.get("step")) or "cpu"
+        for jid in ids:
+            try:
+                cloud.cancel(jid, kind=kind)
+            except Exception:
+                pass
+        prm = dict(j.get("params") or {})
+        prm.pop("cloud_watch", None)
+        self.db.update("jobs", j["id"], params=prm)
+        j["params"] = prm
+        return len(ids)
+
+    def _release_abandoned_runpod(self):
+        """Cancelled, failed, and old-run rows keep their RunPod ids. Nobody polls them, so the CPU runs on."""
+        last = getattr(self, "_abandoned_scan_at", 0)
+        if now() - last < 60:
+            return 0
+        self._abandoned_scan_at = now()
+        live = set()
+        for j in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')"):
+            live.update(((j.get("params") or {}) or {}).get("cloud_watch", {}).get("ids") or [])
+        since = now() - 6 * 3600
+        n = 0
+        for j in self.db.q(
+                "SELECT * FROM jobs WHERE status IN ('cancelled','failed') "
+                "AND COALESCE(finished, started, created) > ? AND params LIKE ?",
+                (since, '%"cloud_watch"%')):
+            n += self._release_runpod(j, keep=live)
+        if n:
+            print(f"runpod: cancelled {n} job(s) the website no longer follows", flush=True)
+        return n
 
     def cancel_run(self, ep_id):
         run = self.latest_run(ep_id)
@@ -1557,6 +1599,8 @@ class Runner:
                 "SELECT * FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id", (eid, run)) if run else []
             if any(row["status"] == "running" for row in jobs):
                 continue
+            if self._pack_failed(jobs):
+                continue
             if any(((row.get("params") or {}) or {}).get("cloud_watch", {}).get("ids")
                    for row in jobs if row["status"] in ("running", "needs_input")):
                 continue
@@ -1582,21 +1626,42 @@ class Runner:
                 continue
             if head["step"] not in covered and head["step"] != "render":
                 continue
-            print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
-            self._one_cpu_packing.add(eid)
-            def go(head=head, named=named, covered=covered, order=order, eid=eid):
-                try:
-                    self._start_episode_cpu(head, named, covered, order)
-                finally:
-                    self._one_cpu_packing.discard(eid)
-            th = threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}")
-            # The tick's watchdog only knows threads stored here. This pack sits on
-            # "sending" for minutes with no RunPod id yet; an untracked thread was
-            # reset every 30s and the episode packed again from the top.
-            with self.lock:
-                self._job_threads[head["id"]] = th
-            th.start()
+            self._pack_one_cpu(head, named, covered, order)
             sent += 1
+
+    @staticmethod
+    def _pack_failed(jobs):
+        """This run's tar could not be built. Packing the next step would hit the same error; wait for Retry."""
+        return any(row.get("status") == "failed"
+                   and (row.get("message") or "").startswith("could not send to a CPU")
+                   for row in jobs or [])
+
+    def _pack_one_cpu(self, head, named, covered, order):
+        """Build and post this episode's tar on its own thread. A pack error fails this episode only."""
+        eid = head["episode_id"]
+        print(f"one CPU: sending episode {eid} ({len(named)} steps)", flush=True)
+        if getattr(self, "_one_cpu_packing", None) is None:
+            self._one_cpu_packing = set()
+        self._one_cpu_packing.add(eid)
+
+        def go():
+            try:
+                self._start_episode_cpu(head, named, covered, order)
+            except Exception as ex:
+                print(f"one CPU: episode {eid} could not be sent: {ex}", flush=True)
+                fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (head["id"],))
+                if fresh and fresh["status"] in ("running", "waiting"):
+                    self._set(fresh, status="failed", finished=now(),
+                              message=f"could not send to a CPU: {ex}"[:400])
+            finally:
+                self._one_cpu_packing.discard(eid)
+        th = threading.Thread(target=go, daemon=True, name=f"one-cpu-{eid}")
+        # The tick's watchdog only knows threads stored here. This pack sits on
+        # "sending" for minutes with no RunPod id yet; an untracked thread was
+        # reset every 30s and the episode packed again from the top.
+        with self.lock:
+            self._job_threads[head["id"]] = th
+        th.start()
 
     def _claim_cpu_episodes(self):
         """A CPU visit stored as queued never gets closed, so a finished job stays running.
@@ -1624,6 +1689,7 @@ class Runner:
         self._release_person_gates()
         self._relabel_cpu_failures()
         self._close_renders_already_in_cloud()
+        self._release_abandoned_runpod()
         self._enforce_cap()
         # Lip waiters past LIP_MAX hold Working with no box. Park the extra ones so
         # the line can use idle CPUs for sheet/match. They resume when a lip slot frees.
@@ -1704,7 +1770,9 @@ class Runner:
                 continue
             latest = self.latest_run(j["episode_id"])
             if j["run"] != latest:
-                self._set(j, status="cancelled", message="superseded by a newer run"); continue
+                self._set(j, status="cancelled", message="superseded by a newer run")
+                self._release_runpod(j)
+                continue
             deps = self.db.q(f"SELECT step,status FROM jobs WHERE episode_id=? AND run=? AND step IN "
                              f"({','.join('?' * len(j['needs']))})", [j["episode_id"], j["run"], *j["needs"]]) if j["needs"] else []
             if any(d["status"] in ("failed", "cancelled", "blocked") for d in deps):
@@ -2118,6 +2186,9 @@ class Runner:
             if j["step"] == "facemap":
                 return False
             return j["step"] in (watch.get("covered") or [])
+        if self._pack_failed(self.db.q(
+                "SELECT status, message FROM jobs WHERE episode_id=? AND run=?", (j["episode_id"], j["run"]))):
+            return True
         by = self._jobs_by_step(j)
         self._skip_en_subs_job(by)
         self._skip_bookends_job(by)
@@ -2138,7 +2209,7 @@ class Runner:
         start_step = waiting_named[0] if waiting_named else covered[0]
         if j["step"] != start_step:
             return True
-        self._start_episode_cpu(j, named, covered, order)
+        self._pack_one_cpu(j, named, covered, order)
         return True
 
     def _start_episode_cpu(self, j, named, covered, order):

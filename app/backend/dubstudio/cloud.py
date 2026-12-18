@@ -2069,7 +2069,8 @@ def _steps_that_write(rel):
         return set()
     src = "_en" in name or "_src" in name or name.endswith("_us.srt")
     if "sentences" in name:
-        return {"sentences_src"} if src else {"sentences_dub"}
+        # mksrt.py writes <base>_sentences.srt next to <base>.srt; words reads it before sentences_* runs.
+        return {"mksrt_src", "sentences_src"} if src else {"mksrt_dub", "sentences_dub"}
     if src:
         return {"mksrt_src", "words_src"}
     return {"mksrt_dub", "words_dub"}
