@@ -113,3 +113,20 @@ def test_not_found_rows_are_the_decision_gaps(tmp_path):
     assert dec.not_found_rows(tmp_path) == []
     (tmp_path / "decisions.json").write_text(json.dumps({"gap": {"12": "no footage", "3": "no footage"}}))
     assert dec.not_found_rows(tmp_path) == [3, 12]
+
+
+def test_one_cpu_payload_sends_out_file_uploads(monkeypatch):
+    """English SRT and the review sheets live in /out; the worker must PUT them itself."""
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud.storage, "presign", lambda key, *a, **k: "https://put/" + key)
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: "w/" + rel)
+    monkeypatch.setattr(cloud.storage, "out_key", lambda show, ep, rel: "o/" + rel)
+    monkeypatch.setattr(cloud, "_work_srt_names", lambda show, ep: [])
+    show = {"code": "BTRDEMOTION", "profile": {"file_prefix": "{SHOW}_EP{N}_{D}", "labels": "DE,US",
+                                               "mapping_name": "{show}_ep{N}_{d}_{s}_mapping.xlsx"}}
+    _, out = cloud._loose_output_puts(show, {"number": 57})
+    for n in ("BTRDEMOTION_EP57_DE_english_google.srt", "btrdemotion_ep57_de_us_mapping.xlsx",
+              "btrdemotion_ep57_dynamic_groups_review.xlsx", "btrdemotion_ep57_lipsync_review.xlsx"):
+        assert n in out
+    compile(cloud.CHAIN_DRIVER, "_cloud_chain.py", "exec")
+    assert "OUT PUT" in cloud.CHAIN_DRIVER

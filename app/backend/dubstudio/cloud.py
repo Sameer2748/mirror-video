@@ -3167,10 +3167,14 @@ def _loose_output_puts(show, ep):
         from . import presets
         prof = (show or {}).get("profile") or {}
         if prof.get("file_prefix") and prof.get("labels"):
-            for name in presets.names(show["code"], ep["number"], prof).values():
-                if name:
-                    out[Path(name).name] = storage.presign(
-                        storage.out_key(show, ep, Path(name).name), SIGN_S, method="PUT")
+            names = [n for n in presets.names(show["code"], ep["number"], prof).values() if n]
+            mapping = presets.names(show["code"], ep["number"], prof).get("mapping") or ""
+            if re.search(r"_[a-z]{2}_[a-z]{2}_mapping[^/]*\.xlsx$", mapping):
+                for kind in ("dynamic_groups_review", "lipsync_review"):
+                    names.append(re.sub(r"_[a-z]{2}_[a-z]{2}_mapping[^/]*\.xlsx$", f"_{kind}.xlsx", mapping))
+            for name in names:
+                out[Path(name).name] = storage.presign(
+                    storage.out_key(show, ep, Path(name).name), SIGN_S, method="PUT")
     except Exception:
         pass
     return work, out
@@ -3686,6 +3690,8 @@ def post_status(text):
     except Exception as e:
         print("status: %s" % e, flush=True)
 
+OUT_SENT = {}
+
 def push_work():
     """Each finished step copies its small work files to R2. The editor and the next
     machine read them from there, not from this CPU's disk. SRTs are also PUT as their
@@ -3747,6 +3753,23 @@ def push_work():
             print("LOOSE PUT %s %s bytes" % (rel, len(data)), flush=True)
         except Exception as e:
             print("LOOSE PUT %s %s" % (rel, e), flush=True)
+    # Translate and the sheets write to /out. A check on a later machine needs them in R2,
+    # and /out only comes back when the whole visit succeeds.
+    for name, put in (jobs.get("out_puts") or {}).items():
+        fp = next((p for p in (os.path.join("/out", name), os.path.join("/work", name)) if os.path.isfile(p)), None)
+        if not (put and fp):
+            continue
+        try:
+            stamp = (os.path.getsize(fp), os.path.getmtime(fp))
+            if stamp[0] < 32 or OUT_SENT.get(name) == stamp:
+                continue
+            data = open(fp, "rb").read()
+            req = urllib.request.Request(put, data=data, method="PUT")
+            urllib.request.urlopen(req, timeout=180).read()
+            OUT_SENT[name] = stamp
+            print("OUT PUT %s %s bytes" % (name, len(data)), flush=True)
+        except Exception as e:
+            print("OUT PUT %s %s" % (name, e), flush=True)
 
 def pull_saved_work():
     """A retry starts on an empty disk. The last visit uploaded its json and srt as one tar."""
@@ -4002,9 +4025,12 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
                 storage.work_key(show, ep, "one_cpu_status.txt"), SIGN_S, method="PUT")
             payload["work_sync_put"] = storage.presign(
                 storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S, method="PUT")
-            loose_work, _loose_out = _loose_output_puts(show, ep)
+            loose_work, loose_out = _loose_output_puts(show, ep)
             if loose_work:
                 payload["loose_puts"] = loose_work
+            out_puts = {n: u for n, u in loose_out.items() if not n.lower().endswith(".mp4")}
+            if out_puts:
+                payload["out_puts"] = out_puts
             srt_puts = {}
             for srt_name in _work_srt_names(show, ep):
                 srt_puts[srt_name] = storage.presign(
