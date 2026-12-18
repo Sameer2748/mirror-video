@@ -255,3 +255,15 @@ def test_a_lost_earlier_file_restarts_the_episode_once():
     assert notes["status"] == "queued" and notes["resume"] is None and notes["note"].startswith(r.SCRATCH_NOTE)
     assert db.rows[5]["status"] == "cancelled"
     assert not r._restart_from_scratch(1793, "prep.json was not in storage")
+
+
+def test_cpu_holders_count_review_waits_and_records(monkeypatch):
+    """A CPU waiting at review sits on a needs_input row; it still holds one of the 52 CPUs."""
+    from dubstudio import runner as runner_mod
+    rows = [{"id": 1, "episode_id": 3, "status": "needs_input", "message": "ready for review",
+             "params": {"cloud_watch": {"ids": ["rp3"]}}},
+            {"id": 2, "episode_id": 4, "status": "running", "message": "sending episode_cpu", "params": {}}]
+    r = _runner(_DB(rows))
+    r._visit = lambda fn, *a, **k: {1, 2} if fn == "holding_cpu" else None
+    monkeypatch.setattr(runner_mod.cloud, "job_on_a_machine", lambda j: bool(((j.get("params") or {}).get("cloud_watch") or {}).get("ids")))
+    assert r._cpu_holders() == {1, 2, 3}
