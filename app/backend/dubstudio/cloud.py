@@ -3941,6 +3941,9 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
                 exact[token] = key
                 kept[token] = path
                 continue
+            if Path(rel).name == "dub_preview.m4a":
+                log("dub preview is only for the editor; this visit does not download it")
+                continue
             if readers or _missing_get_is_fatal(name, path):
                 raise RuntimeError(
                     f"retry needs {rel} from the previous step and it is not in R2. "
@@ -3954,6 +3957,9 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
             # Config and the asset list name every input. A translate retry does not
             # open the dub audio. A missing file blocks the pack only when a command
             # in this job actually reads it.
+            if p.name == "dub_preview.m4a":
+                log("dub preview is only for the editor; this visit does not download it")
+                continue
             if used and _missing_get_is_fatal(name, path):
                 raise RuntimeError(
                     f"retry needs {p.name} from the previous step and it is not in R2. "
