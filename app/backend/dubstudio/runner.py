@@ -269,7 +269,7 @@ class Runner:
             if not self._suspect(key, self.RELEASE_AFTER_S):
                 continue
             self._release_cpu_for_person(a, watch, rows, text, show, ep)
-            out.append(f"episode {eid}: CPU released while {gate[1]} waits for a person")
+            out.append(f"episode {eid}: CPU released while {gate[1]['step']} waits for a person")
         sus = self.__dict__.get("_suspects", {})
         for key in [k for k in sus if isinstance(k, tuple) and k[:1] == ("release",)]:
             if key not in seen_now:
