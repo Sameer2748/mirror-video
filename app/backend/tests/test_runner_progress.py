@@ -1562,6 +1562,58 @@ def test_worker_thread_dead_is_false_while_cloud_watch_ids_exist(tmp_path, monke
     assert r._worker_thread_dead(j) is False
 
 
+def test_painted_cpu_step_is_not_a_dead_worker_thread(tmp_path, monkeypatch):
+    """BTR 76–79: lip_gpu is running because the one-CPU visit said STEP lip_gpu.
+
+    That row has no website thread and no RunPod id. The id is on the visit head,
+    which is still IN_PROGRESS. Resetting lip_gpu to 'worker thread died' was wrong."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BTR", code="BTRDEMOTION", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=76, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="running",
+              needs=[], resource="cpu", message="STEP lip_gpu", started=time.time() - 400,
+              params={"cloud_watch": {"ids": ["cpu-76"], "visit_name": "episode_cpu",
+                                      "runpod_state": "IN_PROGRESS"}})
+    lip = db.insert("jobs", episode_id=eid, run=1, step="lip_gpu", ord=8, status="running",
+                    needs=[], resource="cpu", message="on this episode's CPU",
+                    started=time.time() - 200)
+    r = Runner(db)
+    row = db.one("SELECT * FROM jobs WHERE id=?", (lip,))
+    assert r._worker_thread_dead(row) is False
+
+
+def test_queue_working_matches_runpod_in_progress(tmp_path, monkeypatch):
+    """Working is who RunPod has IN_PROGRESS, including a review wait that still holds the CPU.
+
+    A posted ticket (one CPU: + IN_QUEUE) stays in the line. A COMPLETED visit does not."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BTR", code="BTRDEMOTION", folder=str(tmp_path), profile={})
+
+    def ep(number, status, step, job_status, message, state):
+        eid = db.insert("episodes", show_id=sid, number=number, status=status, queued=number,
+                        work_dir=str(tmp_path / str(number)), output_dir=str(tmp_path / "o"))
+        db.insert("jobs", episode_id=eid, run=1, step=step, ord=1, status=job_status,
+                  needs=[], resource="cpu", message=message,
+                  params={"cloud_watch": {"ids": [f"cpu-{number}"], "visit_name": "episode_cpu",
+                                          "runpod_state": state}})
+        return eid
+
+    ep(76, "processing", "mksrt_dub", "running", "STEP lip_gpu", "IN_PROGRESS")
+    ep(35, "queued", "mksrt_dub", "needs_input",
+       "ready for review: open the editor, check the clips, then press Render", "IN_PROGRESS")
+    ep(55, "processing", "translate", "running", "one CPU: translate, render", "IN_QUEUE")
+    ep(52, "processing", "check", "running", "one CPU: check", "COMPLETED")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    view = r.queue_view(db)
+    assert [e["number"] for e in view["working"]] == [35, 76]
+    assert [e["number"] for e in view["waiting"]] == [52, 55]
+
+
 def test_tick_marks_a_finished_episode_done_before_it_packs_anyone(tmp_path, monkeypatch):
     """BOD ep3 had every job done and still sat Working while other eps held the tick."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)

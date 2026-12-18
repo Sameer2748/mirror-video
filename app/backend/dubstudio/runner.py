@@ -1655,9 +1655,13 @@ class Runner:
             jobs = []
         if jobs:
             self._reap_cloud_jobs(jobs)
+        self._reap_queued_cpu_watches()
+        if processing:
             jobs = self.db.q(
                 f"SELECT * FROM jobs WHERE status IN ('waiting','running','needs_input','blocked') "
                 f"AND episode_id IN ({ph}) ORDER BY episode_id, run, ord", processing)
+        else:
+            jobs = []
         self._keep_awake(any(j["status"] == "running" for j in jobs))     # not for steps parked behind the review
         if not jobs:
             self._yield_unsent_visits()
@@ -1985,6 +1989,33 @@ class Runner:
             reaped.add(j["id"])
         return reaped
 
+    def _painted_by_live_cpu_visit(self, j):
+        """The one-CPU visit paints the current step as running. That row has no thread of its own.
+
+        The RunPod id lives on the visit head. Treating lip_gpu / check as a dead
+        website thread put "the worker thread died" on BTR 68 and 76–79 while
+        those CPUs were still IN_PROGRESS on that step."""
+        eid = j.get("episode_id")
+        step = j.get("step")
+        if not eid or not step or not getattr(self, "db", None):
+            return False
+        try:
+            rows = self.db.q(
+                "SELECT id, message, params FROM jobs WHERE episode_id=? "
+                "AND status IN ('running','needs_input')", (eid,))
+        except Exception:
+            return False
+        for row in rows or []:
+            if row.get("id") == j.get("id"):
+                continue
+            watch = ((row.get("params") or {}) or {}).get("cloud_watch") or {}
+            if watch.get("visit_name") != "episode_cpu" or not watch.get("ids"):
+                continue
+            text = (row.get("message") or "").strip()
+            if text == f"STEP {step}" or text == f"FAIL {step}":
+                return True
+        return False
+
     def _worker_thread_dead(self, j):
         """True when a running job has no live thread and has had time to start one."""
         started = j.get("started")
@@ -1992,6 +2023,8 @@ class Runner:
             return False
         watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
         if watch.get("ids"):
+            return False
+        if self._painted_by_live_cpu_visit(j):
             return False
         if j.get("episode_id") in (getattr(self, "_one_cpu_packing", None) or ()):
             return False
@@ -2009,6 +2042,22 @@ class Runner:
         prm["cloud_watch"] = watch
         self.db.update("jobs", j["id"], params=prm)
         j["params"] = prm
+
+    def _reap_queued_cpu_watches(self):
+        """Queued episodes are outside the processing tick, so a CPU already in the visit never updated.
+
+        BTR 42–75 sat IN_PROGRESS on RunPod (ready for review, still inside wait_review)
+        while the board left them in the waiting line. Poll those watches too."""
+        rows = self.db.q(
+            "SELECT j.* FROM jobs j JOIN episodes e ON e.id = j.episode_id "
+            "WHERE e.status = 'queued' AND j.status IN ('running', 'needs_input')")
+        watched = []
+        for j in rows or []:
+            watch = ((j.get("params") or {}) or {}).get("cloud_watch") or {}
+            if watch.get("ids"):
+                watched.append(j)
+        if watched:
+            self._reap_cloud_jobs(watched)
 
     def _reap_cloud_jobs(self, jobs):
         """Poll stored RunPod ids. Close the row when the machine finished (or R2 already has the files)."""

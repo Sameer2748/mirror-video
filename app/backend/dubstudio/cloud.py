@@ -494,25 +494,33 @@ def job_on_a_machine(job):
     return bool(_watch_ids(job))
 
 
-def executing_on_cpu(job):
-    """True only when a worker is actually running this episode.
-
-    Posted (`one CPU:`) and `waiting for a free machine` are still in the queue.
-    The processing list is this set, not a second list."""
-    if (job or {}).get("status") != "running":
-        return False
-    msg = (job or {}).get("message") or ""
-    if msg.startswith("FAIL") or msg.startswith("sending") or "waiting for a free machine" in msg.lower():
-        return False
-    if msg.startswith("STEP ") or "on this episode's CPU" in msg:
-        return True
+def _runpod_state(job):
     params = (job or {}).get("params") or {}
     if isinstance(params, str):
         try:
             params = json.loads(params)
         except (TypeError, ValueError):
             params = {}
-    return ((params or {}).get("cloud_watch") or {}).get("runpod_state") == "IN_PROGRESS"
+    return ((params or {}).get("cloud_watch") or {}).get("runpod_state") or ""
+
+
+def executing_on_cpu(job):
+    """True only when a RunPod worker is actually in this episode.
+
+    IN_PROGRESS is the list, including a visit parked on review while the CPU
+    is still inside wait_review, and a FAIL line whose worker has not exited.
+    Posted (`one CPU:` with no state, or IN_QUEUE) stays in the waiting line."""
+    state = _runpod_state(job)
+    if state == "IN_PROGRESS":
+        return True
+    if state in ("IN_QUEUE", "COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
+        return False
+    if (job or {}).get("status") != "running":
+        return False
+    msg = (job or {}).get("message") or ""
+    if msg.startswith("FAIL") or msg.startswith("sending") or "waiting for a free machine" in msg.lower():
+        return False
+    return msg.startswith("STEP ") or "on this episode's CPU" in msg
 
 
 def episodes_on_a_machine(jobs):
