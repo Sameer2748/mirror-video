@@ -1912,32 +1912,100 @@ def work_or_out_in_cloud(show, ep, rel):
     return False
 
 
+def _note_r2_get(ep, rel):
+    """Remember a work file the worker must GET. This website does not download it."""
+    bag = ep.setdefault("_r2_gets", [])
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    if rel and rel not in bag:
+        bag.append(rel)
+
+
+def work_get_url(show, ep, rel):
+    """Signed GET for one work file already in R2. None when the object is not there."""
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    name = Path(rel).name
+    keys = [storage.work_key(show, ep, rel), storage.out_key(show, ep, name)]
+    if "/" not in rel:
+        keys.append(storage.work_key(show, ep, name))
+    for key in keys:
+        try:
+            if storage.head(key):
+                return storage.presign(key, SIGN_S)
+        except Exception:
+            continue
+    return None
+
+
+def r2_work_places(show, ep):
+    """Place list so the CPU downloads work files from R2 straight into /work."""
+    place = []
+    for rel in ep.get("_r2_gets") or []:
+        url = work_get_url(show, ep, rel)
+        if not url:
+            continue
+        rel = str(rel).replace("\\", "/").lstrip("/")
+        place.append({"name": Path(rel).name, "dests": [f"/work/{rel}"], "url": url})
+    return place
+
+
+def _read_config_for_links(show, ep, W, log):
+    """One small GET of config.json so this box can sign the video links named inside it.
+
+    The rest of the work folder stays in R2. The CPU downloads those by link."""
+    dest = Path(W) / CONFIG
+    if dest.is_file():
+        return
+    key = storage.work_key(show, ep, CONFIG)
+    try:
+        if not storage.head(key):
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        storage.download(key, dest)
+        log("read config.json from storage so the video links can be signed")
+    except Exception as ex:
+        log(f"could not read config.json link: {ex}")
+
+
 def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
-    """Fetch small JSON from R2 if this box needs it to pack. Previous-step videos/SRTs stay in R2
-    as signed GET links — the rented CPU fetches them. Refuse to send if those links cannot exist."""
+    """Do not download the episode onto this website. Files already in R2 go to the CPU as links.
+
+    Refuse to send only when a required file is neither here nor in R2."""
     W = Path(ep["work_dir"])
     need = list(required_work_files(name))
     for n in extra or ():
         if n and n not in need:
             need.append(n)
-    want_list = "manifest_groups.json" in need
-    json_need = [n for n in need if Path(n).suffix.lower() not in GET_EXT]
-    # A 32-step pack called this again for every step and re-downloaded the same
-    # tar (BOD ep15: 180 times, no POST). Files already on this box stay.
-    already = bool(json_need) and all((W / n).is_file() for n in json_need)
-    if not already:
-        try:
-            storage.fetch_work_files(
-                show, ep, log=log, force=True, need_edit_list=want_list, need_files=json_need)
-        except Exception as ex:
-            log(f"could not fetch work files: {ex}")
-    if want_list:
+    _read_config_for_links(show, ep, W, log)
+    if "manifest_groups.json" in need:
         storage.promote_edit_list(W)
     missing = []
+    linked = []
+    only_in_old_tar = []
     for n in need:
         if (W / n).is_file():
             continue
-        if Path(n).suffix.lower() in GET_EXT and work_or_out_in_cloud(show, ep, n):
+        if work_or_out_in_cloud(show, ep, n):
+            _note_r2_get(ep, n)
+            linked.append(n)
+            continue
+        only_in_old_tar.append(n)
+    if only_in_old_tar:
+        # Loose object missing. One unpack of the newest work tar can still hold it.
+        try:
+            storage.fetch_work_files(
+                show, ep, log=log, force=True, need_edit_list="manifest_groups.json" in only_in_old_tar,
+                need_files=only_in_old_tar)
+        except Exception as ex:
+            log(f"could not fetch work files: {ex}")
+        if "manifest_groups.json" in need:
+            storage.promote_edit_list(W)
+    if linked:
+        log(f"{len(linked)} work file link(s), not downloaded onto this website")
+    for n in only_in_old_tar:
+        if (W / n).is_file():
+            continue
+        if work_or_out_in_cloud(show, ep, n):
+            _note_r2_get(ep, n)
             continue
         missing.append(n)
     if missing:
@@ -3155,6 +3223,12 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
             for item, token in zip(job["place"], ready):
                 item["url"] = job["files"][token]
             log(f"{len(ready)} big input file(s) ready in the cloud")
+
+    work_links = r2_work_places(show, ep)
+    if work_links:
+        job.setdefault("place", [])
+        job["place"].extend(work_links)
+        log(f"{len(work_links)} work file(s) sent as links")
 
     back_work = storage.work_key(show, ep, step_object(name, "work_out", send))
     back_out = storage.work_key(show, ep, step_object(name, "out_out", send))
