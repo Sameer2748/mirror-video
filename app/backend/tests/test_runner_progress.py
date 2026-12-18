@@ -871,9 +871,9 @@ def test_one_cpu_pack_is_not_a_dead_worker(tmp_path, monkeypatch):
     assert r._worker_thread_dead(row) is False
 
 
-def test_sending_pack_is_not_dead_at_thirty_seconds(tmp_path, monkeypatch):
-    """Tar build has no RunPod id and often no thread handle after a tick. 30s reap
-    restarted 8 sends forever while 51 CPUs sat idle (never reached 52 Working)."""
+def test_sending_pack_without_a_thread_does_not_hold_a_slot(tmp_path, monkeypatch):
+    """A deploy leaves 'sending' with no thread and no RunPod id. That row must not
+    hold a pack slot (BOD 14/15 sat there while 48 CPUs were idle)."""
     import time
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
     db = DB(tmp_path / "t.db")
@@ -886,10 +886,14 @@ def test_sending_pack_is_not_dead_at_thirty_seconds(tmp_path, monkeypatch):
                     started=time.time() - 90)
     r = Runner(db)
     row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
-    assert r._worker_thread_dead(row) is False
-    db.update("jobs", jid, started=time.time() - 700)
-    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
     assert r._worker_thread_dead(row) is True
+
+    class Live:
+        def is_alive(self):
+            return True
+
+    r._job_threads[jid] = Live()
+    assert r._worker_thread_dead(row) is False
 
 
 def test_hold_does_not_start_a_second_pack(tmp_path, monkeypatch):

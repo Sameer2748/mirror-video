@@ -1942,11 +1942,9 @@ class Runner:
             th = self._job_threads.get(j["id"])
         if th is not None and th.is_alive():
             return False
-        # Building the one-CPU tar takes minutes and has no RunPod id yet. The 30s
-        # dead-thread check restarted that pack every tick, so 51 CPUs stayed idle
-        # while Working showed 8 "sending" episodes that never landed.
-        if self._is_one_cpu_pack_row(j) and now() - started < 600:
-            return False
+        # No thread and not in the packing set: a deploy left "sending" with no
+        # RunPod id (BOD 14/15). That row was holding a pack slot for 10 minutes
+        # while the CPUs stayed idle. A live pack keeps its thread in _job_threads.
         return True
 
     def _save_cloud_watch(self, j, watch):
