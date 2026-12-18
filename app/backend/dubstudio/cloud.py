@@ -1661,8 +1661,10 @@ def heal_config_masters(show, ep, W, O):
     subs_outputs were gone, then reported no clean master on an empty /out."""
     conf = Path(W) / CONFIG
     O = Path(O)
-    if not conf.is_file() or not O.is_dir():
+    if not conf.is_file():
         return
+    # Disk cleanup removes old output folders; the masters are still in R2.
+    O.mkdir(parents=True, exist_ok=True)
     try:
         data = json.loads(conf.read_text(encoding="utf-8"))
     except ValueError:
@@ -1678,16 +1680,17 @@ def heal_config_masters(show, ep, W, O):
     if not pre and clean_hit:
         pre = clean_hit.name[: -len("_final_clean.mp4")]
     nm = {}
+    from . import presets
+    try:
+        prof = (show or {}).get("profile") if isinstance(show, dict) else {}
+        if isinstance(prof, str):
+            prof = json.loads(prof)
+        if isinstance(prof, dict) and prof.get("labels") and prof.get("file_prefix") \
+                and (show or {}).get("code") is not None:
+            nm = presets.names(show["code"], ep["number"], prof)
+    except Exception:
+        nm = {}
     if not pre:
-        from . import presets
-        try:
-            prof = (show or {}).get("profile") if isinstance(show, dict) else {}
-            if isinstance(prof, str):
-                prof = json.loads(prof)
-            if isinstance(prof, dict) and prof.get("labels") and (show or {}).get("code") is not None:
-                nm = presets.names(show["code"], ep["number"], prof)
-        except Exception:
-            nm = {}
         if nm.get("en_srt"):
             srt = O / nm["en_srt"]
             pre = srt.name[: -len("_english_google.srt")] if srt.name.endswith("_english_google.srt") else None
@@ -1707,6 +1710,10 @@ def heal_config_masters(show, ep, W, O):
     clean = O / f"{pre}_final_clean.mp4"
     if sub_hits:
         subs = sub_hits
+    elif nm.get("dub_subs"):
+        subs = [O / nm["dub_subs"]]
+        if (O / nm["en_subs"]).is_file() or not envfile.skip_en_subs():
+            subs.append(O / nm["en_subs"])
     else:
         dub_l = "de"
         mapping = next(iter(sorted(O.glob("*_mapping.xlsx"))), None)
@@ -3864,7 +3871,7 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     if extra:
         ensure_work_for_cloud(show, ep, name, log=log, extra=extra)
     heal_config_inputs(db, ep, W)
-    if name in CHAIN_NAMES or name in ("check", "qc"):
+    if name in CHAIN_NAMES or name in ("check", "qc") or any(n in ("check", "qc") for n, _ in named_cmds):
         heal_config_masters(show, ep, W, O)
     files, packed = {}, []
     staged = False
@@ -3920,6 +3927,10 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     kept = {}
     exact = {}
     need_sync = False
+    names = [item["name"] for item in packed]
+    first_check = next((i for i, n in enumerate(names) if n in ("check", "qc")), None)
+    checks_masters = first_check is not None and not any(
+        n in ("render", "clean_master", "transitions", "subs_dub", "subs_en") for n in names[:first_check])
     for token, path in list(files.items()):
         p = Path(path)
         # Config lists the whole episode. A path is looked up when a command
@@ -3931,7 +3942,10 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
             "transitions", "bookends", "sheet", "lipsync", "captions",
         } for item in packed)
         input_media = "input" in p.parts and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".mp3", ".wav", ".m4a"}
-        if not on_command and not (reads_video and input_media):
+        # A check or QC with no render in this visit reads the masters render already PUT (BTR DE motion 57).
+        master = (p.name.endswith("_final_clean.mp4") or re.search(r"_final_[a-z]{2}_subs\.mp4$", p.name)) \
+            and checks_masters
+        if not on_command and not (reads_video and input_media) and not master:
             log(f"{p.name} is not opened by this visit")
             continue
         rel = None

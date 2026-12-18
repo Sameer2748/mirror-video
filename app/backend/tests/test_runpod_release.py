@@ -130,3 +130,17 @@ def test_one_cpu_payload_sends_out_file_uploads(monkeypatch):
         assert n in out
     compile(cloud.CHAIN_DRIVER, "_cloud_chain.py", "exec")
     assert "OUT PUT" in cloud.CHAIN_DRIVER
+
+
+def test_heal_names_the_subs_master_even_with_no_local_output_folder(tmp_path):
+    import json
+    from dubstudio import cloud
+    W, O = tmp_path / "w", tmp_path / "gone_out"
+    W.mkdir()
+    (W / "config.json").write_text(json.dumps({"subs_outputs": {}}))
+    show = {"code": "BTRDEMOTION", "profile": {"file_prefix": "{SHOW}_EP{N}_{D}", "labels": "DE,US",
+                                               "mapping_name": "{show}_ep{N}_{d}_{s}_mapping.xlsx"}}
+    cloud.heal_config_masters(show, {"number": 57}, W, O)
+    c = json.loads((W / "config.json").read_text())
+    assert c["clean_final"].endswith("BTRDEMOTION_EP57_DE_final_clean.mp4")
+    assert any(p.endswith("BTRDEMOTION_EP57_DE_final_de_subs.mp4") for p in c["subs_outputs"])
