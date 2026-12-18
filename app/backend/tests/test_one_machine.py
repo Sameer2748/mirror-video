@@ -294,6 +294,18 @@ def test_in_queue_ticket_is_resent_when_health_shows_no_backlog(monkeypatch):
     assert done == {}
 
 
+def test_fresh_in_queue_ticket_stays_while_workers_are_idle(monkeypatch):
+    """BOD 14/15: /health idle=40 inQueue=0 right after /run. Do not cancel that ticket."""
+    import time
+    watch = {"ids": ["cpu-1"]}
+    snap = {"waiting": 1, "on_machine": 0, "pending": ["cpu-1"]}
+    monkeypatch.setattr(cloud, "idle_ignoring_queue", lambda kind="cpu", snap=None: True)
+    monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 40)
+    monkeypatch.setattr(cloud.envfile, "number", lambda k, d=0: 45 if k == "DUBSTUDIO_QUEUE_STUCK_SECONDS" else d)
+    assert cloud.stall_watch_if_queued(watch, snap, started=time.time() - 600, kind="cpu") is None
+    assert watch.get("queued_since")
+
+
 def test_tick_watch_resends_a_queued_ticket_after_stuck_clock(monkeypatch):
     watch = {"ids": ["match-job"], "queued_since": 1.0}
     snap = {"waiting": 1, "on_machine": 0, "pending": ["match-job"]}
