@@ -145,15 +145,33 @@ out = Path(a[a.index("--out-dir") + 1] if "--out-dir" in a else a[a.index("--out
 '''
 
 
+def _local_postgres(url):
+    from urllib.parse import urlparse
+    return url.startswith(("postgres://", "postgresql://")) and urlparse(url).hostname in ("localhost", "127.0.0.1", "::1")
+
+
+# The fixture below drops the whole schema. A DATABASE_URL left in the shell once pointed it at
+# production (18 Dec 2026). Tests only use Postgres through TEST_DATABASE_URL, and only on this machine.
+_TEST_PG = os.environ.get("TEST_DATABASE_URL", "")
+if _TEST_PG and not _local_postgres(_TEST_PG):
+    raise pytest.UsageError("TEST_DATABASE_URL must point at a local Postgres (localhost); refusing to run")
+os.environ.pop("DATABASE_URL", None)
+if _TEST_PG:
+    os.environ["DATABASE_URL"] = _TEST_PG
+
+
 @pytest.fixture(autouse=True)
-def _fresh_postgres():
-    """When the suite runs on Postgres (DATABASE_URL set), every test starts with an empty database — the same
-    isolation a new SQLite file gives."""
-    url = os.environ.get("DATABASE_URL", "")
-    if url.startswith(("postgres://", "postgresql://")):
-        import psycopg
-        with psycopg.connect(url, autocommit=True) as c:
-            c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+def _fresh_postgres(monkeypatch):
+    """With TEST_DATABASE_URL (local only), every test starts with an empty database, the same isolation a
+    new SQLite file gives. Without it the app's database_url() is forced to SQLite, whatever app/.env says."""
+    if not _TEST_PG:
+        monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+        yield
+        return
+    assert _local_postgres(os.environ.get("DATABASE_URL", "")), "refusing to drop a non-local database"
+    import psycopg
+    with psycopg.connect(_TEST_PG, autocommit=True) as c:
+        c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
     yield
 
 
