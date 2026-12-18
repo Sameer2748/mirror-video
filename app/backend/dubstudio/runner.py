@@ -364,7 +364,8 @@ class Runner:
             done_ids.add(rid)
         sus = self.__dict__.get("_suspects", {})
         for key in list(sus):
-            if key not in seen_now:
+            # Person-wait timers are kept by release_person_waits; only RunPod ids are this check's own.
+            if not isinstance(key, tuple) and key not in seen_now:
                 sus.pop(key, None)
         return fixed
 

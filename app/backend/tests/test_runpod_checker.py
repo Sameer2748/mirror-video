@@ -88,3 +88,10 @@ def test_a_cpu_held_for_review_is_released_and_not_sent_again(tmp_path, monkeypa
     assert st["sheet"] == "done" and st["groups"] == "done" and st["review"] == "needs_input" and st["render"] == "waiting"
     assert d.one("SELECT state FROM cpu_visits WHERE episode_id=?", (ep,))["state"] == "released"
     assert r._person_gate_open(d.q("SELECT * FROM jobs WHERE episode_id=?", (ep,)))
+
+
+def test_the_runpod_check_does_not_reset_the_person_wait_timer(tmp_path, monkeypatch):
+    d, r, ep, ids, cancelled = _setup(tmp_path, monkeypatch, {})
+    r._suspects = {("release", ep, "rp1"): 0.0}
+    r.check_runpod()
+    assert ("release", ep, "rp1") in r._suspects
