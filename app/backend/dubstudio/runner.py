@@ -3469,6 +3469,8 @@ class Runner:
 
     def _send_visit(self, j, name, named, to_mark, t0, progress, timeout=None):
         show, ep, _ = self.episode_context(j["episode_id"])
+        # Disk cleanup removes old work folders, logs included (BTR DE motion 1-31 at sheet).
+        Path(j["log_path"]).parent.mkdir(parents=True, exist_ok=True)
         with open(j["log_path"], "a", encoding="utf-8") as f:
             def log(msg):
                 f.write(str(msg).rstrip() + "\n"); f.flush()
