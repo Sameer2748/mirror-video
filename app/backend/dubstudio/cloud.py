@@ -432,13 +432,67 @@ def pack_limit(kind):
         base = max(1, int(envfile.number("DUBSTUDIO_PACK_AT_ONCE", 3)))
         farm = "cpu"
     idle = open_idle_count(farm)
-    # Fill idle boxes so the 52-CPU farm stays busy. Render/GPU stay small; the
-    # one-CPU pool ceiling is the worker count (DUBSTUDIO_CPU_WORKERS).
-    cpu_slots = max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 52)))
-    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, cpu_slots)
+    # CPU: how many tars this website can finish. Building one tar per idle box
+    # (52) never POSTs, so RunPod stays empty while the board says Working.
+    # Render/GPU stay on their own small caps and still use idle boxes.
+    if farm == "cpu":
+        return base
+    ceiling = {"cpu_render": 4, "gpu": 4}.get(farm, base)
     if idle:
         return max(base, min(idle, ceiling))
     return base
+
+
+def machine_target(kind="cpu"):
+    """How many RunPod jobs this farm should have in flight. Not how many tars to build."""
+    if kind == "gpu":
+        return max(1, int(envfile.number("DUBSTUDIO_GPU_SLOTS", 8)))
+    if kind == "cpu_render":
+        return max(1, int(envfile.number("DUBSTUDIO_RENDER_MAX", 12)))
+    return max(1, int(envfile.number("DUBSTUDIO_CPU_WORKERS", 52)))
+
+
+def packs_at_once(kind="cpu"):
+    """Tars the website may build at the same time. RunPod assigns the posted jobs."""
+    return pack_limit(kind)
+
+
+def assign_room(on_machine, packs_building, workers, pack_at_once):
+    """How many new tars to start.
+
+    Fill `workers` by posting jobs, but never build more tars than `pack_at_once`.
+    Three idle workers and one pack at a time reach 3 jobs; they do not start 3 tars
+    before the first one has been posted. Fifty-two idle workers start `pack_at_once`,
+    then the next ones, as each post frees a pack slot."""
+    need = max(0, int(workers or 0) - max(0, int(on_machine or 0)))
+    free = max(0, int(pack_at_once or 0) - max(0, int(packs_building or 0)))
+    return min(need, free)
+
+
+def _watch_ids(job):
+    params = (job or {}).get("params") or {}
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except (TypeError, ValueError):
+            params = {}
+    return ((params or {}).get("cloud_watch") or {}).get("ids") or []
+
+
+def job_on_a_machine(job):
+    """True when RunPod has this job, or the CPU has reported the step it is on.
+
+    'sending episode_cpu' is a tar on the website. It is not a worker."""
+    if (job or {}).get("status") not in (None, "running", "needs_input"):
+        return False
+    msg = (job or {}).get("message") or ""
+    if msg.startswith("STEP "):
+        return True
+    return bool(_watch_ids(job))
+
+
+def episodes_on_a_machine(jobs):
+    return len({j.get("episode_id") for j in jobs or [] if job_on_a_machine(j)})
 
 
 def packing_now(jobs):
@@ -2948,7 +3002,10 @@ def _missing_get_is_fatal(name, path):
     p = Path(path)
     if "input" in p.parts or p.suffix.lower() in SCRIPT_EXT:
         return True
-    if p.suffix.lower() == ".srt" and name != "facemap":
+    # Face map and the one-CPU visit do not open the dub sentences file.
+    # Config still names it. Raising here failed BOD 14 before a GPU ever started.
+    # A check or a render-only visit does open the SRT, and must still stop.
+    if p.suffix.lower() == ".srt" and name not in ("facemap", "episode_cpu"):
         return True
     return False
 
