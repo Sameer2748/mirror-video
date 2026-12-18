@@ -105,3 +105,11 @@ def test_send_makes_the_log_folder_the_disk_cleanup_removed(tmp_path, monkeypatc
     r._set = lambda j, **k: None
     r._send_visit(dict(row), "episode_cpu", [], [], 0, "x")
     assert log.parent.is_dir()
+
+
+def test_not_found_rows_are_the_decision_gaps(tmp_path):
+    import json
+    from dubstudio.pipeline import decisions as dec
+    assert dec.not_found_rows(tmp_path) == []
+    (tmp_path / "decisions.json").write_text(json.dumps({"gap": {"12": "no footage", "3": "no footage"}}))
+    assert dec.not_found_rows(tmp_path) == [3, 12]
