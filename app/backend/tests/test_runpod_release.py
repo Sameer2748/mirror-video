@@ -66,3 +66,17 @@ def test_a_pack_error_fails_that_step_and_does_not_raise(monkeypatch):
     assert 1793 not in r._one_cpu_packing
     assert r._pack_failed(list(db.rows.values()))
     assert not r._pack_failed([{"status": "failed", "message": "FAIL qc"}])
+
+
+def test_a_skipped_step_passes_on_what_it_was_waiting_for():
+    """Bookends is skipped when the run is made. trans_plan must still wait for verify/render."""
+    rows = [
+        {"id": 1, "step": "render", "status": "waiting", "needs": ["review"]},
+        {"id": 2, "step": "verify", "status": "waiting", "needs": ["render"]},
+        {"id": 3, "step": "bookends", "status": "skipped", "needs": ["verify"]},
+        {"id": 4, "step": "trans_plan", "status": "waiting", "needs": ["bookends"]},
+    ]
+    r = _runner(_DB(rows))
+    deps = r._deps_through_skipped({"episode_id": 9, "run": 1, "needs": ["bookends"]})
+    assert [d["step"] for d in deps] == ["verify"]
+    assert r._deps_through_skipped({"episode_id": 9, "run": 1, "needs": []}) == []
