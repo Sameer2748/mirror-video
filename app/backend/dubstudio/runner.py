@@ -1912,6 +1912,11 @@ class Runner:
             th = self._job_threads.get(j["id"])
         if th is not None and th.is_alive():
             return False
+        # Building the one-CPU tar takes minutes and has no RunPod id yet. The 30s
+        # dead-thread check restarted that pack every tick, so 51 CPUs stayed idle
+        # while Working showed 8 "sending" episodes that never landed.
+        if self._is_one_cpu_pack_row(j) and now() - started < 600:
+            return False
         return True
 
     def _save_cloud_watch(self, j, watch):
