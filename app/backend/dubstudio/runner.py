@@ -940,8 +940,12 @@ class Runner:
             steps = int(agg.get("steps") or 0)
             done = int(agg.get("steps_done") or 0)
             msg = live["message"] or ""
+            # A posted visit stays Working even if the episode row was parked back to queued.
+            on_cpu = any(_cloud.job_on_a_machine(j) for j in jobs)
             working = False
-            if r["status"] == "processing" and not self._person_gate_kind(jobs):
+            if on_cpu:
+                working = True
+            elif r["status"] == "processing" and not self._person_gate_kind(jobs):
                 if self._farm_in_flight(jobs):
                     working = True
                 else:
@@ -957,7 +961,7 @@ class Runner:
         from . import spend_gate
         st = spend_gate.status()
         return {"max_active": self.max_active(), "working": [e for e in out if e["working"]],
-                "waiting": [e for e in out if e["status"] == "queued"],
+                "waiting": [e for e in out if e["status"] == "queued" and not e["working"]],
                 "paused": bool(st.get("paused")), "processing_off": bool(st.get("processing_off")),
                 "pause_message": st.get("message") if st.get("paused") else None}
 
@@ -1196,6 +1200,15 @@ class Runner:
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         if not j:
             return
+        # "FAIL sharpness" painted on the visit head must retry sharpness, not Whisper from the top.
+        named = re.match(r"^FAIL (\S+)", (j.get("message") or "").strip())
+        if named and named.group(1) != j.get("step"):
+            step_row = self.db.one(
+                "SELECT * FROM jobs WHERE episode_id=? AND run=? AND step=?",
+                (j["episode_id"], j["run"], named.group(1)))
+            if step_row:
+                j = step_row
+                job_id = j["id"]
         if j["status"] in ACTIVE:
             # A render sitting IN_PROGRESS is still ACTIVE; retry() used to no-op (KOTU 13/16/127).
             self.cancel(job_id)
@@ -1593,10 +1606,23 @@ class Runner:
             th.start()
             sent += 1
 
+    def _claim_cpu_episodes(self):
+        """A CPU visit stored as queued never gets closed, so a finished job stays running.
+
+        Put it back to processing. The watcher can then mark the episode done."""
+        from . import cloud
+        for row in self.db.q("SELECT id FROM episodes WHERE status='queued'"):
+            jobs = self.db.q(
+                "SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],))
+            if any(cloud.job_on_a_machine(j) for j in jobs):
+                self.db.update("episodes", row["id"], status="processing", queued=None,
+                               resume=1, updated=now())
+
     def _tick(self):
         # Finished episodes must drop to done and free a slot before we pack or admit anyone else.
         # Waiting until the farm loop ended left BOD ep3 at 100% jobs / still Working, so the next
-        # episode never got a CPU.
+        # episode never got a CPU. A visit parked as queued is claimed first, or this scan never sees it.
+        self._claim_cpu_episodes()
         self._episode_status()
         self._kick_one_cpu()
         self._maybe_daily_cleanup()
@@ -2187,8 +2213,10 @@ class Runner:
         if kind == "FAIL":
             if sj["status"] != "failed":
                 self._set(sj, status="failed", finished=now(), message=self._step_fail_line(j, name))
-        elif sj["status"] not in DONE | {"failed", "running"}:
-            self._set(sj, status="running", message="on this episode's CPU")
+        elif sj["status"] not in DONE | {"failed"}:
+            if sj["status"] != "running" or not sj.get("started"):
+                self._set(sj, status="running", started=sj.get("started") or now(),
+                          message="on this episode's CPU")
 
     def _step_fail_line(self, j, name):
         path = j.get("log_path")

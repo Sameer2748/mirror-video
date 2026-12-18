@@ -109,12 +109,14 @@ export default function Processing({ ep, reload, goMatching }: { ep: Episode; re
 }
 
 function visitRetryId(g: VisitGroup) {
-  const prefer = g.def.id === "tail" ? "render" : g.def.steps[0];
-  const hit = g.jobs.find((j) => j.step === prefer)
-    || g.jobs.find((j) => j.status === "failed")
-    || g.live
-    || g.jobs[0];
-  return hit.id;
+  const marked = g.jobs.map((j) => /^FAIL (\S+)/.exec(j.message || "")).find(Boolean);
+  if (marked) {
+    const named = g.jobs.find((j) => j.step === marked[1]);
+    if (named) return named.id;
+  }
+  const failed = [...g.jobs].reverse().find((j) => j.status === "failed");
+  if (failed) return failed.id;
+  return (g.live || g.jobs[0]).id;
 }
 
 function VisitRow({ g, now, open, openJob, toggle, toggleJob, cancel, retry }: {
@@ -161,7 +163,8 @@ function VisitRow({ g, now, open, openJob, toggle, toggleJob, cancel, retry }: {
 function StepRow({ j, now, open, toggle, cancel, retry, nested, hideRetry }: {
   j: Job; now: number; open: boolean; toggle: () => void; cancel: () => void; retry: () => void; nested?: boolean; hideRetry?: boolean;
 }) {
-  const took = j.started ? (j.finished || now) - j.started : null;
+  const live = shown === "running";
+  const took = j.started && (live || j.finished) ? (j.finished || now) - j.started : null;
   const parked = j.step !== "review" && ((j.message || "").startsWith("ready for review") || j.message === "STEP wait_review");
   const shown = parked ? "done" : j.status;
   const color = shown === "failed" ? "red" : shown === "done" ? "green" : shown === "needs_input" ? "yellow" : "";
