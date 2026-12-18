@@ -179,7 +179,52 @@ class Runner:
         self._cpu_farm_empty_since = None
 
     # ---------- lifecycle ----------
+    # Postgres advisory lock: one scheduler at a time. A deploy runs the old and the new instance side
+    # by side for a while; both scheduling made two runs for one episode (BTR DE stills 181-185).
+    SCHEDULER_LOCK = 0x64756275
+    LEAD_CHECK_S = 10
+
     def start(self):
+        self._leading = False
+        if not getattr(self.db, "url", None):
+            self._on_lead()
+            self._leading = True
+        self.thread = threading.Thread(target=self._loop, name="dubstudio-runner", daemon=True)
+        self.thread.start()
+        threading.Thread(target=self._checker_loop, name="runpod-checker", daemon=True).start()
+
+    def _is_leader(self):
+        """True while this process holds the scheduler lock. SQLite (one process) always leads."""
+        url = getattr(self.db, "url", None)
+        if not url:
+            return True
+        conn = getattr(self, "_lead_conn", None)
+        if conn is not None:
+            if now() - getattr(self, "_lead_checked", 0) < self.LEAD_CHECK_S:
+                return True
+            try:
+                conn.execute("SELECT 1")
+                self._lead_checked = now()
+                return True
+            except Exception:
+                print("scheduler lock lost (database connection dropped); waiting to take it again", flush=True)
+                self._lead_conn = None
+        import psycopg
+        try:
+            c = psycopg.connect(url, autocommit=True, connect_timeout=10)
+            got = c.execute("SELECT pg_try_advisory_lock(%s)", (self.SCHEDULER_LOCK,)).fetchone()[0]
+        except Exception:
+            return False
+        if not got:
+            c.close()
+            return False
+        self._lead_conn, self._lead_checked = c, now()
+        print("this instance runs the scheduler", flush=True)
+        return True
+
+    def _on_lead(self):
+        """Boot work for the instance that just took the scheduler. The old instance has stopped by now,
+        so its packing threads are really gone and their rows can be sent again."""
         for j in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')"):
             self._stop_orphan(j["log_path"])
             if self._step_already_finished(j):
@@ -196,9 +241,6 @@ class Runner:
         self._enforce_cap()
         if spend_gate.held():
             self._hold_openrouter_hour()
-        self.thread = threading.Thread(target=self._loop, name="dubstudio-runner", daemon=True)
-        self.thread.start()
-        threading.Thread(target=self._checker_loop, name="runpod-checker", daemon=True).start()
 
     # ---------- RunPod checker ----------
     CHECK_EVERY_S = 30
@@ -207,6 +249,9 @@ class Runner:
 
     def _checker_loop(self):
         while not self.stop.is_set():
+            if not getattr(self, "_leading", False):
+                self.stop.wait(5)
+                continue
             for check in (self.check_runpod, self.release_person_waits):
                 try:
                     for line in check():
@@ -396,6 +441,12 @@ class Runner:
 
     def shutdown(self):
         self.stop.set(); self.wake.set(); self._keep_awake(False)
+        conn = getattr(self, "_lead_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         with self.lock:
             for jid, p in list(self.procs.items()):
                 self._kill(p)
@@ -1648,6 +1699,16 @@ class Runner:
     # ---------- loop ----------
     def _loop(self):
         while not self.stop.is_set():
+            if not self._is_leader():
+                self._leading = False
+                self.stop.wait(3)
+                continue
+            if not self._leading:
+                try:
+                    self._on_lead()
+                except Exception:
+                    traceback.print_exc()
+                self._leading = True
             try:
                 self._tick()
             except Exception:
