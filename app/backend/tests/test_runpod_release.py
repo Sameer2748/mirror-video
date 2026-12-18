@@ -93,3 +93,15 @@ def test_render_keeps_the_watch_of_the_cpu_waiting_in_review():
     assert out["cloud_watch"]["ids"] == ["f980"]
     assert out["facemap_restarts"] == 1
     assert Runner._keep_runtime_params({"params": None}, fresh) == fresh
+
+
+def test_send_makes_the_log_folder_the_disk_cleanup_removed(tmp_path, monkeypatch):
+    from dubstudio import runner as runner_mod
+    log = tmp_path / "gone" / "logs" / "run1_14_sheet.log"
+    row = {"id": 7, "episode_id": 5048, "run": 1, "step": "sheet", "status": "waiting", "log_path": str(log), "params": {}}
+    db = _DB([row])
+    r = _runner(db)
+    r.episode_context = lambda eid: ({"code": "X"}, {"id": eid, "work_dir": str(tmp_path)}, {})
+    r._set = lambda j, **k: None
+    r._send_visit(dict(row), "episode_cpu", [], [], 0, "x")
+    assert log.parent.is_dir()
