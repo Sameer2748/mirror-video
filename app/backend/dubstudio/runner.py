@@ -198,6 +198,120 @@ class Runner:
             self._hold_openrouter_hour()
         self.thread = threading.Thread(target=self._loop, name="dubstudio-runner", daemon=True)
         self.thread.start()
+        threading.Thread(target=self._checker_loop, name="runpod-checker", daemon=True).start()
+
+    # ---------- RunPod checker ----------
+    CHECK_EVERY_S = 30
+    SUSPECT_FOR_S = 60
+    PACK_STUCK_S = 900
+
+    def _checker_loop(self):
+        while not self.stop.is_set():
+            try:
+                for line in self.check_runpod():
+                    print(f"runpod checker: {line}", flush=True)
+            except Exception:
+                traceback.print_exc()
+            self.stop.wait(self.CHECK_EVERY_S)
+
+    def _runpod_state(self, rid):
+        try:
+            return (cloud.status(rid, kind="cpu") or {}).get("status") or "GONE"
+        except Exception:
+            return "GONE"
+
+    def _suspect(self, key):
+        """True once a problem has been seen for SUSPECT_FOR_S. Collecting a finished visit drops the
+        row's RunPod link a moment before the record closes; that gap is not a lost visit."""
+        seen = self.__dict__.setdefault("_suspects", {})
+        first = seen.setdefault(key, now())
+        return now() - first >= self.SUSPECT_FOR_S
+
+    def check_runpod(self):
+        """Make RunPod and the visit records agree. -> one line per thing fixed."""
+        fixed = []
+        owners = set()
+        for j in self.db.q("SELECT * FROM jobs WHERE status IN ('running','needs_input')"):
+            owners.update(((j.get("params") or {}) or {}).get("cloud_watch", {}).get("ids") or [])
+        packing = getattr(self, "_one_cpu_packing", None) or set()
+        seen_now = set()
+        done_ids = self.__dict__.setdefault("_runpod_final", set())
+        for eid, v in (self._visit("live_by_episode") or {}).items():
+            rid = v.get("runpod_id")
+            if v.get("state") == "packing":
+                if eid in packing or now() - float(v.get("started") or now()) < self.PACK_STUCK_S:
+                    continue
+                self._visit("close", eid, "failed", error="the pack never reached RunPod")
+                self._resend_cpu_steps(eid, v, "the pack never reached RunPod; sending again")
+                fixed.append(f"episode {eid}: pack never posted; sending again")
+                continue
+            if not rid or rid in owners:
+                continue
+            seen_now.add(rid)
+            if not self._suspect(rid):
+                continue
+            done_ids.add(rid)
+            state = self._runpod_state(rid)
+            if state in ("IN_PROGRESS", "IN_QUEUE"):
+                try:
+                    cloud.cancel(rid, kind="cpu")
+                except Exception:
+                    pass
+                self._visit("close", eid, "cancelled", error="no row followed this RunPod job", runpod_ids=[rid])
+                self._resend_cpu_steps(eid, v, "the CPU visit lost its link; sending again")
+                fixed.append(f"episode {eid}: RunPod job {rid[:8]} had no row following it; cancelled and resent")
+            else:
+                self._visit("close", eid, "done" if state == "COMPLETED" else "failed",
+                            error=None if state == "COMPLETED" else f"RunPod job {state} and no row followed it",
+                            runpod_ids=[rid])
+                self._resend_cpu_steps(eid, v, f"the CPU visit ended ({state}) without being collected; sending again",
+                                       finished=state == "COMPLETED")
+                fixed.append(f"episode {eid}: RunPod job {rid[:8]} {state} and nobody collected it")
+        for v in self.db.q("SELECT * FROM cpu_visits WHERE state IN ('done','failed','cancelled','released') "
+                           "AND runpod_id IS NOT NULL AND finished > ?", (now() - 12 * 3600,)):
+            rid = v["runpod_id"]
+            if rid in owners or rid in done_ids:
+                continue
+            seen_now.add(rid)
+            if not self._suspect(rid):
+                continue
+            if self._runpod_state(rid) in ("IN_PROGRESS", "IN_QUEUE"):
+                try:
+                    cloud.cancel(rid, kind="cpu")
+                    fixed.append(f"episode {v['episode_id']}: closed visit still had RunPod job {rid[:8]}; cancelled")
+                except Exception:
+                    continue
+            done_ids.add(rid)
+        sus = self.__dict__.get("_suspects", {})
+        for key in list(sus):
+            if key not in seen_now:
+                sus.pop(key, None)
+        return fixed
+
+    def _resend_cpu_steps(self, eid, visit, message, finished=False):
+        """Steps of a visit nobody collected. Stored ones are done (the CPU finished them); the rest go back
+        to waiting so the next visit starts from the first step that has no result."""
+        run = visit.get("run") or self.latest_run(eid)
+        rows = {r["step"]: r for r in self.db.q("SELECT * FROM jobs WHERE episode_id=? AND run=?", (eid, run))}
+        try:
+            show, ep, _ = self.episode_context(eid)
+            self._pull_work_sync(show, ep)
+        except Exception:
+            show = ep = None
+        names = list(visit.get("covered") or [])
+        anchor = next((r for r in rows.values() if r["id"] == visit.get("anchor_job")), None)
+        if anchor and anchor["step"] not in names:
+            names.insert(0, anchor["step"])
+        for name in names:
+            sj = rows.get(name)
+            if not sj or sj["status"] in DONE or sj["status"] == "failed":
+                continue
+            if finished and show and self._done_if_stored(sj, show, ep, check_out=True):
+                continue
+            prm = dict(sj.get("params") or {})
+            prm.pop("cloud_watch", None)
+            self.db.update("jobs", sj["id"], params=prm)
+            self._set(sj, status="waiting", progress=0, finished=None, message=message)
 
     def shutdown(self):
         self.stop.set(); self.wake.set(); self._keep_awake(False)
@@ -1819,135 +1933,140 @@ class Runner:
         # The GPU worker wipes /work /out /files before each job, so a reused machine cannot see the last ep.
         # gpu_slots (not show) is the cap — several IMTS face maps may run at once.
         for j in jobs:
-            if j["status"] == "running" and self._worker_thread_dead(j):
-                # Only retry when the thread is actually gone. Packing a match visit can sit on
-                # "starting" for minutes; treating that as death started 12 new tars on top of the old ones.
-                if self._step_already_finished(j):
-                    self._close_finished_orphan(j)
-                    continue
-                self._set(j, status="waiting", progress=0, message="the worker thread died; trying again")
-                continue
-            if j["status"] in ("running", "needs_input"):
-                continue
-            latest = self.latest_run(j["episode_id"])
-            if j["run"] != latest:
-                self._set(j, status="cancelled", message="superseded by a newer run")
-                self._release_runpod(j)
-                continue
-            deps = self._deps_through_skipped(j)
-            if any(d["status"] in ("failed", "cancelled", "blocked") for d in deps):
-                if j["status"] != "blocked":
-                    self._set(j, status="blocked", message="waiting for a failed step")
-                continue
-            if j["status"] == "blocked":
-                # The step it was waiting on has finished. Start it; nobody has to press Retry.
-                self._set(j, status="waiting", message="")
-            if any(d["status"] not in DONE for d in deps):
-                continue
-            # Queued episodes already have their jobs armed. Starting one here would ignore the cap.
-            # Check this before R2 fetch: 344 queued sheet rows used to pull work files every tick
-            # and never reach start_next, so the 40-CPU line stayed parked.
-            if j["episode_id"] in queued:
-                continue
-            # Previous job "done" is not enough: the files it wrote must be on this box (or in R2).
-            if not self._work_ready_to_start(j):
-                continue
-            from . import spend_gate as _sg
-            if _sg.held():
-                continue
-            if j["id"] in reaped:
-                continue
-            if self._one_cpu_hold(j):
-                continue
-            # Captions only need the source video, so they would start during matching. On the cut visit
-            # they ride with the sheet instead, one machine, after the decisions.
-            if j["step"] == "captions" and cloud.stretch("cut"):
-                continue
-            if cloud.stretch("match") and j["step"] in cloud.SCRIPT_CHAIN:
-                rows = self._jobs_by_step(j)
-                first = visit_head(cloud.SCRIPT_CHAIN, rows)
-                if first and j["step"] != first:
-                    continue
-                if first == "translate" and self._translate_needs_dynsrt(rows.get("translate") or j):
-                    # Dynamic SRT is made on the render tail. Do not start a match visit for it.
-                    if (rows.get("render") or {}).get("status") not in DONE:
+            try:
+                if j["status"] == "running" and self._worker_thread_dead(j):
+                    # Only retry when the thread is actually gone. Packing a match visit can sit on
+                    # "starting" for minutes; treating that as death started 12 new tars on top of the old ones.
+                    if self._step_already_finished(j):
+                        self._close_finished_orphan(j)
                         continue
-                has_work, beat_ok = self._match_visit_has_work(j)
-                if not has_work:
-                    if self._match_already_finished(j):
-                        self._set(j, status="done", progress=1, finished=now(),
-                                  message="matching already finished; leftover retry had no steps")
-                    elif not beat_ok:
-                        # Person gate. Starting this visit bounces in <1s and ate PACK_AT_ONCE,
-                        # so scene/render/Whisper never left the website while CPUs sat idle.
-                        self._park_story_beat_gate(j)
+                    self._set(j, status="waiting", progress=0, message="the worker thread died; trying again")
                     continue
-            if cloud.stretch("scene") and j["step"] in cloud.SCENE_CHAIN:
-                rows = self._jobs_by_step(j)
-                first = visit_head(cloud.SCENE_CHAIN, rows)
-                if first and j["step"] != first:
+                if j["status"] in ("running", "needs_input"):
                     continue
-            if cloud.chain_wanted() and j["step"] in ("dynsrt", "scene_sheet", "qc", "check"):
-                # First pass rides in render_tail. A Retry of QC/check after render is already
-                # done must still rent a box — otherwise the episode sits "waiting" with idle CPUs.
-                by = self._jobs_by_step(j)
-                if (by.get("render") or {}).get("status") not in DONE:
+                latest = self.latest_run(j["episode_id"])
+                if j["run"] != latest:
+                    self._set(j, status="cancelled", message="superseded by a newer run")
+                    self._release_runpod(j)
                     continue
-            # The render, the transitions and the subtitle burns are one visit. Starting a second
-            # one while the first is still packing its files deletes the upload out from under it.
-            if cloud.chain_wanted() and j["step"] in cloud.CHAIN:
-                if j["episode_id"] in chain_busy:
+                deps = self._deps_through_skipped(j)
+                if any(d["status"] in ("failed", "cancelled", "blocked") for d in deps):
+                    if j["status"] != "blocked":
+                        self._set(j, status="blocked", message="waiting for a failed step")
                     continue
-                chain_busy.add(j["episode_id"])
-            # One rented CPU send per episode. Fill up to cpu_slots of real boxes (lip = 8 each).
-            if cloud.holds_cpu_machine(j["step"]):
-                if j["episode_id"] in cloud_busy:
+                if j["status"] == "blocked":
+                    # The step it was waiting on has finished. Start it; nobody has to press Retry.
+                    self._set(j, status="waiting", message="")
+                if any(d["status"] not in DONE for d in deps):
                     continue
-                # 8-piece lip is fast per ep, but N lips × 8 jobs starve render on the same CPU pool.
-                if j["step"] == "lip_gpu" and lip_running >= cloud.lip_episode_budget(slots.get("cpu")):
+                # Queued episodes already have their jobs armed. Starting one here would ignore the cap.
+                # Check this before R2 fetch: 344 queued sheet rows used to pull work files every tick
+                # and never reach start_next, so the 40-CPU line stayed parked.
+                if j["episode_id"] in queued:
                     continue
-                box_w = cloud.cpu_job_weight(j["step"])
-                if not cloud.allow_cpu_send(j["step"], render_n, other_n, render_hungry, box_w):
+                # Previous job "done" is not enough: the files it wrote must be on this box (or in R2).
+                if not self._work_ready_to_start(j):
                     continue
-                weight = cloud.cpu_send_weight(j["step"], j.get("message"))
-                if cloud.counts_against_cpu_slots(j["step"]) and cloud_load + weight > (slots.get("cpu") or 0):
+                from . import spend_gate as _sg
+                if _sg.held():
                     continue
-                pk = cloud.pack_kind(j["step"])
-                if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+                if j["id"] in reaped:
                     continue
-                # 181 IN_QUEUE + idle boxes: more sends will not get a worker. wait() resubmits stuck tickets.
-                if cloud.factory_queue_full(cloud.kind_for(j["step"])):
+                if self._one_cpu_hold(j):
                     continue
-            else:
-                pk = cloud.pack_kind(j["step"])
-                if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+                # Captions only need the source video, so they would start during matching. On the cut visit
+                # they ride with the sheet instead, one machine, after the decisions.
+                if j["step"] == "captions" and cloud.stretch("cut"):
                     continue
-            website = j["step"] in cloud.WEBSITE_ONLY
-            res = j["resource"]
-            # Old runs stored publish/cleanup as resource=cpu. They must not wait for a rented slot.
-            if not website and res in slots and busy.get(res, 0) >= slots[res]:
-                continue
-            if not website and res in slots:
-                busy[res] = busy.get(res, 0) + 1
-            if cloud.holds_cpu_machine(j["step"]):
-                cloud_busy.add(j["episode_id"])
-                cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
-                if cloud.kind_for(j["step"]) == "cpu_render" or j["step"] == "render":
-                    render_n += box_w
-                    render_hungry = True
+                if cloud.stretch("match") and j["step"] in cloud.SCRIPT_CHAIN:
+                    rows = self._jobs_by_step(j)
+                    first = visit_head(cloud.SCRIPT_CHAIN, rows)
+                    if first and j["step"] != first:
+                        continue
+                    if first == "translate" and self._translate_needs_dynsrt(rows.get("translate") or j):
+                        # Dynamic SRT is made on the render tail. Do not start a match visit for it.
+                        if (rows.get("render") or {}).get("status") not in DONE:
+                            continue
+                    has_work, beat_ok = self._match_visit_has_work(j)
+                    if not has_work:
+                        if self._match_already_finished(j):
+                            self._set(j, status="done", progress=1, finished=now(),
+                                      message="matching already finished; leftover retry had no steps")
+                        elif not beat_ok:
+                            # Person gate. Starting this visit bounces in <1s and ate PACK_AT_ONCE,
+                            # so scene/render/Whisper never left the website while CPUs sat idle.
+                            self._park_story_beat_gate(j)
+                        continue
+                if cloud.stretch("scene") and j["step"] in cloud.SCENE_CHAIN:
+                    rows = self._jobs_by_step(j)
+                    first = visit_head(cloud.SCENE_CHAIN, rows)
+                    if first and j["step"] != first:
+                        continue
+                if cloud.chain_wanted() and j["step"] in ("dynsrt", "scene_sheet", "qc", "check"):
+                    # First pass rides in render_tail. A Retry of QC/check after render is already
+                    # done must still rent a box — otherwise the episode sits "waiting" with idle CPUs.
+                    by = self._jobs_by_step(j)
+                    if (by.get("render") or {}).get("status") not in DONE:
+                        continue
+                # The render, the transitions and the subtitle burns are one visit. Starting a second
+                # one while the first is still packing its files deletes the upload out from under it.
+                if cloud.chain_wanted() and j["step"] in cloud.CHAIN:
+                    if j["episode_id"] in chain_busy:
+                        continue
+                    chain_busy.add(j["episode_id"])
+                # One rented CPU send per episode. Fill up to cpu_slots of real boxes (lip = 8 each).
+                if cloud.holds_cpu_machine(j["step"]):
+                    if j["episode_id"] in cloud_busy:
+                        continue
+                    # 8-piece lip is fast per ep, but N lips × 8 jobs starve render on the same CPU pool.
+                    if j["step"] == "lip_gpu" and lip_running >= cloud.lip_episode_budget(slots.get("cpu")):
+                        continue
+                    box_w = cloud.cpu_job_weight(j["step"])
+                    if not cloud.allow_cpu_send(j["step"], render_n, other_n, render_hungry, box_w):
+                        continue
+                    weight = cloud.cpu_send_weight(j["step"], j.get("message"))
+                    if cloud.counts_against_cpu_slots(j["step"]) and cloud_load + weight > (slots.get("cpu") or 0):
+                        continue
+                    pk = cloud.pack_kind(j["step"])
+                    if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+                        continue
+                    # 181 IN_QUEUE + idle boxes: more sends will not get a worker. wait() resubmits stuck tickets.
+                    if cloud.factory_queue_full(cloud.kind_for(j["step"])):
+                        continue
                 else:
-                    other_n += box_w
-                if j["step"] == "lip_gpu":
-                    lip_running += 1
-            pk = cloud.pack_kind(j["step"])
-            if pk:
-                packing[pk] = packing.get(pk, 0) + 1
-            self.cancelled.discard(j["id"])
-            self._set(j, status="running", started=now(), progress=0, message="starting")
-            th = threading.Thread(target=self._run_job, args=(j["id"],), daemon=True, name=f"job-{j['id']}")
-            with self.lock:
-                self._job_threads[j["id"]] = th
-            th.start()
+                    pk = cloud.pack_kind(j["step"])
+                    if pk and packing.get(pk, 0) >= cloud.pack_limit(pk):
+                        continue
+                website = j["step"] in cloud.WEBSITE_ONLY
+                res = j["resource"]
+                # Old runs stored publish/cleanup as resource=cpu. They must not wait for a rented slot.
+                if not website and res in slots and busy.get(res, 0) >= slots[res]:
+                    continue
+                if not website and res in slots:
+                    busy[res] = busy.get(res, 0) + 1
+                if cloud.holds_cpu_machine(j["step"]):
+                    cloud_busy.add(j["episode_id"])
+                    cloud_load += cloud.cpu_send_weight(j["step"], j.get("message"))
+                    if cloud.kind_for(j["step"]) == "cpu_render" or j["step"] == "render":
+                        render_n += box_w
+                        render_hungry = True
+                    else:
+                        other_n += box_w
+                    if j["step"] == "lip_gpu":
+                        lip_running += 1
+                pk = cloud.pack_kind(j["step"])
+                if pk:
+                    packing[pk] = packing.get(pk, 0) + 1
+                self.cancelled.discard(j["id"])
+                self._set(j, status="running", started=now(), progress=0, message="starting")
+                th = threading.Thread(target=self._run_job, args=(j["id"],), daemon=True, name=f"job-{j['id']}")
+                with self.lock:
+                    self._job_threads[j["id"]] = th
+                th.start()
+            except Exception:
+                # One episode's error must not stop the scheduler for every other episode.
+                print(f"tick: job {j.get('id')} of episode {j.get('episode_id')} failed: {traceback.format_exc()[-600:]}", flush=True)
+                continue
         # Park empty farm chips. Already admitted at the start of this tick.
         self._yield_unsent_visits()
         self._episode_status()
