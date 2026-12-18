@@ -2052,6 +2052,67 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
         prepare_cut_decisions(W, log=log)
 
 
+def _steps_that_write(rel):
+    """Step names that create this work file on the worker disk."""
+    name = Path(rel).name.lower()
+    produced = {
+        "proxy_540.mp4": {"proxy"},
+        "proxy.mp4": {"proxy"},
+        "clean_noglow.mp4": {"bookends", "before_render", "render"},
+        "video_groups.mp4": {"render", "before_render"},
+        "video_groups.auto.mp4": {"render", "before_render"},
+        "video_groups_nosubs.mp4": {"render", "before_render"},
+    }
+    if name in produced:
+        return produced[name]
+    if not name.endswith(".srt"):
+        return set()
+    src = "_en" in name or "_src" in name or name.endswith("_us.srt")
+    if "sentences" in name:
+        return {"sentences_src"} if src else {"sentences_dub"}
+    if src:
+        return {"mksrt_src", "words_src"}
+    return {"mksrt_dub", "words_dub"}
+
+
+def _tar_can_hold(rel):
+    """work_sync.tar.gz stores json, srt, and spec.py. It does not store proxy or masters."""
+    name = Path(rel).name
+    return name == "spec.py" or name.endswith(".json") or name.endswith(".srt")
+
+
+def _real_object(key):
+    """A HEAD that returns size 0 is not a file a retry can download."""
+    found = storage.head(key)
+    if not found:
+        return None
+    if int(found.get("size") or 0) <= 0:
+        return None
+    return key
+
+
+def resolve_chain_media(show, ep, rel, earlier_steps):
+    """Where a retry should open a work file.
+
+    'get' is a real R2 object. 'work' is written by an earlier step of this same
+    job, or restored from the last visit's work tar. 'missing' means the previous
+    step never uploaded it, so signing a link would 404 on an empty machine.
+    """
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    # This job writes the file before anyone reads it. An old R2 copy must not
+    # hide that, or translate would open the previous SRT instead of the new one.
+    if _steps_that_write(rel) & set(earlier_steps or []):
+        return "work", None
+    key = storage.work_key(show, ep, rel)
+    if _real_object(key):
+        return "get", key
+    if _tar_can_hold(rel):
+        sync = storage.work_key(show, ep, "work_sync.tar.gz")
+        if _real_object(sync):
+            return "sync", sync
+    return "missing", None
+
+
 def _work_path_this_visit_writes(path, work_dir):
     """A file this visit creates is opened under /work, not /files/F0.
 
@@ -3669,9 +3730,42 @@ def push_work():
             print("SRT PUT %s %s bytes" % (name, len(data)), flush=True)
         except Exception as e:
             print("SRT PUT %s %s" % (name, e), flush=True)
+    # Proxy and masters are not in the tar. A retry of sharpness or subs has an
+    # empty disk, so the step that created the video has to PUT it on its own.
+    for rel, put in (jobs.get("loose_puts") or {}).items():
+        fp = os.path.join("/work", rel)
+        if not (put and os.path.isfile(fp)):
+            continue
+        try:
+            if os.path.getsize(fp) < 32:
+                continue
+            data = open(fp, "rb").read()
+            req = urllib.request.Request(put, data=data, method="PUT")
+            urllib.request.urlopen(req, timeout=600).read()
+            print("LOOSE PUT %s %s bytes" % (rel, len(data)), flush=True)
+        except Exception as e:
+            print("LOOSE PUT %s %s" % (rel, e), flush=True)
+
+def pull_saved_work():
+    """A retry starts on an empty disk. The last visit uploaded its json and srt as one tar."""
+    url = jobs.get("work_sync_get")
+    if not url:
+        return
+    dest = "/work/_prev_work.tar.gz"
+    if not geturl(url, dest):
+        print("previous work tar not in storage", flush=True)
+        return
+    import tarfile
+    try:
+        with tarfile.open(dest, "r:gz") as tar:
+            tar.extractall("/work")
+        print("unpacked previous work files", flush=True)
+    except Exception as e:
+        print("previous work tar: %s" % e, flush=True)
 
 remember_files()
 pull_place()
+pull_saved_work()
 for item in jobs["steps"]:
     name, cmd = item["name"], prefer_staged(item["cmd"])
     print(f"=== {name} ===", flush=True)
@@ -3799,24 +3893,90 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     files.update(_input_asset_files(db, ep, files, want_script=want_script))
     place = []
     kept = {}
+    exact = {}
+    need_sync = False
     for token, path in list(files.items()):
+        p = Path(path)
+        # Config lists the whole episode. A path is looked up when a command
+        # opens it, or when this job has a step that reads the source video
+        # from config (manifest, render, subs). Translate must not wait on it.
+        on_command = any(token in (item.get("cmd") or []) for item in packed)
+        reads_video = any(item["name"] in {
+            "manifest", "render", "verify", "subs_dub", "subs_en", "check", "qc",
+            "transitions", "bookends", "sheet", "lipsync", "captions",
+        } for item in packed)
+        input_media = "input" in p.parts and p.suffix.lower() in {".mp4", ".mov", ".mkv", ".mp3", ".wav", ".m4a"}
+        if not on_command and not (reads_video and input_media):
+            log(f"{p.name} is not opened by this visit")
+            continue
+        rel = None
         try:
-            _file_in_cloud(db, show, ep, Path(path))
+            rel = p.resolve().relative_to(Path(W).resolve()).as_posix()
+        except (ValueError, OSError):
+            rel = None
+        work_file = bool(rel) and not rel.startswith("input/") and p.suffix.lower() in GET_EXT
+        if work_file:
+            readers = [i for i, item in enumerate(packed) if token in (item.get("cmd") or [])]
+            first = min(readers) if readers else len(packed)
+            earlier = [packed[i]["name"] for i in range(first)]
+            # The step that creates the file also names it (--out). That is not a
+            # read of a previous visit's copy. Count that step as the writer.
+            if readers and packed[first]["name"] in _steps_that_write(rel):
+                earlier.append(packed[first]["name"])
+            action, key = resolve_chain_media(show, ep, rel, earlier)
+            if action == "work":
+                worker = "/work/" + rel
+                for item in packed:
+                    item["cmd"] = [worker if a == token else a for a in item["cmd"]]
+                log(f"{p.name} is written earlier in this visit; opening {worker}")
+                continue
+            if action == "sync":
+                worker = "/work/" + rel
+                for item in packed:
+                    item["cmd"] = [worker if a == token else a for a in item["cmd"]]
+                need_sync = True
+                log(f"{p.name} is in the last visit's work tar, not a loose file; opening {worker}")
+                continue
+            if action == "get":
+                exact[token] = key
+                kept[token] = path
+                continue
+            if readers or _missing_get_is_fatal(name, path):
+                raise RuntimeError(
+                    f"retry needs {rel} from the previous step and it is not in R2. "
+                    "Do not send a download link for a file that was never uploaded")
+            log(f"{p.name} is named in config and is not in storage; this visit does not open it")
+            continue
+        try:
+            exact[token] = _file_in_cloud(db, show, ep, p)
         except FileNotFoundError:
-            if _missing_get_is_fatal(name, path):
-                raise
+            used = any(token in (item.get("cmd") or []) for item in packed)
+            # Config and the asset list name every input. A translate retry does not
+            # open the dub audio. A missing file blocks the pack only when a command
+            # in this job actually reads it.
+            if used and _missing_get_is_fatal(name, path):
+                raise RuntimeError(
+                    f"retry needs {p.name} from the previous step and it is not in R2. "
+                    "Do not send a download link for a file that was never uploaded")
+            if not used:
+                log(f"{p.name} is not in storage and this visit does not open it")
+                continue
             worker = _work_path_this_visit_writes(path, W)
             for item in packed:
                 item["cmd"] = [worker if a == token else a for a in item["cmd"]]
-            log(f"{Path(path).name} is not in storage; this visit writes {worker}")
+            log(f"{p.name} is not in storage; this visit writes {worker}")
             continue
         kept[token] = path
     files.clear()
     files.update(kept)
     place = _media_place_list(files, W, O)
     for item, path in zip(place, files.values()):
+        token = next((t for t, pth in files.items() if pth == path), None)
+        key = exact.get(token) if token else None
         try:
-            item["url"] = storage.presign(_file_in_cloud(db, show, ep, Path(path)), SIGN_S)
+            if not key:
+                key = _file_in_cloud(db, show, ep, Path(path))
+            item["url"] = storage.presign(key, SIGN_S)
         except FileNotFoundError:
             pass
     places = dict(WORKER_PLACES)
@@ -3825,12 +3985,18 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     for item in packed:
         item["cmd"] = [_fill_tokens(a, places) for a in item["cmd"]]
     payload = {"steps": packed, "place": place}
+    if need_sync:
+        payload["work_sync_get"] = storage.presign(
+            storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S)
     if name == "episode_cpu":
         try:
             payload["status_put"] = storage.presign(
                 storage.work_key(show, ep, "one_cpu_status.txt"), SIGN_S, method="PUT")
             payload["work_sync_put"] = storage.presign(
                 storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S, method="PUT")
+            loose_work, _loose_out = _loose_output_puts(show, ep)
+            if loose_work:
+                payload["loose_puts"] = loose_work
             srt_puts = {}
             for srt_name in _work_srt_names(show, ep):
                 srt_puts[srt_name] = storage.presign(
