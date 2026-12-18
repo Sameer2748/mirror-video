@@ -42,12 +42,19 @@ function reviewHold(j: Job) {
 }
 
 const CPU_MARK = /^(STEP|FAIL) (\S+)/;
+// The CPU reports the wait, not the job name. The row on screen is the real step.
+const STEP_ALIAS: Record<string, string> = {
+  wait_facemap: "facemap",
+  wait_story_beat: "story_beat",
+  wait_review: "review",
+  wait_decisions: "decisions",
+};
 
 /** The one-CPU job stores its real step on the anchor row: "STEP lip_gpu" or "FAIL qc". */
 export function cpuMarker(jobs: Job[]) {
   for (const j of jobs) {
     const m = (j.message || "").match(CPU_MARK);
-    if (m) return { fail: m[1] === "FAIL", step: m[2] };
+    if (m) return { fail: m[1] === "FAIL", step: STEP_ALIAS[m[2]] || m[2] };
   }
   return null;
 }
