@@ -2598,12 +2598,39 @@ class Runner:
                       message="ready for review: open the editor, check the clips, then press Render")
             return None
         if "wait_decisions" in text:
-            self._cover_cpu_decisions(j, show, ep)
+            self._cover_cpu_decisions_soon(j, show, ep)
         if j.get("status") == "needs_input":
             self._set(j, status="running")
             self.db.update("episodes", j["episode_id"], status="processing", queued=None, resume=None, updated=now())
         if "wait_facemap" in text:
             return self._facemap_from_cpu(j, watch, show, ep, by, status_at)
+
+    COVER_AT_ONCE = 6
+
+    def _cover_cpu_decisions_soon(self, j, show, ep):
+        """Claude matching takes minutes. Run it beside the poll, once per episode at a time and at most
+        COVER_AT_ONCE together; inline, 32 episodes at wait_decisions held every other visit's poll."""
+        eid = j["episode_id"]
+        with self.lock:
+            busy = self.__dict__.setdefault("_covering", set())
+            if eid in busy:
+                return False
+            busy.add(eid)
+            gate = self.__dict__.get("_cover_gate")
+            if gate is None:
+                gate = self._cover_gate = threading.BoundedSemaphore(self.COVER_AT_ONCE)
+
+        def go():
+            try:
+                with gate:
+                    self._cover_cpu_decisions(j, show, ep)
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with self.lock:
+                    busy.discard(eid)
+        threading.Thread(target=go, daemon=True, name=f"cover-{eid}").start()
+        return True
 
     def _cover_cpu_decisions(self, j, show, ep):
         """The CPU is waiting for spec.py. Same as local AUTO_GATES: Claude matching first, then leftover cover."""

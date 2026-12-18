@@ -281,3 +281,23 @@ def test_cpu_holders_count_review_waits_and_records(monkeypatch):
     r._visit = lambda fn, *a, **k: {1, 2} if fn == "holding_cpu" else None
     monkeypatch.setattr(runner_mod.cloud, "job_on_a_machine", lambda j: bool(((j.get("params") or {}).get("cloud_watch") or {}).get("ids")))
     assert r._cpu_holders() == {1, 2, 3}
+
+
+def test_decisions_cover_runs_beside_the_poll_once_per_episode():
+    import time as _t
+    r = _runner(_DB([]))
+    started, release = [], threading.Event()
+    def slow(j, show, ep):
+        started.append(j["episode_id"]); release.wait(5)
+    r._cover_cpu_decisions = slow
+    t0 = _t.time()
+    assert r._cover_cpu_decisions_soon({"episode_id": 1}, {}, {}) is True
+    assert r._cover_cpu_decisions_soon({"episode_id": 1}, {}, {}) is False      # already covering
+    assert r._cover_cpu_decisions_soon({"episode_id": 2}, {}, {}) is True
+    assert _t.time() - t0 < 1                                                   # the poll did not wait
+    release.set()
+    for _ in range(50):
+        if not r._covering:
+            break
+        _t.sleep(0.05)
+    assert sorted(started) == [1, 2] and not r._covering
