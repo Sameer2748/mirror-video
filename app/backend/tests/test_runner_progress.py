@@ -896,6 +896,42 @@ def test_sending_pack_without_a_thread_does_not_hold_a_slot(tmp_path, monkeypatc
     assert r._worker_thread_dead(row) is False
 
 
+def test_one_cpu_parks_a_processing_episode_that_has_no_machine(tmp_path, monkeypatch):
+    """The board must not say Working for an episode RunPod has never seen."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.one_cpu_on", lambda: True)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    ghost = db.insert("episodes", show_id=sid, number=14, status="processing",
+                      work_dir=str(tmp_path / "g"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=ghost, run=1, step="mksrt_dub", ord=2, status="waiting",
+              needs=[], resource="cpu", message="")
+    live = db.insert("episodes", show_id=sid, number=17, status="processing",
+                     work_dir=str(tmp_path / "l"), output_dir=str(tmp_path / "o"))
+    db.insert("jobs", episode_id=live, run=1, step="render", ord=2, status="running",
+              needs=[], resource="cpu", message="STEP check",
+              params={"cloud_watch": {"ids": ["cpu-1"]}})
+    r = Runner(db)
+    assert r._should_park_unsent(r._jobs_for_run(ghost)) is True
+    assert r._should_park_unsent(r._jobs_for_run(live)) is False
+
+
+def test_facemap_sentences_miss_is_sent_again(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=14, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    jid = db.insert("jobs", episode_id=eid, run=1, step="facemap", ord=8, status="failed",
+                    needs=[], resource="gpu", attempt=1,
+                    message="FileNotFoundError: the file is gone: /work/BODDEUS_EP14_DE_sentences.srt")
+    r = Runner(db)
+    r._requeue_sentences_pack_fails()
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (jid,))
+    assert row["status"] == "waiting"
+    assert "face-map" in (row["message"] or "")
+
+
 def test_hold_does_not_start_a_second_pack(tmp_path, monkeypatch):
     """The tick kicks the pack, then the job loop must not send it again."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)

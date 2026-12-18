@@ -570,7 +570,21 @@ class Runner:
         from . import cloud
         from . import episode_cpu
         if episode_cpu.one_cpu_on():
-            return False
+            # Working means a CPU has the episode, or a tar was just started.
+            # Anything else goes back to the queue so the board is not full of ghosts.
+            if self._person_gate_kind(jobs):
+                return False
+            if any((j.get("status") == "failed") for j in jobs or []):
+                return False
+            for j in jobs or []:
+                if cloud.job_on_a_machine(j):
+                    return False
+                if j.get("status") == "running" and self._is_one_cpu_pack_row(j):
+                    started = j.get("started") or 0
+                    live = j.get("episode_id") in (getattr(self, "_one_cpu_packing", None) or ())
+                    if live or (started and now() - started < 180):
+                        return False
+            return True
         if self._person_gate_kind(jobs) or self._farm_in_flight(jobs) or self._farm_job_running(jobs):
             return False
         nxt = self._next_startable(jobs)
@@ -1468,17 +1482,37 @@ class Runner:
         return n
 
     def _one_cpu_packs_in_flight(self):
-        """In-memory pack threads plus leftover sending rows still on this tick."""
+        """Tars still being built. A send with no RunPod id after 3 minutes is stuck, not a slot."""
         packing = getattr(self, "_one_cpu_packing", None) or set()
         ids = set(packing)
-        for j in self.db.q("SELECT episode_id, message FROM jobs WHERE status='running'"):
-            if self._is_one_cpu_pack_row(j):
-                ids.add(j["episode_id"])
+        for j in self.db.q("SELECT * FROM jobs WHERE status='running'"):
+            if j.get("episode_id") in ids:
+                continue
+            if not self._is_one_cpu_pack_row(j):
+                continue
+            if cloud._watch_ids(j):
+                continue
+            started = j.get("started") or 0
+            if started and now() - started > 180:
+                continue
+            ids.add(j["episode_id"])
         return ids
+
+    def _requeue_sentences_pack_fails(self):
+        """Face map died because config names a sentences SRT that is not a face-map input."""
+        for j in self.db.q("SELECT * FROM jobs WHERE status='failed' AND step='facemap'"):
+            msg = j.get("message") or ""
+            if "the file is gone" not in msg or ".srt" not in msg:
+                continue
+            if (j.get("attempt") or 0) >= 3:
+                continue
+            self._set(j, status="waiting", progress=0, finished=None,
+                      message="sentences file is not a face-map input; sending again")
 
     def _kick_one_cpu(self):
         """Send an opted-in episode to one CPU before the rest of the tick, so a full queue cannot leave it waiting."""
         from . import episode_cpu
+        self._requeue_sentences_pack_fails()
         self._reap_dead_one_cpu_packs()
         self._reap_excess_one_cpu_packs()
         if episode_cpu.one_cpu_on():
@@ -1489,7 +1523,12 @@ class Runner:
         packing = getattr(self, "_one_cpu_packing", None)
         if packing is None:
             self._one_cpu_packing = packing = set()
-        room = max(0, cloud.pack_limit("cpu") - len(self._one_cpu_packs_in_flight()))
+        running = self.db.q("SELECT * FROM jobs WHERE status='running'")
+        room = cloud.assign_room(
+            cloud.episodes_on_a_machine(running),
+            len(self._one_cpu_packs_in_flight()),
+            cloud.machine_target("cpu"),
+            cloud.packs_at_once("cpu"))
         sent = 0
         for eid in ids:
             if sent >= room:
