@@ -2561,6 +2561,121 @@ def test_episode_cpu_posts_without_unpacking_old_tars(monkeypatch):
     cloud.ensure_work_for_cloud(show, ep, "episode_cpu", log=lambda m: None)
 
 
+def test_retry_translate_downloads_the_real_srt(monkeypatch):
+    """A retry is a new machine. Translate must GET the dub SRT the last visit uploaded."""
+    from dubstudio import cloud
+    monkey_heads = {"k/BODDEUS_EP73_DE.srt": {"size": 1400}}
+
+    def head(key):
+        return monkey_heads.get(key)
+
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", head)
+    action, key = cloud.resolve_chain_media(
+        {"code": "BODDEUS"}, {"number": 73}, "BODDEUS_EP73_DE.srt", ["translate", "render"])
+    assert action == "get"
+    assert key == "k/BODDEUS_EP73_DE.srt"
+
+
+def test_retry_does_not_sign_a_file_the_previous_step_never_uploaded(monkeypatch):
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", lambda key: None)
+    action, key = cloud.resolve_chain_media(
+        {"code": "BODDEUS"}, {"number": 73}, "BODDEUS_EP73_DE.srt", ["translate"])
+    assert action == "missing"
+    assert key is None
+
+
+def test_empty_upload_is_not_a_download_link(monkeypatch):
+    """HEAD of a 0-byte object used to become a presigned link that GET 404'd."""
+    from dubstudio import cloud
+    def head(key):
+        if key.endswith("work_sync.tar.gz"):
+            return {"size": 800}
+        return {"size": 0}
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", head)
+    action, key = cloud.resolve_chain_media(
+        {"code": "BODDEUS"}, {"number": 73}, "BODDEUS_EP73_DE.srt", ["translate"])
+    assert action == "sync"
+    assert key == "k/work_sync.tar.gz"
+
+
+def test_same_visit_writes_the_srt_on_the_work_disk(monkeypatch):
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", lambda key: None)
+    action, key = cloud.resolve_chain_media(
+        {"code": "BODDEUS"}, {"number": 73}, "BODDEUS_EP73_DE.srt", ["mksrt_dub"])
+    assert action == "work"
+    assert key is None
+
+
+def test_each_step_opens_a_previous_file_only_when_it_is_really_there(monkeypatch):
+    """Translate, sharpness, subs, and the render tail all retry onto an empty disk.
+
+    A file is /work only when an earlier step of this same job writes it.
+    A download is only a real R2 object. Anything else is missing, for every step.
+    """
+    from dubstudio import cloud
+    store = {}
+
+    def head(key):
+        return store.get(key)
+
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", head)
+    show, ep = {"code": "BODDEUS"}, {"number": 73}
+
+    def decide(rel, earlier):
+        return cloud.resolve_chain_media(show, ep, rel, earlier)[0]
+
+    # Same job writes the file before the reader. Nothing is in R2 yet.
+    assert decide("BODDEUS_EP73_DE.srt", ["mksrt_dub"]) == "work"
+    assert decide("BODDEUS_EP73_EN.srt", ["mksrt_src"]) == "work"
+    assert decide("BODDEUS_EP73_DE_sentences.srt", ["sentences_dub"]) == "work"
+    assert decide("BODDEUS_EP73_EN_sentences.srt", ["sentences_src"]) == "work"
+    assert decide("proxy_540.mp4", ["proxy"]) == "work"
+    assert decide("clean_noglow.mp4", ["bookends"]) == "work"
+    assert decide("video_groups.mp4", ["render"]) == "work"
+    # An old R2 copy must not hide the file this job is about to write.
+    store["k/BODDEUS_EP73_DE.srt"] = {"size": 900}
+    assert decide("BODDEUS_EP73_DE.srt", ["mksrt_dub", "translate"]) == "work"
+    store.clear()
+    # Retry from the reader only. The previous step uploaded the real object.
+    for rel in ("BODDEUS_EP73_DE.srt", "BODDEUS_EP73_EN.srt", "proxy_540.mp4",
+                "clean_noglow.mp4", "video_groups.mp4"):
+        store[f"k/{rel}"] = {"size": 2000}
+        assert decide(rel, ["translate", "sharpness", "subs_dub", "transitions"]) == "get"
+    store.clear()
+    # Retry, loose file missing, last visit's tar is there.
+    store["k/work_sync.tar.gz"] = {"size": 4000}
+    assert decide("BODDEUS_EP73_DE.srt", ["translate"]) == "sync"
+    # The tar does not contain the proxy. Sharpness must not be told it does.
+    assert decide("proxy_540.mp4", ["sharpness"]) == "missing"
+    assert decide("clean_noglow.mp4", ["subs_dub"]) == "missing"
+    store["k/proxy_540.mp4"] = {"size": 5_000_000}
+    assert decide("proxy_540.mp4", ["sharpness"]) == "get"
+    store.clear()
+    # Retry and nothing was uploaded. Do not invent a link.
+    assert decide("BODDEUS_EP73_DE.srt", ["translate"]) == "missing"
+    assert decide("proxy_540.mp4", ["sharpness", "transitions", "subs_dub"]) == "missing"
+    assert decide("clean_noglow.mp4", ["subs_dub"]) == "missing"
+    # Words and sentences are their own writers, same as Whisper.
+    assert decide("BODDEUS_EP73_DE.srt", ["words_dub"]) == "work"
+    assert decide("BODDEUS_EP73_EN.srt", ["words_src"]) == "work"
+
+
+def test_chain_driver_unpacks_the_previous_work_tar():
+    from dubstudio import cloud
+    assert "def pull_saved_work():" in cloud.CHAIN_DRIVER
+    assert 'jobs.get("work_sync_get")' in cloud.CHAIN_DRIVER
+    assert "pull_saved_work()" in cloud.CHAIN_DRIVER
+    assert "LOOSE PUT" in cloud.CHAIN_DRIVER
+    assert 'jobs.get("loose_puts")' in cloud.CHAIN_DRIVER
+
+
 def test_a_missing_srt_stays_on_the_work_path():
     """Translate opened /files/F0/DE.srt. The dub SRT is written on the CPU at /work."""
     from dubstudio import cloud
