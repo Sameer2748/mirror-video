@@ -386,6 +386,15 @@ def test_pack_kind_splits_other_render_and_gpu(monkeypatch):
     got = cloud.packing_now(jobs)
     assert got == {"other": 2, "render": 1, "gpu": 1}
     assert got["render"] < cloud.pack_limit("render")
+    three_steps = [
+        {"status": "running", "step": "mksrt_dub", "episode_id": 32,
+         "message": "sending episode_cpu to one rented machine"},
+        {"status": "running", "step": "mksrt_src", "episode_id": 32,
+         "message": "sending episode_cpu to one rented machine"},
+        {"status": "running", "step": "proxy", "episode_id": 32,
+         "message": "sending episode_cpu to one rented machine"},
+    ]
+    assert cloud.packing_now(three_steps)["other"] == 1
 
 
 def test_gpu_send_cap_follows_idle_workers(monkeypatch):

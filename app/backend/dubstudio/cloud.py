@@ -445,6 +445,7 @@ def pack_limit(kind):
 def packing_now(jobs):
     """Jobs whose work tar is still on this website, by pack_kind."""
     out = {"other": 0, "render": 0, "gpu": 0}
+    seen_one_cpu = set()
     for o in jobs or []:
         if o.get("status") != "running":
             continue
@@ -453,8 +454,17 @@ def packing_now(jobs):
         if msg not in ("starting", "packing files") and "sending" not in ml and "packing" not in ml:
             continue
         k = pack_kind(o.get("step"))
-        if k:
-            out[k] = out.get(k, 0) + 1
+        if not k:
+            continue
+        # One episode_cpu visit can mark several step rows "sending". Counting each
+        # filled pack_limit (8) with 3 episodes and hold_the_line parked the other 44.
+        if "sending episode_cpu" in ml or "packing this episode" in ml:
+            eid = o.get("episode_id")
+            if eid is not None:
+                if eid in seen_one_cpu:
+                    continue
+                seen_one_cpu.add(eid)
+        out[k] = out.get(k, 0) + 1
     return out
 
 

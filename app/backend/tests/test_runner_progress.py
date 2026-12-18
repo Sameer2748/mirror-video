@@ -739,7 +739,7 @@ def test_dead_sending_pack_is_reaped_before_kick_counts_it(tmp_path, monkeypatch
     db.insert("jobs", episode_id=ghost, run=1, step="ingest", ord=1, status="done",
               needs=[], resource="cpu")
     gid = db.insert("jobs", episode_id=ghost, run=1, step="analyze", ord=2, status="running",
-                    needs=[], resource="cpu", started=time.time() - 400,
+                    needs=[], resource="cpu", started=time.time() - 700,
                     message="sending episode_cpu to one rented machine")
     live = db.insert("episodes", show_id=sid, number=24, status="processing",
                      work_dir=str(tmp_path / "l"), output_dir=str(tmp_path / "o"))
@@ -778,6 +778,27 @@ def test_one_cpu_pack_is_not_a_dead_worker(tmp_path, monkeypatch):
     r._one_cpu_packing = {eid}
     row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
     assert r._worker_thread_dead(row) is False
+
+
+def test_sending_pack_is_not_dead_at_thirty_seconds(tmp_path, monkeypatch):
+    """Tar build has no RunPod id and often no thread handle after a tick. 30s reap
+    restarted 8 sends forever while 51 CPUs sat idle (never reached 52 Working)."""
+    import time
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="BOD", code="BODDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=24, status="processing",
+                    work_dir=str(tmp_path / "w"), output_dir=str(tmp_path / "o"))
+    jid = db.insert("jobs", episode_id=eid, run=1, step="render", ord=2, status="running",
+                    needs=[], resource="cpu",
+                    message="sending episode_cpu to one rented machine",
+                    started=time.time() - 90)
+    r = Runner(db)
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._worker_thread_dead(row) is False
+    db.update("jobs", jid, started=time.time() - 700)
+    row = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    assert r._worker_thread_dead(row) is True
 
 
 def test_hold_does_not_start_a_second_pack(tmp_path, monkeypatch):
