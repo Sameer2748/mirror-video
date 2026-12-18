@@ -3013,3 +3013,19 @@ def test_lip_scan_tick_does_not_resubmit_empty_audio_crash(tmp_path, ep, monkeyp
     with pytest.raises(RuntimeError, match="no audio samples"):
         cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
     assert not sent
+
+
+def test_whisper_writes_the_sentences_srt_that_words_reads_first(monkeypatch):
+    """ROTB FR 8: words_src reads EN_sentences.srt before sentences_src runs.
+
+    mksrt.py writes <base>_sentences.srt, so a fresh visit must open it on /work,
+    not raise because R2 has no copy yet."""
+    from dubstudio import cloud
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: f"k/{rel}")
+    monkeypatch.setattr(cloud.storage, "head", lambda key: None)
+    for rel, earlier in (("ROTBFRUS_EP8_EN_sentences.srt", ["mksrt_dub", "mksrt_src", "proxy"]),
+                         ("BODDEUS_EP73_DE_sentences.srt", ["mksrt_dub"])):
+        assert cloud.resolve_chain_media({"code": "X"}, {"number": 8}, rel, earlier)[0] == "work"
+    # A retry of words alone still needs the earlier upload.
+    assert cloud.resolve_chain_media(
+        {"code": "X"}, {"number": 8}, "ROTBFRUS_EP8_EN_sentences.srt", ["words_src"])[0] == "missing"

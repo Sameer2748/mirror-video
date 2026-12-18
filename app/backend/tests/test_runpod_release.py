@@ -1,0 +1,68 @@
+"""A row the website stops following must not leave its RunPod job running."""
+import threading
+
+
+class _DB:
+    def __init__(self, rows):
+        self.rows = {r["id"]: dict(r) for r in rows}
+        self.updates = []
+
+    def one(self, sql, args=()):
+        return dict(self.rows[args[0]]) if args and args[0] in self.rows else None
+
+    def q(self, sql, args=()):
+        return [dict(r) for r in self.rows.values()]
+
+    def update(self, table, rid, **kw):
+        self.updates.append((rid, kw))
+        if rid in self.rows:
+            self.rows[rid].update(kw)
+
+
+def _runner(db):
+    from dubstudio.runner import Runner
+    r = Runner.__new__(Runner)
+    r.db = db
+    r.lock = threading.Lock()
+    r._job_threads = {}
+    r._one_cpu_packing = set()
+    return r
+
+
+def test_release_runpod_cancels_every_stored_id_and_drops_the_watch(monkeypatch):
+    from dubstudio import runner as runner_mod
+    sent = []
+    monkeypatch.setattr(runner_mod.cloud, "cancel", lambda jid, kind="cpu": sent.append((jid, kind)))
+    row = {"id": 1, "episode_id": 9, "run": 1, "step": "words_dub", "status": "cancelled",
+           "params": {"cmd": ["x"], "cloud_watch": {"ids": ["a", "b"], "kind": "cpu"}}}
+    db = _DB([row])
+    r = _runner(db)
+    assert r._release_runpod(db.rows[1], keep={"b"}) == 1
+    assert sent == [("a", "cpu")]
+    assert "cloud_watch" not in db.rows[1]["params"]
+    assert db.rows[1]["params"]["cmd"] == ["x"]
+
+
+def test_a_pack_error_fails_that_step_and_does_not_raise(monkeypatch):
+    """One episode's missing file used to abort the whole tick, so every other episode sat Waiting."""
+    row = {"id": 5, "episode_id": 1793, "run": 2, "step": "mksrt_dub", "status": "running",
+           "message": "sending episode_cpu to one rented machine", "params": {}}
+    db = _DB([row])
+    r = _runner(db)
+    sets = []
+
+    def _set(j, **kw):
+        sets.append(kw)
+        db.rows[j["id"]].update(kw)
+    r._set = _set
+
+    def boom(*a, **k):
+        raise RuntimeError("retry needs X_sentences.srt from the previous step and it is not in R2")
+    r._start_episode_cpu = boom
+    r._pack_one_cpu(dict(row), [("mksrt_dub", ["x"])], ["mksrt_dub"], ["mksrt_dub"])
+    r._job_threads[5].join(5)
+    assert db.rows[5]["status"] == "failed"
+    assert db.rows[5]["message"].startswith("could not send to a CPU: retry needs X_sentences.srt")
+    assert 1793 not in r._one_cpu_packing
+    assert r._pack_failed(list(db.rows.values()))
+    assert not r._pack_failed([{"status": "failed", "message": "FAIL qc"}])
