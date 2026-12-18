@@ -1230,6 +1230,22 @@ class Runner:
                                params={"cmd": s["cmd"], "fn": s["fn"], "label": s["label"],
                                        "duration": s["duration"], "ai": s.get("ai", False), "ctx": ctx})
 
+    @staticmethod
+    def _keep_runtime_params(row, fresh):
+        """Today's command, but keep what the runner stored while the step ran.
+
+        Render rewrote every row's params and dropped cloud_watch from the row holding the CPU
+        waiting in review, so the site forgot that machine and sent a second one (ROTB FR 8).
+        Retry must not use this: a retried row starts without its old RunPod ids."""
+        old = (row or {}).get("params") or {}
+        if isinstance(old, str):
+            try:
+                old = json.loads(old)
+            except ValueError:
+                old = {}
+        keep = {k: v for k, v in old.items() if k not in ("cmd", "fn", "label", "duration", "ai", "ctx")}
+        return {**fresh, **keep}
+
     def retry(self, job_id):
         j = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         if not j:
@@ -4219,6 +4235,7 @@ class Runner:
             if st["step"] in jobs and not all(n in names for n in needs):
                 needs = jobs[st["step"]]["needs"] or []          # e.g. groups of an old run without a lip scan
             if st["step"] in jobs:
+                prm = self._keep_runtime_params(jobs[st["step"]], prm)
                 self.db.update("jobs", jobs[st["step"]]["id"], ord=k, needs=needs, params=prm)
             else:
                 self.db.insert("jobs", episode_id=ep_id, run=run, step=st["step"], ord=k, status="waiting", needs=needs,
