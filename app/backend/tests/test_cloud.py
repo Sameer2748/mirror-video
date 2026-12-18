@@ -2530,6 +2530,25 @@ def test_check_finds_subtitle_videos_when_subs_outputs_keys_still_say_out(tmp_pa
     assert "/out/IMTSDEUS_EP69_IT_final_en_subs.mp4" not in cfg["subs_outputs"]
 
 
+def test_work_file_already_in_r2_is_a_link_not_a_download(monkeypatch):
+    """The CPU GETs prep.json. This website must not download the work folder to pack."""
+    from dubstudio import cloud
+    show = {"code": "BODDEUS", "id": 1}
+    ep = {"id": 9, "number": 14, "work_dir": "/tmp/does-not-exist-bod14"}
+    monkeypatch.setattr(cloud.storage, "configured", lambda: True)
+    monkeypatch.setattr(cloud.storage, "head", lambda key: {"size": 10} if key.endswith(("prep.json", "config.json")) else None)
+    monkeypatch.setattr(cloud.storage, "presign", lambda key, seconds=3600, method="GET": f"https://r2/{key}")
+    got = []
+    monkeypatch.setattr(cloud.storage, "download", lambda key, dest: got.append(key))
+    monkeypatch.setattr(cloud.storage, "fetch_work_files", lambda *a, **k: (_ for _ in ()).throw(AssertionError("fetched")))
+    monkeypatch.setattr(cloud, "required_work_files", lambda name: ["config.json", "prep.json"])
+    logs = []
+    cloud.ensure_work_for_cloud(show, ep, "episode_cpu", log=logs.append, extra=())
+    places = cloud.r2_work_places(show, ep)
+    assert any(p["dests"] == ["/work/prep.json"] and p["url"].startswith("https://r2/") for p in places)
+    assert got == [] or all(str(k).endswith("config.json") for k in got)
+
+
 def test_facemap_pack_skips_a_missing_dub_srt():
     """BOD 91: GPU pack died on sentences.srt which the face map does not open."""
     from pathlib import Path
