@@ -270,6 +270,16 @@ def _grow(rects, px, w, h, mid):
     return [[max(0, x0 - px), max(mid, y0 - px), min(w, x1 + px), min(h, y1 + px)] for x0, y0, x1, y1 in rects]
 
 
+def caption_rows(records):
+    """[top, bottom] rows the episode's confident captions use, one line height of slack each way."""
+    boxes = np.array([r["text_box"] for r in records if r.get("rects") and r.get("text_box")
+                      and (r.get("conf") or 0) >= CONFIDENT and r.get("reason") != "off_center_text"])
+    if len(boxes) < 10:
+        return None
+    line = float(np.median(boxes[:, 3] - boxes[:, 1]))
+    return [float(np.percentile(boxes[:, 1], 2)) - line, float(np.percentile(boxes[:, 3], 98)) + line]
+
+
 def classify(records, *, width, height):
     """Statuses for every frame, shot-aware. Mutates and returns records."""
     mid = (height + 1) // 2
@@ -282,6 +292,7 @@ def classify(records, *, width, height):
         shots.append(shot)
     caption = [bool(r.get("rects")) for r in records]
     n = len(records)
+    rows = caption_rows(records)
 
     def nearest(i, step, limit):
         j = i + step
@@ -317,7 +328,11 @@ def classify(records, *, width, height):
             r["why"] = "between captions of the same shot" if inside else "fade in / out next to a caption"
             continue
         if r.get("reason") == "off_center_text":
-            r["status"], r["why"] = "review", "off-centre text: subtitle or scene sign?"
+            t = r.get("text_box")
+            if rows and t and (t[3] < rows[0] or t[1] > rows[1]):
+                r["status"], r["why"] = "auto_blank", "off-centre text outside this episode's caption rows (scene text)"
+            else:
+                r["status"], r["why"] = "review", "off-centre text: subtitle or scene sign?"
             continue
         if r.get("det") and r.get("reason") == "no_reliable_text":
             r["status"], r["why"] = "auto_blank", "text-like marks but no readable caption, no caption nearby"

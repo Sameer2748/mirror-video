@@ -30,6 +30,10 @@ TEXT_MIN_ASPECT = 1.5     # and at least this many times wider than tall
 TEXT_MIN_SHARE = 0.12     # leftover text spans at least this share of the cleaned area's width (a word);
                           # badges, car grilles and box details inside a card area are smaller
 BORDER_BAND = 30          # card borders are searched this many px in from each side of the mask area
+CARD_BORDERS = 3          # borders kept that mark a card painted back; a scene edge (a belt) can line up
+                          # with one or two borders of a translucent card
+INK_KEPT = 0.6            # share of the source's caption-ink pixels unchanged in the box that marks text left;
+                          # cleaned captions keep 0-0.41 (bright cloth behind white text), uncleaned keep ~1
 BORDER_MIN = 15.0         # mean grey step along a row / column that counts as a card border in the source
 BORDER_KEPT = 0.25        # share of that step still in the cleaned frame that counts as the border kept
 _ocr = None
@@ -52,6 +56,23 @@ def _text_shaped(box, height):
     """A subtitle line: no taller than a caption line, wider than tall. Legs, edges and props are not."""
     bw, bh = box[2] - box[0], box[3] - box[1]
     return bh <= TEXT_MAX_H * height and bw >= TEXT_MIN_ASPECT * bh
+
+
+def ink_kept(src, cleaned, box):
+    """Share of the source's caption-ink pixels (white or yellow) in the box that the cleaned frame kept.
+
+    None when the source has no caption ink there: the mark is scene detail (teeth, jewellery), not a
+    caption that survived."""
+    x0, y0, x1, y1 = (max(0, v) for v in box)
+    a, b = src[y0:y1, x0:x1], cleaned[y0:y1, x0:x1]
+    if a.size == 0:
+        return None
+    hue, sat, val = cv2.split(cv2.cvtColor(a, cv2.COLOR_BGR2HSV))
+    ink = ((val > 200) & (sat < 60)) | ((hue >= 18) & (hue <= 40) & (sat >= 130) & (val >= 160))
+    if ink.sum() < 20:
+        return None
+    same = cv2.absdiff(a, b).max(axis=2) < 30
+    return round(float((same & ink).sum() / ink.sum()), 2)
 
 
 def _border_profiles(gray, rect, width, height):
@@ -126,7 +147,9 @@ def screen_range(job):
                 continue
             inside = [a for a in area if _overlap(box, a)]
             if inside and bw >= TEXT_MIN_SHARE * max(a[2] - a[0] for a in inside):
-                hits.append({"reason": "text_left", "box": box})
+                kept = None if src is None else ink_kept(src, frame, box)
+                if src is None or (kept is not None and kept >= INK_KEPT):
+                    hits.append({"reason": "text_left", "box": box, "ink_kept": kept})
             elif inside:
                 continue
             elif not rects and band and _overlap(box, band) and bw >= .12 * width \
@@ -136,7 +159,7 @@ def screen_range(job):
             kept, ratios = card_borders_kept(cv2.cvtColor(src, cv2.COLOR_BGR2GRAY).astype(np.float32),
                                              cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32),
                                              rects, width, height)
-            if kept >= 2:
+            if kept >= CARD_BORDERS:
                 hits.append({"reason": "card_left", "box": [min(r[0] for r in rects), min(r[1] for r in rects),
                                                            max(r[2] for r in rects), max(r[3] for r in rects)],
                              "borders": ratios})
