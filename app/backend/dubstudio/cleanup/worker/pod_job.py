@@ -157,7 +157,8 @@ def main():
         download(job["source_get"], src)
         if job.get("max_seconds"):
             trimmed = os.path.join(HERE, "source_test.mp4")
-            run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, "-t", str(job["max_seconds"]),
+            start = ["-ss", str(job["start_seconds"])] if job.get("start_seconds") else []
+            run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, *start, "-t", str(job["max_seconds"]),
                  "-c:v", "libx264", "-preset", "fast", "-crf", "12", "-c:a", "copy", trimmed], "download")
             os.replace(trimmed, src)
         finish_stage("download")
