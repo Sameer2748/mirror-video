@@ -1,0 +1,535 @@
+"""Per-frame subtitle masks for MiniMax, built on the cleanup pod.
+
+Masking follows the minimax-matched-subtitle-render skill (Dec 18 studies): RapidOCR anchors in the
+bottom half, the whole card for card styles (bright-card runs or four strong edges), and one padded
+rectangle per text line for open text. Nothing is masked above the frame's midpoint.
+
+Each decoded frame gets a record and a status:
+  auto_caption  confident centred subtitle text; mask = card or line rectangles
+  auto_blank    no subtitle here and none on the neighbouring frames of the same shot
+  held          blank or unreadable frame inside a short gap / fade of a caption run of the same shot;
+                takes the neighbouring frames' mask, grown a little
+  loosened      subtitle text read with low confidence; own mask joined with neighbours, grown a little
+  review        a person must look: off-centre text (could be scene signage), text touching the midpoint,
+                or text-like regions with no readable caption nearby
+A shot cut is never crossed when holding or loosening. OCR silence is not proof of a clean frame: the
+all-frame residual screen after MiniMax is the independent check.
+
+Writes, at native size and frame-exact:
+  mask.mkv    FFV1 grey, white = repair
+  masks.json  per-frame records, shot starts, summary
+Exit 0 when no frame needs review, 2 when some do (masks are still written).
+Standalone: numpy, opencv, rapidocr_onnxruntime (no dubstudio imports), so it runs in the pod venv.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+
+import cv2
+import numpy as np
+
+VERSION = "subtitle-mask-2.0"
+WORK_WIDTH = 720          # OCR runs on the bottom half scaled to this width
+DET_SIDE = 736            # RapidOCR detector size cap (long side); its default upscales and is 3x slower
+REC_EVERY = 12            # re-read the text at least this often while the layout stays the same
+CONFIDENT = 0.80          # recognition confidence for an auto-approved caption frame
+HOLD_GAP = 12             # blank frames between two caption frames of a shot that are filled (fade / blur)
+HOLD_EDGE = 4             # blank frames before / after a caption run that take its mask (fade in / out)
+LOOSEN_FRAC = 0.005       # grow held / loosened masks by this share of the short side (~5 px at 1080)
+CUT_DIFF = 30.0           # mean abs grey difference of 64x64 thumbnails that marks a shot cut
+
+_ocr = None
+
+
+def _engine():
+    global _ocr
+    if _ocr is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1,
+                        det_limit_side_len=DET_SIDE, det_limit_type="max", text_score=0.3)
+    return _ocr
+
+
+# ---------- skill masking (rapid_card_mask / general_subtitle_mask), polygons in native frame coords ----------
+
+def _runs(boolrow):
+    diff = np.diff(np.r_[0, boolrow.astype(np.int8), 0])
+    return list(zip(np.flatnonzero(diff == 1), np.flatnonzero(diff == -1)))
+
+
+def _white_card(gray, anchors, pad=0):
+    """Bright card that holds the whole OCR text span (rapid_card_mask.produce)."""
+    h, w = gray.shape
+    ymin = (h + 1) // 2
+    coords = np.concatenate([np.asarray(a["polygon"], np.float32) for a in anchors])
+    x0, x1 = float(coords[:, 0].min()), float(coords[:, 0].max())
+    y0, y1 = float(coords[:, 1].min()), float(coords[:, 1].max())
+    if y0 < ymin or x1 - x0 < .07 * w:
+        return None
+    rows, tol = [], .012 * w
+    for y in range(max(ymin, int(y0 - .075 * h)), min(h, int(y1 + .075 * h))):
+        white = (gray[y] > 210).astype(np.uint8).reshape(1, -1)
+        white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1)))[0]
+        for left, right in _runs(white > 0):
+            if left <= x0 + tol and right >= x1 - tol and right - left >= .9 * (x1 - x0):
+                rows.append((y, int(left), int(right)))
+    if len(rows) < 3:
+        return None
+    bins = Counter((l // 6, r // 6) for _, l, r in rows if r - l < .97 * w)
+    if not bins:
+        return None
+    (bl, br), _ = bins.most_common(1)[0]
+    chosen = [(y, l, r) for y, l, r in rows if abs(l - bl * 6) <= 9 and abs(r - br * 6) <= 9]
+    if len(chosen) < 3:
+        return None
+    left = int(np.median([l for _, l, _ in chosen]))
+    right = int(np.median([r for _, _, r in chosen]))
+    if left > x0 + tol or right < x1 - tol:
+        return None
+    prof = (gray[ymin:, left:right] > 200).mean(axis=1)
+    active = (prof > .24).astype(np.uint8).reshape(-1, 1)
+    k = max(3, round(h * .012) // 2 * 2 + 1)
+    active = cv2.morphologyEx(active, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, k)))[:, 0] > 0
+    cy = (y0 + y1) / 2 - ymin
+    c = [(a, b) for a, b in _runs(active) if a <= cy < b]
+    if not c:
+        return None
+    top, bottom = max(c, key=lambda q: q[1] - q[0])
+    top, bottom = int(top) + ymin, int(bottom) + ymin
+    if top > y0 + 3 or bottom < y1 - 3 or bottom - top > .28 * h:
+        return None
+    return [max(0, left - pad), max(ymin, top - pad), min(w, right + pad), min(h, bottom + pad)]
+
+
+def _edge_card(gray, coords, mid):
+    """Card proposed by four strong straight edges around the OCR text (general_subtitle_mask)."""
+    h, w = gray.shape
+    x0, y0, x1, y1 = map(int, coords)
+    x0, x1, y0, y1 = max(0, x0), min(w, x1), max(mid, y0), min(h, y1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    z = gray.astype(np.float32)
+    dy = np.abs(z[1:, x0:x1] - z[:-1, x0:x1]).mean(axis=1)
+    a = max(mid, y0 - int(.08 * h))
+    b = max(a, y0 - 3)
+    c, d = min(h - 1, y1 + 3), min(h - 1, y1 + int(.08 * h))
+    if b <= a or d <= c:
+        return None
+    top, bottom = int(a + np.argmax(dy[a:b])), int(c + np.argmax(dy[c:d]))
+    if dy[top] < 13 or dy[bottom] < 13 or bottom - top < .025 * h or bottom - top > .35 * h:
+        return None
+    dx = np.abs(z[top:bottom + 2, 1:] - z[top:bottom + 2, :-1]).mean(axis=0)
+    a = max(0, x0 - int(.12 * w))
+    b = max(a, x0 - 3)
+    c, d = min(w - 1, x1 + 2), min(w - 1, x1 + int(.12 * w))
+    if b <= a or d <= c:
+        return None
+    left, right = int(a + np.argmax(dx[a:b])), int(c + np.argmax(dx[c:d]))
+    if min(dx[left], dx[right]) < 4 or max(dx[left], dx[right]) < 13 or right - left < .12 * w or right - left > .96 * w:
+        return None
+    return [left + 1, top + 1, right + 1, bottom + 1]
+
+
+def frame_mask(frame, recognized, raw_polygons, pad=None):
+    """-> (rects [[x0,y0,x1,y1]...], meta). Same decisions as the skill's general-subtitle candidate."""
+    h, w = frame.shape[:2]
+    mid = (h + 1) // 2
+    pad = max(6, round(min(h, w) * .01)) if pad is None else int(pad)
+    anchors = [{"polygon": np.asarray(p, np.float32).tolist(), "text": t, "confidence": float(c)}
+               for p, t, c in recognized or [] if float(c) >= .5 and sum(ch.isalnum() for ch in t) >= 2]
+    if not anchors:
+        return [], {"reason": "no_reliable_text", "style": None, "conf": None, "text": ""}
+    pts = np.concatenate([np.asarray(a["polygon"], np.float32) for a in anchors])
+    x0, x1, y0, y1 = pts[:, 0].min(), pts[:, 0].max(), pts[:, 1].min(), pts[:, 1].max()
+    meta = {"conf": round(min(a["confidence"] for a in anchors), 3),
+            "text": " / ".join(a["text"] for a in anchors)[:160],
+            "touches_mid": bool(y0 < mid + .02 * h)}
+    if (x0 + x1) / 2 < .22 * w or (x0 + x1) / 2 > .78 * w:
+        return [], meta | {"reason": "off_center_text", "style": None}
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    wb = _white_card(gray, anchors)
+    if wb and (wb[0] > x0 + 3 or wb[1] > y0 + 3 or wb[2] < x1 - 3 or wb[3] < y1 - 3):
+        wb = None
+    eb = _edge_card(gray, (x0, y0, x1, y1), mid)
+    if wb or eb:
+        boxes = [b for b in (wb, eb) if b]
+        rect = [max(0, min(b[0] for b in boxes) - pad), max(mid, min(b[1] for b in boxes) - pad),
+                min(w, max(b[2] for b in boxes) + pad), min(h, max(b[3] for b in boxes) + pad)]
+        return [rect], meta | {"reason": "card", "style": "card"}
+    polys = []
+    for p in raw_polygons or []:
+        q = np.asarray(p, np.float32)
+        ax0, ay0 = q.min(axis=0)
+        ax1, ay1 = q.max(axis=0)
+        if ax1 >= x0 - 30 and ax0 <= x1 + 30 and ay1 >= y0 - 20 and ay0 <= y1 + 20:
+            polys.append(q)
+    if not polys:
+        polys = [np.asarray(a["polygon"], np.float32) for a in anchors]
+    rects = []
+    for q in polys:
+        l, r = max(0, int(math.floor(q[:, 0].min())) - pad), min(w, int(math.ceil(q[:, 0].max())) + pad + 1)
+        t, b = max(mid, int(math.floor(q[:, 1].min())) - pad), min(h, int(math.ceil(q[:, 1].max())) + pad + 1)
+        if l < r and t < b:
+            rects.append([l, t, r, b])
+    return rects, meta | {"reason": "text_lines", "style": "open_text"}
+
+
+# ---------- one pass over a frame range (one process) ----------
+
+def _layout(polys):
+    return [tuple(int(v // 8) for v in (q[:, 0].min(), q[:, 1].min(), q[:, 0].max(), q[:, 1].max())) for q in polys]
+
+
+def _same_layout(a, b):
+    if len(a) != len(b):
+        return False
+    return all(max(abs(x - y) for x, y in zip(p, q)) <= 2 for p, q in zip(sorted(a), sorted(b)))
+
+
+def analyse_range(job):
+    video, start, end = job
+    ocr = _engine()
+    cap = cv2.VideoCapture(video)
+    if start > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start - 1)
+        ok, prev = cap.read()
+        prev_thumb = cv2.resize(cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY), (64, 64)).astype(np.float32) if ok else None
+    else:
+        prev_thumb = None
+    out = []
+    last_layout, last_rec, last_rec_at = None, [], -10 ** 9
+    for i in range(start, end):
+        ok, frame = cap.read()
+        if not ok:
+            out.append({"frame": i, "decode": "failed"})
+            continue
+        h, w = frame.shape[:2]
+        mid = (h + 1) // 2
+        thumb = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 64)).astype(np.float32)
+        cut = None if prev_thumb is None else float(np.abs(thumb - prev_thumb).mean())
+        prev_thumb = thumb
+        half = frame[mid:]
+        s = min(1.0, WORK_WIDTH / w)
+        small = cv2.resize(half, (round(w * s), round(half.shape[0] * s)), interpolation=cv2.INTER_AREA) if s < 1 else half
+
+        def native(p):
+            q = np.asarray(p, np.float32) / s
+            q[:, 1] += mid
+            return q
+        det, _ = ocr(small, use_cls=False, use_rec=False)
+        polys = [native(p) for p in det or []]
+        lay = _layout(polys)
+        if polys and (last_layout is None or not _same_layout(lay, last_layout) or i - last_rec_at >= REC_EVERY):
+            rec, _ = ocr(small, use_cls=False)
+            last_rec = [(native(p), t, c) for p, t, c in rec or []]
+            last_rec_at = i
+        last_layout = lay
+        rects, meta = frame_mask(frame, last_rec if polys else [], polys)
+        out.append({"frame": i, "cut": cut, "det": len(polys), "rects": rects, **meta})
+    cap.release()
+    return out
+
+
+# ---------- whole-video classification ----------
+
+def _grow(rects, px, w, h, mid):
+    return [[max(0, x0 - px), max(mid, y0 - px), min(w, x1 + px), min(h, y1 + px)] for x0, y0, x1, y1 in rects]
+
+
+def classify(records, *, width, height):
+    """Statuses for every frame, shot-aware. Mutates and returns records."""
+    mid = (height + 1) // 2
+    grow = max(2, round(min(width, height) * LOOSEN_FRAC))
+    shot, shots = 0, []
+    for r in records:
+        if r.get("cut") is not None and r["cut"] > CUT_DIFF:
+            shot = r["frame"]
+        r["shot"] = shot
+        shots.append(shot)
+    caption = [bool(r.get("rects")) for r in records]
+    n = len(records)
+
+    def nearest(i, step, limit):
+        j = i + step
+        while 0 <= j < n and abs(j - i) <= limit and records[j]["shot"] == records[i]["shot"]:
+            if caption[j]:
+                return j
+            j += step
+        return None
+    for i, r in enumerate(records):
+        if r.get("decode") == "failed":
+            r["status"], r["why"] = "review", "frame did not decode"
+            continue
+        if r.get("touches_mid") and r.get("rects"):
+            r["status"], r["why"] = "review", "subtitle touches the midpoint; nothing above it is masked"
+            continue
+        if r.get("rects"):
+            conf = r.get("conf") or 0
+            if conf >= CONFIDENT:
+                r["status"], r["why"] = "auto_caption", "confident subtitle"
+            else:
+                near = [j for j in (nearest(i, -1, 2), nearest(i, 1, 2)) if j is not None]
+                rects = list(r["rects"]) + [q for j in near for q in records[j]["rects"]]
+                r["rects"] = _grow(rects, grow, width, height, mid)
+                r["status"], r["why"] = "loosened", f"low read confidence {conf:.2f}; joined with neighbours"
+            continue
+        left, right = nearest(i, -1, HOLD_GAP), nearest(i, 1, HOLD_GAP)
+        inside = left is not None and right is not None
+        edge = [j for j in (nearest(i, -1, HOLD_EDGE), nearest(i, 1, HOLD_EDGE)) if j is not None]
+        if inside or edge:
+            # Only a candidate: confirm_holds() looks for the caption in these pixels before masking.
+            r["status"] = "hold_candidate"
+            r["hold_from"] = [left, right] if inside else edge
+            r["why"] = "between captions of the same shot" if inside else "fade in / out next to a caption"
+            continue
+        if r.get("reason") == "off_center_text":
+            r["status"], r["why"] = "review", "off-centre text: subtitle or scene sign?"
+            continue
+        if r.get("det") and r.get("reason") == "no_reliable_text":
+            r["status"], r["why"] = "auto_blank", "text-like marks but no readable caption, no caption nearby"
+            continue
+        r["status"], r["why"] = "auto_blank", "no text"
+    return records
+
+
+def _ink(bgr):
+    """Shares of card-white and yellow-text pixels in a crop."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hue, sat, val = cv2.split(hsv)
+    white = ((val > 200) & (sat < 60)).mean()
+    yellow = ((hue >= 18) & (hue <= 40) & (sat >= 130) & (val >= 160)).mean()
+    return float(white), float(yellow)
+
+
+def _union(rects):
+    return [min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects)]
+
+
+def caption_evidence(frame, caption_frame, rects, ocr):
+    """Is the neighbouring caption still visible here (faded, blurred, mid-transition)? -> (bool, why)"""
+    x0, y0, x1, y1 = _union(rects)
+    crop, ref = frame[y0:y1, x0:x1], caption_frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return False, "empty region"
+    s = min(1.0, WORK_WIDTH / crop.shape[1])
+    small = cv2.resize(crop, (max(8, round(crop.shape[1] * s)), max(8, round(crop.shape[0] * s)))) if s < 1 else crop
+    det, _ = ocr(small, use_cls=False, use_rec=False)
+    # A caption line is wide; a badge or prop inside the area is not.
+    lines = [q for q in (np.asarray(p, np.float32) / s for p in det or [])
+             if q[:, 0].max() - q[:, 0].min() >= .25 * (x1 - x0)]
+    if lines:
+        return True, f"caption-wide text marks in the caption area ({len(lines)})"
+    # Compare only the ink the caption is made of. A few white pixels prove nothing for open text:
+    # scene highlights reach that share (KOTU yellow frames read 0.04-0.07 white with no caption).
+    w_b, y_b = _ink(crop)
+    w_c, y_c = _ink(ref)
+    if w_c >= .25:
+        if w_b >= .5 * w_c:
+            return True, f"card {w_b:.2f} of caption frame's {w_c:.2f}"
+    elif y_c >= .01:
+        if y_b >= .5 * y_c:
+            return True, f"yellow text {y_b:.3f} of caption frame's {y_c:.3f}"
+    return False, "caption area no longer shows the caption"
+
+
+def confirm_holds(video, records, *, width, height):
+    """Decode only the candidate frames; mask them only when the caption is still in their pixels."""
+    mid = (height + 1) // 2
+    grow = max(2, round(min(width, height) * LOOSEN_FRAC))
+    cand = [r for r in records if r.get("status") == "hold_candidate"]
+    if not cand:
+        return 0
+    ocr = _engine()
+    cap = cv2.VideoCapture(video)
+    cache = {}
+
+    def frame_at(i):
+        if i not in cache:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            ok, fr = cap.read()
+            cache[i] = fr if ok else None
+            if len(cache) > 64:
+                cache.pop(next(iter(cache)))
+        return cache[i]
+    held = 0
+    for r in cand:
+        src = [j for j in r.pop("hold_from") if j is not None]
+        fr = frame_at(r["frame"])
+        rects = [q for j in src for q in records[j]["rects"]]
+        ok, why = (False, "frame did not decode") if fr is None else caption_evidence(fr, frame_at(src[0]), rects, ocr)
+        if ok:
+            r["rects"] = _grow(rects, grow, width, height, mid)
+            r["status"], r["why"] = "held", f"{r['why']}: {why}"
+            held += 1
+        else:
+            r["rects"] = []
+            r["status"], r["why"] = "auto_blank", f"gap between captions: {why}"
+    cap.release()
+    return held
+
+
+def write_mask_video(records, path, *, width, height, fps):
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
+           "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "ffv1", "-level", "3", str(path)]
+    enc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    try:
+        for r in records:
+            m = np.zeros((height, width), np.uint8)
+            for x0, y0, x1, y1 in r.get("rects") or []:
+                m[y0:y1, x0:x1] = 255
+            enc.stdin.write(m.tobytes())
+    finally:
+        enc.stdin.close()
+    if enc.wait():
+        raise RuntimeError("mask encoder failed")
+
+
+def probe(video):
+    info = json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames", "-show_entries", "format=duration",
+         "-of", "json", video], text=True))
+    st = info["streams"][0]
+    num, den = (int(x) for x in st["r_frame_rate"].split("/"))
+    anum, aden = (int(x) for x in (st.get("avg_frame_rate") or st["r_frame_rate"]).split("/"))
+    return {"width": int(st["width"]), "height": int(st["height"]), "fps_num": num, "fps_den": den or 1,
+            "fps": num / (den or 1), "cfr": num * (aden or 1) == anum * (den or 1),
+            "nb_frames": int(st.get("nb_frames") or 0), "duration": float(info["format"].get("duration") or 0)}
+
+
+def build(video, out_dir, *, workers=None, frames=None, log=print):
+    os.makedirs(out_dir, exist_ok=True)
+    pr = probe(video)
+    if not pr["cfr"]:
+        raise SystemExit("variable frame rate source: exact frame timing is not known; convert to CFR first")
+    n = frames or pr["nb_frames"]
+    if n < 1:
+        raise SystemExit("source has no frames")
+    workers = max(1, int(workers or max(1, (os.cpu_count() or 2) // 2)))
+    step = math.ceil(n / workers)
+    jobs = [(video, a, min(n, a + step)) for a in range(0, n, step)]
+    t0 = time.time()
+    with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
+        parts = list(pool.map(analyse_range, jobs))
+    records = [r for part in parts for r in part]
+    for r in records:
+        r["t"] = round(r["frame"] / pr["fps"], 4)
+    classify(records, width=pr["width"], height=pr["height"])
+    confirm_holds(video, records, width=pr["width"], height=pr["height"])
+    mask_path = os.path.join(out_dir, "mask.mkv")
+    write_mask_video(records, mask_path, width=pr["width"], height=pr["height"], fps=f"{pr['fps_num']}/{pr['fps_den']}")
+    counts = Counter(r["status"] for r in records)
+    summary = {"frames": len(records), "statuses": dict(counts), "seconds": round(time.time() - t0, 1),
+               "workers": len(jobs), "needs_review": counts.get("review", 0)}
+    doc = {"version": VERSION, "source": os.path.basename(video), "probe": pr, "summary": summary,
+           "settings": {"work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
+                        "hold_edge": HOLD_EDGE, "loosen_frac": LOOSEN_FRAC, "cut_diff": CUT_DIFF},
+           "timestamps": "frame_index / fps, constant frame rate verified with ffprobe",
+           "records": records}
+    with open(os.path.join(out_dir, "masks.json"), "w") as f:
+        json.dump(doc, f)
+    log(f"MASKS frames={len(records)} {dict(counts)} in {summary['seconds']} s with {len(jobs)} workers")
+    return doc
+
+
+def review_sheet(video, doc, out, *, statuses=("review", "held", "loosened"), limit=40):
+    """JPEG of frames a person should look at, mask drawn in red. -> frames drawn"""
+    recs = [r for r in doc["records"] if r.get("status") in statuses]
+    if not recs:
+        return 0
+    if len(recs) > limit:
+        recs = [recs[int(k * len(recs) / limit)] for k in range(limit)]
+    cap = cv2.VideoCapture(video)
+    tiles = []
+    for r in recs:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, r["frame"])
+        ok, fr = cap.read()
+        if not ok:
+            continue
+        h, w = fr.shape[:2]
+        half = fr[h // 2:].copy()
+        over = half.copy()
+        for x0, y0, x1, y1 in r.get("rects") or []:
+            cv2.rectangle(over, (x0, y0 - h // 2), (x1, y1 - h // 2), (0, 0, 255), -1)
+        half = cv2.addWeighted(half, .6, over, .4, 0)
+        t = cv2.resize(half, (360, 180))
+        t = cv2.copyMakeBorder(t, 20, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
+        cv2.putText(t, f"{r['frame']} {r['status']} {r.get('why', '')[:30]}", (3, 14), cv2.FONT_HERSHEY_SIMPLEX, .36, (255, 255, 255), 1)
+        tiles.append(t)
+    cap.release()
+    if not tiles:
+        return 0
+    while len(tiles) % 4:
+        tiles.append(np.zeros_like(tiles[0]))
+    cv2.imwrite(out, np.vstack([np.hstack(tiles[k:k + 4]) for k in range(0, len(tiles), 4)]), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return len(tiles)
+
+
+def apply_overrides(doc, overrides):
+    """A person's decisions on frame ranges: {"ranges": [{"start","end","decision": caption|blank}]}.
+
+    caption keeps the frame's mask, or takes the nearest masked frame of the same shot if it has none.
+    blank clears the mask. Every decided frame is marked reviewed_*; nothing else changes."""
+    recs = doc["records"]
+    n = len(recs)
+    for rg in overrides.get("ranges") or []:
+        a, b = max(0, int(rg["start"])), min(n - 1, int(rg["end"]))
+        decision = rg.get("decision")
+        if decision not in ("caption", "blank"):
+            raise ValueError(f"unknown decision {decision!r}")
+        for i in range(a, b + 1):
+            r = recs[i]
+            if decision == "blank":
+                r["rects"] = []
+            elif not r.get("rects"):
+                near = next((recs[j] for d in range(1, 13) for j in (i - d, i + d)
+                             if 0 <= j < n and recs[j]["shot"] == r["shot"] and recs[j].get("rects")), None)
+                r["rects"] = list(near["rects"]) if near else []
+            r["status"] = f"reviewed_{decision}"
+            r["why"] = f"{rg.get('by') or 'reviewer'}: {decision}"
+    counts = Counter(r["status"] for r in recs)
+    doc["summary"]["statuses"] = dict(counts)
+    doc["summary"]["needs_review"] = counts.get("review", 0)
+    return doc
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("video")
+    ap.add_argument("out_dir")
+    ap.add_argument("--workers", type=int)
+    ap.add_argument("--frames", type=int, help="only the first N frames (a test, not an episode)")
+    ap.add_argument("--sheet", help="also write a JPEG of frames to look at")
+    ap.add_argument("--rebuild-from", help="masks.json to rebuild from, without OCR")
+    ap.add_argument("--overrides", help="reviewer decisions to apply with --rebuild-from")
+    a = ap.parse_args()
+    if a.rebuild_from:
+        with open(a.rebuild_from) as f:
+            doc = json.load(f)
+        if a.overrides:
+            with open(a.overrides) as f:
+                apply_overrides(doc, json.load(f))
+        pr = doc["probe"]
+        os.makedirs(a.out_dir, exist_ok=True)
+        write_mask_video(doc["records"], os.path.join(a.out_dir, "mask.mkv"), width=pr["width"], height=pr["height"],
+                         fps=f"{pr['fps_num']}/{pr['fps_den']}")
+        with open(os.path.join(a.out_dir, "masks.json"), "w") as f:
+            json.dump(doc, f)
+        print(f"MASKS rebuilt {doc['summary']['statuses']}")
+    else:
+        doc = build(a.video, a.out_dir, workers=a.workers, frames=a.frames)
+    if a.sheet:
+        review_sheet(a.video, doc, a.sheet)
+    sys.exit(2 if doc["summary"]["needs_review"] else 0)
+
+
+if __name__ == "__main__":
+    main()
