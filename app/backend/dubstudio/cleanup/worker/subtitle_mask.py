@@ -151,7 +151,8 @@ def frame_mask(frame, recognized, raw_polygons, pad=None):
     x0, x1, y0, y1 = pts[:, 0].min(), pts[:, 0].max(), pts[:, 1].min(), pts[:, 1].max()
     meta = {"conf": round(min(a["confidence"] for a in anchors), 3),
             "text": " / ".join(a["text"] for a in anchors)[:160],
-            "touches_mid": bool(y0 < mid + .02 * h)}
+            "touches_mid": bool(y0 < mid + .02 * h),
+            "text_box": [int(x0), int(y0), int(math.ceil(x1)), int(math.ceil(y1))]}
     if (x0 + x1) / 2 < .22 * w or (x0 + x1) / 2 > .78 * w:
         return [], meta | {"reason": "off_center_text", "style": None}
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -239,6 +240,31 @@ def analyse_range(job):
 
 
 # ---------- whole-video classification ----------
+
+CARD_EPISODE = 0.6        # share of caption frames found as cards that makes the whole episode a card style
+
+
+def card_fill(records, *, width, height):
+    """In a card episode, give line-box frames the card around their text. -> frames changed
+
+    The card check fails on single frames or whole shots (bright floor around a white card), leaving only
+    line boxes. A narrower second line then leaves the card's corners outside the mask, and MiniMax
+    continues the visible corners into a new card. Margins come from this episode's own card frames.
+    """
+    cards = [r for r in records if r.get("reason") == "card" and r.get("text_box") and r.get("rects")]
+    lines = [r for r in records if r.get("reason") == "text_lines" and r.get("text_box")]
+    if not lines or len(cards) < CARD_EPISODE * (len(cards) + len(lines)):
+        return 0
+    m = np.median([[t[0] - c[0], t[1] - c[1], c[2] - t[2], c[3] - t[3]]
+                   for t, c in ((r["text_box"], r["rects"][0]) for r in cards)], axis=0)
+    left, top, right, bottom = (max(0, int(round(v))) for v in m)
+    mid = (height + 1) // 2
+    for r in lines:
+        t = r["text_box"]
+        card = [max(0, t[0] - left), max(mid, t[1] - top), min(width, t[2] + right), min(height, t[3] + bottom)]
+        r["rects"] = [_union([card, *r["rects"]])]
+        r["reason"], r["style"] = "card_from_episode", "card"
+    return len(lines)
 
 def _grow(rects, px, w, h, mid):
     return [[max(0, x0 - px), max(mid, y0 - px), min(w, x1 + px), min(h, y1 + px)] for x0, y0, x1, y1 in rects]
@@ -422,6 +448,7 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     records = [r for part in parts for r in part]
     for r in records:
         r["t"] = round(r["frame"] / pr["fps"], 4)
+    card_fill(records, width=pr["width"], height=pr["height"])
     classify(records, width=pr["width"], height=pr["height"])
     confirm_holds(video, records, width=pr["width"], height=pr["height"])
     mask_path = os.path.join(out_dir, "mask.mkv")

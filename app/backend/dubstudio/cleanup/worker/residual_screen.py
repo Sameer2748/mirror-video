@@ -25,6 +25,13 @@ import cv2
 import numpy as np
 
 WORK_WIDTH = 960
+TEXT_MAX_H = 0.08         # a subtitle line is at most this share of the frame height (~86 px at 1080)
+TEXT_MIN_ASPECT = 1.5     # and at least this many times wider than tall
+TEXT_MIN_SHARE = 0.12     # leftover text spans at least this share of the cleaned area's width (a word);
+                          # badges, car grilles and box details inside a card area are smaller
+BORDER_BAND = 30          # card borders are searched this many px in from each side of the mask area
+BORDER_MIN = 15.0         # mean grey step along a row / column that counts as a card border in the source
+BORDER_KEPT = 0.25        # share of that step still in the cleaned frame that counts as the border kept
 _ocr = None
 
 
@@ -41,16 +48,64 @@ def _overlap(a, b):
     return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
 
 
+def _text_shaped(box, height):
+    """A subtitle line: no taller than a caption line, wider than tall. Legs, edges and props are not."""
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    return bh <= TEXT_MAX_H * height and bw >= TEXT_MIN_ASPECT * bh
+
+
+def _border_profiles(gray, rect, width, height):
+    x0, y0, x1, y1 = rect
+    x0, y0 = max(1, x0 - 8), max(1, y0 - 8)
+    x1, y1 = min(width - 1, x1 + 8), min(height - 1, y1 + 8)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    dy = np.abs(gray[y0:y1 + 1, x0:x1] - gray[y0 - 1:y1, x0:x1]).mean(axis=1)
+    dx = np.abs(gray[y0:y1, x0:x1 + 1] - gray[y0:y1, x0 - 1:x1]).mean(axis=0)
+    return dy, dx
+
+
+def card_borders_kept(src_gray, cln_gray, rects, width, height):
+    """How many of the source card's four borders still stand in the cleaned frame.
+
+    A card painted back (MiniMax continuing card corners left outside the mask) keeps the card's
+    straight borders; a cleaned frame does not. Each border is the strongest edge row / column in
+    band along that side of the mask area of the source (the card sits one pad inside the mask, and
+    a search over the whole half finds letter strokes instead). -> (count kept, [ratio or None per border])
+    """
+    rect = [min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects)]
+    s = _border_profiles(src_gray, rect, width, height)
+    c = _border_profiles(cln_gray, rect, width, height)
+    if s is None or c is None:
+        return 0, []
+    ratios = []
+    for sp, cp in ((s[0], c[0]), (s[1], c[1])):
+        edge = min(BORDER_BAND, len(sp) // 2)
+        for a, b in ((0, edge), (len(sp) - edge, len(sp))):
+            j = a + int(np.argmax(sp[a:b]))
+            if sp[j] < BORDER_MIN:
+                ratios.append(None)
+                continue
+            ratios.append(round(float(cp[max(0, j - 2):j + 3].max() / sp[j]), 2))
+    kept = [r for r in ratios if r is not None]
+    return sum(r >= BORDER_KEPT for r in kept), ratios
+
+
 def screen_range(job):
-    cleaned, start, end, rects_by_frame, band, width, height = job
+    cleaned, source, start, end, rects_by_frame, band, width, height = job
     ocr = _engine()
     mid = (height + 1) // 2
     cap = cv2.VideoCapture(cleaned)
     cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    scap = None
+    if source:
+        scap = cv2.VideoCapture(source)
+        scap.set(cv2.CAP_PROP_POS_FRAMES, start)
     flags = []
     checked = 0
     for i in range(start, end):
         ok, frame = cap.read()
+        src = scap.read()[1] if scap is not None else None
         if not ok:
             flags.append({"frame": i, "reason": "decode_failed"})
             continue
@@ -67,24 +122,29 @@ def screen_range(job):
             q[:, 1] += mid
             box = [int(q[:, 0].min()), int(q[:, 1].min()), int(q[:, 0].max()), int(q[:, 1].max())]
             bw = box[2] - box[0]
-            if any(_overlap(box, a) for a in area):
+            if not _text_shaped(box, height):
+                continue
+            inside = [a for a in area if _overlap(box, a)]
+            if inside and bw >= TEXT_MIN_SHARE * max(a[2] - a[0] for a in inside):
                 hits.append({"reason": "text_left", "box": box})
+            elif inside:
+                continue
             elif not rects and band and _overlap(box, band) and bw >= .12 * width \
                     and .22 * width <= (box[0] + box[2]) / 2 <= .78 * width:
                 hits.append({"reason": "missed_caption", "box": box})
-        if area:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            bright = (gray[mid:] > 242).astype(np.uint8) * 255
-            cnts, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for c in cnts:
-                x, y, cw, ch = cv2.boundingRect(c)
-                box = [x, y + mid, x + cw, y + mid + ch]
-                if cw >= width * .20 and ch >= height * .025 and cv2.contourArea(c) >= width * height * .002 \
-                        and any(_overlap(box, a) for a in area):
-                    hits.append({"reason": "card_left", "box": box})
+        if rects and src is not None:
+            kept, ratios = card_borders_kept(cv2.cvtColor(src, cv2.COLOR_BGR2GRAY).astype(np.float32),
+                                             cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32),
+                                             rects, width, height)
+            if kept >= 2:
+                hits.append({"reason": "card_left", "box": [min(r[0] for r in rects), min(r[1] for r in rects),
+                                                           max(r[2] for r in rects), max(r[3] for r in rects)],
+                             "borders": ratios})
         if hits:
             flags.append({"frame": i, "reason": hits[0]["reason"], "hits": hits})
     cap.release()
+    if scap is not None:
+        scap.release()
     return checked, flags
 
 
@@ -144,7 +204,7 @@ def screen(cleaned, masks_json, out, *, workers=None, source=None, sheet=None, l
     workers = max(1, int(workers or max(1, (os.cpu_count() or 2) - 1)))
     step = math.ceil(n / workers)
     t0 = time.time()
-    jobs = [(cleaned, a, min(n, a + step), rects, band, width, height) for a in range(0, n, step)]
+    jobs = [(cleaned, source, a, min(n, a + step), rects, band, width, height) for a in range(0, n, step)]
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
         parts = list(pool.map(screen_range, jobs))
     checked = sum(c for c, _ in parts)
