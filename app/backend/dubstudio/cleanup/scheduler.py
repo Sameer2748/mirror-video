@@ -1,18 +1,41 @@
-"""Run the cleanup queue across as many subtitle-platform L40S boxes as the cap allows."""
+"""Run the cleanup queue across as many subtitle-platform L40S boxes as the cap allows.
+
+Every fact the queue needs lives in the database or on the pod, never only in this process:
+  cleanup_episodes.job   {pod_id, pod_name, job_id, base, remote, attempt, started, ...} as JSON
+  R2 {base}/status.json  the pod's own progress, written by pod_job.py
+  the pod                pgrep pod_job.py: is a job running there right now
+So a deploy, a restart or a second website instance never loses or doubles a running job. Only the
+instance holding the cleanup advisory lock schedules (a deploy runs two instances for a while).
+
+States: QUEUED -> ASSIGNED (sending the job) -> RUNNING (on the pod) -> DONE | REVIEW (cleaned, some
+frames flagged) | NEEDS_REVIEW (masks need a person; nothing cleaned yet) | FAILED. A failed attempt
+goes back to QUEUED once.
+"""
 from __future__ import annotations
 
+import json
 import threading
 import time
 
 from ..db import now
-from . import elastic, gpu_pod, orchestrate
+from . import elastic, gpu_pod, orchestrate, podjob
+
+LOCK = 0x636c6e70          # "clnp": not the Dub Studio scheduler's lock
+LEAD_CHECK_S = 10
+STALE_S = 20 * 60          # no status from a running job this long: ask the pod whether it still runs
+ASSIGN_STALE_S = 10 * 60   # ASSIGNED this long with no job started: the sender died, queue it again
+MAX_ATTEMPTS = 2
+ACTIVE_STATES = ("ASSIGNED", "RUNNING")
+KEEP_ON_RETRY = ("attempt", "masks_key", "overrides_key")   # a retry keeps the reviewer's mask decisions
 
 _lock = threading.Lock()
-_busy = {}          # pod_id -> episode_id
-_idle_since = {}    # pod_id -> unix time when it last had no job
+_idle_since = {}           # pod_id -> unix time it last had no job (only for the stop grace)
 _bootstrapping = set()
+_launching = set()         # episode ids whose job is being sent right now (this process)
+_scaling = threading.Event()
 _thread = None
 _stop = threading.Event()
+_lead = {"conn": None, "checked": 0.0}
 
 
 def _setting(db, key, default=""):
@@ -20,24 +43,75 @@ def _setting(db, key, default=""):
     return (row or {}).get("value") if row else default
 
 
-def recover_running(db):
-    """Website restart: RUNNING with no live worker goes back on the queue."""
-    t = now()
+def _job(ep):
+    raw = ep.get("job")
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        return json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _save(db, ep_id, *, job=None, **cols):
+    if job is not None:
+        cols["job"] = json.dumps(job)
+    db.update("cleanup_episodes", ep_id, updated=now(), **cols)
+
+
+def is_leader(db):
+    """True while this process holds the cleanup lock. SQLite (one process) always leads."""
+    url = getattr(db, "url", None)
+    if not url:
+        return True
+    conn = _lead["conn"]
+    if conn is not None:
+        if time.time() - _lead["checked"] < LEAD_CHECK_S:
+            return True
+        try:
+            conn.execute("SELECT 1")
+            _lead["checked"] = time.time()
+            return True
+        except Exception:
+            _lead["conn"] = None
+    try:
+        import psycopg
+        c = psycopg.connect(url, autocommit=True, connect_timeout=10)
+        got = c.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]
+    except Exception:
+        return False
+    if not got:
+        c.close()
+        return False
+    _lead.update(conn=c, checked=time.time())
+    print("this instance runs the cleanup queue", flush=True)
+    return True
+
+
+def recover_assigned(db, *, now_ts=None):
+    """ASSIGNED with nobody sending it (the sender's process is gone): back on the queue.
+
+    RUNNING is never reset here: its job runs on the pod and is read back from R2."""
+    t = now_ts or time.time()
     n = 0
-    for e in db.q("SELECT id FROM cleanup_episodes WHERE state='RUNNING'"):
-        if e["id"] in _busy.values():
+    for e in db.q("SELECT * FROM cleanup_episodes WHERE state='ASSIGNED'"):
+        if e["id"] in _launching:
             continue
-        db.update("cleanup_episodes", e["id"], state="QUEUED",
-                  message="website restarted; waiting for an L40S", updated=t)
+        if t - float(_job(e).get("assigned") or e.get("updated") or 0) < ASSIGN_STALE_S:
+            continue
+        _save(db, e["id"], state="QUEUED", message="the job was never started on the pod; queued again")
         n += 1
     return n
 
 
 def _counts(db):
-    q = int((db.one(
-        "SELECT COUNT(*) AS n FROM cleanup_episodes WHERE state IN ('QUEUED','RETRY_WAIT')"
-    ) or {}).get("n") or 0)
-    return q, len(_busy)
+    q = int((db.one("SELECT COUNT(*) AS n FROM cleanup_episodes WHERE state='QUEUED'") or {}).get("n") or 0)
+    return q, _busy_pods(db)
+
+
+def _busy_pods(db):
+    rows = db.q("SELECT job FROM cleanup_episodes WHERE state IN ('ASSIGNED','RUNNING')")
+    return {_job(r).get("pod_id") for r in rows} - {None, ""}
 
 
 def _max_slots(db):
@@ -58,124 +132,293 @@ def _target(pod):
     ports = pod.get("ports") or []
     if not ports:
         return None
-    key = gpu_pod.config()["key"]
+    c = gpu_pod.config()
     return {
-        "enabled": True,
-        "name": pod["name"],
-        "host": ports[0].get("ip") or ports[0].get("host"),
-        "port": int(ports[0].get("port") or 22),
-        "user": "root",
-        "key": key,
-        "workdir": gpu_pod.config()["workdir"],
+        "enabled": True, "name": pod["name"],
+        "host": ports[0].get("ip") or ports[0].get("host"), "port": int(ports[0].get("port") or 22),
+        "user": "root", "key": c["key"], "workdir": c["workdir"],
     }
 
 
 def snapshot(db=None):
-    q, inflight = (0, len(_busy))
+    q, busy = 0, set()
     slots, grace = elastic.DEFAULT_MAX_SLOTS, elastic.DEFAULT_IDLE_GRACE_S
     if db is not None:
-        q, inflight = _counts(db)
+        q, busy = _counts(db)
         slots, grace = _max_slots(db), _grace(db)
     return {
-        "queued": q,
-        "in_flight": inflight,
-        "want": elastic.want_pods(q, inflight, slots),
-        "max_gpu_slots": slots,
-        "idle_grace_s": grace,
-        "busy": dict(_busy),
-        "keep": elastic.KEEP,
+        "queued": q, "in_flight": len(busy), "want": elastic.want_pods(q, len(busy), slots),
+        "max_gpu_slots": slots, "idle_grace_s": grace, "busy": sorted(busy), "keep": elastic.KEEP,
     }
 
 
-def tick(db, *, execute=True, run_one=None):
-    """Scale to want, then assign one queued episode to each idle running pod.
+# ---------- reading jobs back ----------
 
-    execute=False is for tests (plan only). run_one(db, ep, pod) is injected in tests.
-    """
-    recover_running(db)
-    q, inflight = _counts(db)
+def _flag_ranges(flags):
+    out = []
+    for f in sorted(flags or [], key=lambda f: f["frame"]):
+        if out and f["frame"] <= out[-1]["end"] + 2 and f["reason"] == out[-1]["reason"]:
+            out[-1]["end"] = f["frame"]
+        else:
+            out.append({"start": f["frame"], "end": f["frame"], "reason": f["reason"]})
+    return out
+
+
+def _read_json(key):
+    from .. import storage
+    import urllib.request
+    try:
+        with urllib.request.urlopen(storage.presign(key, 300), timeout=60) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def fail_attempt(db, ep, job, why):
+    """One failed try. Retry once from scratch, then FAILED with the reason."""
+    if int(job.get("attempt") or 1) < MAX_ATTEMPTS:
+        _save(db, ep["id"], state="QUEUED", job={k: v for k, v in job.items() if k in KEEP_ON_RETRY},
+              message=f"retrying after: {why}"[:300], reason=why[:500])
+        return "QUEUED"
+    _save(db, ep["id"], state="FAILED", job=job, message=why[:300], reason=why[:500])
+    return "FAILED"
+
+
+def finish(db, ep, job, status, *, read_json=None):
+    """A job reached a final state on the pod: record it. -> new state"""
+    read_json = read_json or _read_json
+    base, st = job["base"], status.get("state")
+    attempt = int(job.get("attempt") or 1)
+    if st == "failed":
+        return fail_attempt(db, ep, job, status.get("message") or "the pod job failed")
+    if st == "needs_review":
+        ranges = status.get("ranges") or []
+        for rg in ranges:
+            db.insert("cleanup_reviews", episode_id=ep["id"], cue_or_frame=f"{rg['start']}-{rg['end']}",
+                      reason=f"mask: {rg.get('why') or 'needs a person'}", preview_uri=f"{base}/review.jpg",
+                      mask_version=attempt, created=now())
+        job["masks_key"] = f"{base}/masks.json"
+        _save(db, ep["id"], state="NEEDS_REVIEW", job=job, progress=status.get("progress") or 0.3,
+              mask_key=f"{base}/masks.json", message=status.get("message") or "masks need a person",
+              reason=f"{len(ranges)} frame ranges need a person before cleaning")
+        return "NEEDS_REVIEW"
+    residual = status.get("residual") or {}
+    flags = []
+    if st == "residual_review":
+        doc = read_json(f"{base}/residual.json") or {}
+        flags = doc.get("flags") or []
+        for rg in _flag_ranges(flags):
+            db.insert("cleanup_reviews", episode_id=ep["id"], cue_or_frame=f"{rg['start']}-{rg['end']}",
+                      reason=f"leftover: {rg['reason']}", preview_uri=f"{base}/residual.jpg",
+                      mask_version=attempt, created=now())
+    state = "REVIEW" if flags else "DONE"
+    masks = status.get("masks") or {}
+    statuses = masks.get("statuses") or {}
+    _save(db, ep["id"], state=state, job=job, progress=1.0,
+          cleaned_key=f"{base}/cleaned.mp4", geometry_key=f"{base}/geometry.json",
+          qc_key=f"{base}/residual.json", mask_key=f"{base}/final_mask.mkv",
+          frames_checked=residual.get("checked"), flags=len(flags),
+          hits=sum(v for k, v in statuses.items() if not k.endswith("blank")),
+          cue_count=masks.get("frames"),
+          message=status.get("message") or "cleaned",
+          reason=(f"{len(flags)} frames flagged by the leftover check" if flags else None))
+    return state
+
+
+def poll(db, pods, *, read_status=podjob.read_status, alive=None, now_ts=None):
+    """Bring every RUNNING episode up to date from its status.json; finish, retry or keep waiting."""
+    t = now_ts or time.time()
+    by_id = {p.get("id"): p for p in pods or []}
+    out = {}
+    for ep in db.q("SELECT * FROM cleanup_episodes WHERE state='RUNNING'"):
+        job = _job(ep)
+        if not job.get("base"):
+            out[ep["id"]] = fail_attempt(db, ep, job, "running with no job record")
+            continue
+        s = read_status(job["base"]) or {}
+        if s.get("state") in ("done", "residual_review", "needs_review", "failed"):
+            out[ep["id"]] = finish(db, ep, job, s)
+            continue
+        last = float(s.get("updated") or job.get("started") or 0)
+        if s.get("updated") and s.get("updated") != job.get("seen"):
+            job["seen"] = s["updated"]
+            _save(db, ep["id"], job=job, progress=s.get("progress") or ep.get("progress"),
+                  message=(s.get("message") or s.get("stage") or "")[:300])
+        if t - last < STALE_S:
+            continue
+        pod = by_id.get(job.get("pod_id"))
+        if not pod or (pod.get("status") or "").upper() != "RUNNING":
+            out[ep["id"]] = fail_attempt(db, ep, job, f"{job.get('pod_name')} stopped while cleaning")
+            continue
+        check = alive or _alive_on
+        if not check(pod, job["remote"]):
+            out[ep["id"]] = fail_attempt(db, ep, job, f"the job stopped on {job.get('pod_name')} without a result")
+    return out
+
+
+def _alive_on(pod, remote):
+    tgt = _target(pod)
+    if not tgt:
+        return False
+    gpu_pod.bind(tgt)
+    try:
+        return podjob.pod_alive(remote)
+    except Exception:
+        return True          # cannot ask now: wait for the next look, never drop a job on an SSH hiccup
+    finally:
+        gpu_pod.unbind()
+
+
+def _pod_free(pod):
+    """The pod itself says no cleanup job is running there (the truth after a restart)."""
+    tgt = _target(pod)
+    if not tgt:
+        return False
+    gpu_pod.bind(tgt)
+    try:
+        out = gpu_pod.ssh("pgrep -f 'python3 -u pod_job.py' >/dev/null && echo busy || echo free", timeout=60)
+        return out.strip().endswith("free")
+    except Exception:
+        return False
+    finally:
+        gpu_pod.unbind()
+
+
+# ---------- sending jobs ----------
+
+def _source_key(db, ep):
+    """R2 key of the source. Sheet links and uploads are copied to R2 once; the pod reads R2 only."""
+    from .. import storage
+    from urllib.parse import urlparse
+    url = (ep.get("video_url") or "").strip()
+    if url and not urlparse(url).scheme:
+        return url
+    import tempfile
+    from pathlib import Path
+    from . import api as capi
+    with tempfile.TemporaryDirectory(prefix="cleanup-src-") as tmp:
+        src = capi._fetch_source(url, Path(tmp))
+        key = capi.object_key(ep.get("show_code") or "SHOW", ep["number"], f"src{src.suffix or '.mp4'}")
+        storage.put_big_file(src, key)
+    _save(db, ep["id"], video_url=key)
+    return key
+
+
+def launch(db, ep, pod, *, start=podjob.start, policy=None):
+    """Send one episode to one pod (runs in its own thread). -> new state"""
+    job = _job(ep)
+    attempt = int(job.get("attempt") or 0) + 1
+    pol = policy if policy is not None else _policy(db, ep)
+    tgt = _target(pod)
+    try:
+        if not tgt:
+            raise RuntimeError(f"{pod.get('name')} has no SSH address")
+        if not _pod_free(pod):
+            _save(db, ep["id"], state="QUEUED", job={"attempt": attempt - 1},
+                  message=f"{pod.get('name')} is still busy; waiting for a free L40S")
+            return "QUEUED"
+        gpu_pod.bind(tgt)
+        key = _source_key(db, ep)
+        j = start(show=ep.get("show_code") or "SHOW", ep=ep["number"], attempt=f"{ep['id']}-{attempt}",
+                  source_key=key, pod=pod["name"], max_seconds=pol.get("max_seconds") or None,
+                  masks_key=job.get("masks_key") if job.get("overrides_key") else None,
+                  overrides_key=job.get("overrides_key"))
+        job = {"attempt": attempt, "pod_id": pod.get("id"), "pod_name": pod.get("name"),
+               "started": time.time(), **j}
+        _save(db, ep["id"], state="RUNNING", job=job, progress=0.02, message=f"on {pod.get('name')}")
+        return "RUNNING"
+    except Exception as ex:
+        return fail_attempt(db, ep, {**_job(ep), "attempt": attempt}, f"could not start on {pod.get('name')}: {ex}"[:400])
+    finally:
+        gpu_pod.unbind()
+        with _lock:
+            _launching.discard(ep["id"])
+
+
+def _policy(db, ep):
+    from . import api as capi
+    return capi._policy(db, ep["batch_id"])
+
+
+# ---------- the loop ----------
+
+def _scale(db, planned):
+    def run():
+        try:
+            for a in planned["start"]:
+                try:
+                    if a["action"] == "resume":
+                        try:
+                            orchestrate.resume(a["id"], a["name"])
+                            _kick_bootstrap(orchestrate.wait_runtime(a["id"]))
+                        except orchestrate.OrchestrateError:
+                            # Same-host GPU is often gone; replace that slot with a new L40S.
+                            created = orchestrate.create_l40s(f"subtitle-platform-auto-{time.strftime('%Y%m%d%H%M%S')}")
+                            _kick_bootstrap(orchestrate.wait_runtime(created["id"]))
+                    elif a["action"] == "create":
+                        created = orchestrate.create_l40s(f"subtitle-platform-auto-{time.strftime('%Y%m%d%H%M%S')}")
+                        _kick_bootstrap(orchestrate.wait_runtime(created["id"]))
+                except orchestrate.OrchestrateError:
+                    break
+            for a in planned["stop"]:
+                try:
+                    orchestrate.stop_pod(a["id"], a["name"])
+                except orchestrate.OrchestrateError:
+                    pass
+        finally:
+            _scaling.clear()
+    if _scaling.is_set() or not (planned["start"] or planned["stop"]):
+        return False
+    _scaling.set()
+    threading.Thread(target=run, daemon=True, name="cleanup-scale").start()
+    return True
+
+
+def tick(db, *, execute=True, launch_one=None, read_status=podjob.read_status, alive=None):
+    """Read jobs back, scale pods to the queue, send queued episodes to free pods.
+
+    execute=False plans only (tests). launch_one(db, ep, pod) is injected in tests."""
     try:
         pods = orchestrate.list_cleanup_pods()
     except orchestrate.OrchestrateError:
         pods = []
+    if execute:
+        recover_assigned(db)
+        poll(db, pods, read_status=read_status, alive=alive)
+    q, busy = _counts(db)
     t = time.time()
     with _lock:
         for p in pods:
             pid = p.get("id")
-            if pid in _busy:
+            if pid in busy:
                 _idle_since.pop(pid, None)
             elif pid not in _idle_since:
                 _idle_since[pid] = t
-        planned = elastic.plan(
-            queued=q, busy_ids=list(_busy), pods=pods, max_slots=_max_slots(db),
-            now_ts=t, idle_grace_s=_grace(db), idle_since=_idle_since,
-        )
+        planned = elastic.plan(queued=q, busy_ids=list(busy), pods=pods, max_slots=_max_slots(db),
+                               now_ts=t, idle_grace_s=_grace(db), idle_since=_idle_since)
     if not execute:
         return planned
-    for a in planned["start"]:
-        try:
-            if a["action"] == "resume":
-                try:
-                    orchestrate.resume(a["id"], a["name"])
-                    p = orchestrate.wait_runtime(a["id"])
-                    _kick_bootstrap(p)
-                except orchestrate.OrchestrateError:
-                    # Same-host GPU is often gone; replace that slot with a new L40S.
-                    stamp = time.strftime("%Y%m%d%H%M%S")
-                    created = orchestrate.create_l40s(f"subtitle-platform-auto-{stamp}")
-                    p = orchestrate.wait_runtime(created["id"])
-                    _kick_bootstrap(p)
-            elif a["action"] == "create":
-                stamp = time.strftime("%Y%m%d%H%M%S")
-                created = orchestrate.create_l40s(f"subtitle-platform-auto-{stamp}")
-                p = orchestrate.wait_runtime(created["id"])
-                _kick_bootstrap(p)
-        except orchestrate.OrchestrateError:
-            break
-    for a in planned["stop"]:
-        try:
-            orchestrate.stop_pod(a["id"], a["name"])
-        except orchestrate.OrchestrateError:
-            pass
-    try:
-        pods = orchestrate.list_cleanup_pods()
-    except orchestrate.OrchestrateError:
-        pods = []
-    q, _ = _counts(db)
-    planned2 = elastic.plan(
-        queued=q, busy_ids=list(_busy), pods=pods, max_slots=_max_slots(db),
-        now_ts=time.time(), idle_grace_s=_grace(db), idle_since=_idle_since,
-    )
-    if run_one is None:
-        from . import api as capi
-        run_one = capi._run_one_on_pod
-    worker = run_one
-    for pod in planned2["assign"]:
-        tgt = _target(pod)
-        if not tgt:
+    _scale(db, planned)
+    worker = launch_one or launch
+    for pod in planned["assign"]:
+        if not _target(pod):
             continue
         if not _pod_minimax_ready(pod):
             _kick_bootstrap(pod)
             continue
         with _lock:
-            ep = db.one(
-                "SELECT * FROM cleanup_episodes WHERE state IN ('QUEUED','RETRY_WAIT') "
-                "ORDER BY priority, number, id LIMIT 1"
-            )
+            ep = db.one("SELECT * FROM cleanup_episodes WHERE state='QUEUED' ORDER BY priority, number, id LIMIT 1")
             if not ep:
                 break
-            if pod.get("id") in _busy:
-                continue
-            db.update("cleanup_episodes", ep["id"], state="ASSIGNED",
-                      message=f"on {pod.get('name')}", updated=now())
-            _busy[pod["id"]] = ep["id"]
-            _idle_since.pop(pod["id"], None)
-        th = threading.Thread(
-            target=_wrap, args=(db, ep, pod, tgt, worker),
-            daemon=True, name=f"cleanup-pod-{pod.get('name')}",
-        )
-        th.start()
-    return planned2
+            job = _job(ep)
+            job.update(pod_id=pod.get("id"), pod_name=pod.get("name"), assigned=time.time())
+            _save(db, ep["id"], state="ASSIGNED", job=job, message=f"sending to {pod.get('name')}")
+            _launching.add(ep["id"])
+            _idle_since.pop(pod.get("id"), None)
+        ep = db.one("SELECT * FROM cleanup_episodes WHERE id=?", (ep["id"],))
+        threading.Thread(target=worker, args=(db, ep, pod), daemon=True,
+                         name=f"cleanup-send-{pod.get('name')}").start()
+    return planned
 
 
 def _pod_minimax_ready(pod):
@@ -186,7 +429,7 @@ def _pod_minimax_ready(pod):
 
 
 def _kick_bootstrap(pod):
-    """Copy MiniMax from keep-1 in the background. Do not assign until minimax_ready."""
+    """Install MiniMax in the background. Do not assign until minimax_ready."""
     pid = pod.get("id")
     if not pid:
         return
@@ -207,23 +450,30 @@ def _kick_bootstrap(pod):
     threading.Thread(target=run, daemon=True, name=f"cleanup-bootstrap-{pod.get('name')}").start()
 
 
-def _wrap(db, ep, pod, tgt, worker):
-    gpu_pod.bind(tgt)
-    try:
-        worker(db, ep, pod)
-    finally:
-        gpu_pod.unbind()
-        with _lock:
-            _busy.pop(pod.get("id"), None)
-            _idle_since[pod.get("id")] = time.time()
+def _has_work(db):
+    row = db.one("SELECT COUNT(*) AS n FROM cleanup_episodes WHERE state IN ('QUEUED','ASSIGNED','RUNNING')")
+    return int((row or {}).get("n") or 0) > 0
 
 
 def loop(db_fn, interval=20):
+    idle_ticks, ready = 0, False
     while not _stop.wait(interval):
         try:
-            tick(db_fn())
-        except Exception:
-            pass
+            d = db_fn()
+            if not is_leader(d):
+                continue
+            if not ready:
+                from . import schema
+                schema.ensure(d)
+                ready = True
+            # With nothing queued, look at the pods only now and then (idle extras still stop).
+            if _has_work(d) or idle_ticks >= 15:
+                idle_ticks = 0
+                tick(d)
+            else:
+                idle_ticks += 1
+        except Exception as ex:
+            print(f"cleanup queue: {str(ex)[:300]}", flush=True)
 
 
 def ensure_loop(db_fn):
@@ -232,5 +482,5 @@ def ensure_loop(db_fn):
         if _thread and _thread.is_alive():
             return
         _stop.clear()
-        _thread = threading.Thread(target=loop, args=(db_fn,), daemon=True, name="cleanup-elastic")
+        _thread = threading.Thread(target=loop, args=(db_fn,), daemon=True, name="cleanup-queue")
         _thread.start()

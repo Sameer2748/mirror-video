@@ -62,6 +62,7 @@ _EP_COLUMNS = (
     ("created", "REAL"),
     ("updated", "REAL"),
     ("caption_style", "TEXT"),
+    ("job", "TEXT"),
 )
 
 

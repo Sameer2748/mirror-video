@@ -16,6 +16,8 @@ from diffusers.schedulers import UniPCMultistepScheduler
 from pipeline_minimax_remover import Minimax_Remover_Pipeline
 from transformer_minimax_remover import Transformer3DModel
 
+MAX_PIXELS=960*512
+
 def main():
  ap=argparse.ArgumentParser()
  ap.add_argument('--source',required=True)
@@ -45,7 +47,11 @@ def main():
   starts={int(r.get('shot') or 0) for r in recs}
  x,y,w,h=args.crop
  if x<0 or y<0 or w<1 or h<1 or x+w>width or y+h>height:raise ValueError('Crop is outside frame')
- W=math.ceil(w/32)*32;H=math.ceil(h/32)*32
+ # The L40S holds 49 frames of about 960x512 (ROTB, HIH). A 2160-wide crop (KOTU) asked for 51 GB:
+ # bigger crops go to the model scaled down, and only the masked pixels come back, scaled up.
+ s=min(1.0,math.sqrt(MAX_PIXELS/(w*h)));sw,sh=max(32,round(w*s)),max(32,round(h*s))
+ W=math.ceil(sw/32)*32;H=math.ceil(sh/32)*32
+ if s<1:print(f'crop {w}x{h} runs at {sw}x{sh} in the model',flush=True)
  weights=Path(args.weights)
  pipe=Minimax_Remover_Pipeline(transformer=Transformer3DModel.from_pretrained(weights/'transformer',torch_dtype=torch.float16),
   vae=AutoencoderKLWan.from_pretrained(weights/'vae',torch_dtype=torch.float16),
@@ -74,9 +80,13 @@ def main():
     frames.append(f);masks.append(binary.astype('uint8'))
    final_support=[np.zeros((height,width),dtype=np.uint8) for _ in frames] if maskenc else None
    if any(m.any() for m in masks):
-    crops=[cv.copyMakeBorder(cv.cvtColor(f[y:y+h,x:x+w],cv.COLOR_BGR2RGB),0,H-h,0,W-w,cv.BORDER_REFLECT_101) for f in frames]
+    crops=[cv.cvtColor(f[y:y+h,x:x+w],cv.COLOR_BGR2RGB) for f in frames]
     inner=[cv.erode(m[y:y+h,x:x+w],cv.getStructuringElement(cv.MORPH_CROSS,(3,3)),iterations=6) for m in masks]
-    inner=[cv.copyMakeBorder(m,0,H-h,0,W-w,cv.BORDER_CONSTANT,value=0) for m in inner]
+    if s<1:
+     crops=[cv.resize(c,(sw,sh),interpolation=cv.INTER_AREA) for c in crops]
+     inner=[(cv.resize(m.astype('float32'),(sw,sh),interpolation=cv.INTER_AREA)>0).astype('uint8') for m in inner]
+    crops=[cv.copyMakeBorder(c,0,H-sh,0,W-sw,cv.BORDER_REFLECT_101) for c in crops]
+    inner=[cv.copyMakeBorder(m,0,H-sh,0,W-sw,cv.BORDER_CONSTANT,value=0) for m in inner]
     real=len(frames);length=max(5,1+4*math.ceil((real-1)/4))
     imgs=torch.from_numpy(np.stack(crops+[crops[-1]]*(length-real))).float().div_(127.5).sub_(1)
     ms=torch.from_numpy(np.stack(inner+[inner[-1]]*(length-real))).unsqueeze(-1).float()
@@ -88,7 +98,8 @@ def main():
      dist=cv.distanceTransform(target,cv.DIST_L2,cv.DIST_MASK_PRECISE)
      alpha=np.clip((dist-1)/6,0,1)[:,:,None]
      if final_support is not None:final_support[i][y:y+h,x:x+w]=(alpha[:,:,0]>0).astype('uint8')*255
-     g=np.rint(np.clip(result[i,:h,:w,::-1],0,1)*255).astype('uint8')
+     g=np.rint(np.clip(result[i,:sh,:sw,::-1],0,1)*255).astype('uint8')
+     if s<1:g=cv.resize(g,(w,h),interpolation=cv.INTER_CUBIC)
      part=f[y:y+h,x:x+w];part[:]=np.rint(part*(1-alpha)+g*alpha).astype('uint8')
    for i,f in enumerate(frames):
     enc.stdin.write(f.tobytes())

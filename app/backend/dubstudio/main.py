@@ -39,6 +39,10 @@ def _startup():
     gen_interrupted(state["db"])
     accounts_ready(state["db"])
     try:
+        cleanup_api.start_queue()
+    except Exception as ex:
+        print("cleanup queue:", str(ex)[:200])
+    try:
         stg.daily_backup(state["db"].conn, cfg.library)
         if storage.configured() and storage.settings()["db_sync"]:
             threading.Thread(target=_push_db_quietly, daemon=True).start()
