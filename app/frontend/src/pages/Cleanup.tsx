@@ -29,8 +29,8 @@ function chipFor(state: string) {
   const s = (state || "").toUpperCase();
   if (s === "DONE") return "chip-green";
   if (s === "FAILED") return "chip-red";
-  if (s === "REVIEW") return "chip-violet";
-  if (s === "RUNNING") return "chip-blue";
+  if (s === "REVIEW" || s === "NEEDS_REVIEW") return "chip-violet";
+  if (s === "RUNNING" || s === "ASSIGNED") return "chip-blue";
   return "chip-grey";
 }
 
@@ -160,7 +160,7 @@ export default function Cleanup() {
       <div className="stats">
         <div className="stat"><b>{st?.engine || "—"}</b><span>engine</span></div>
         <div className="stat"><b>{counts.DONE || 0}</b><span>cleaned</span></div>
-        <div className="stat"><b style={{ color: "var(--violet)" }}>{counts.REVIEW || 0}</b><span>need review</span></div>
+        <div className="stat"><b style={{ color: "var(--violet)" }}>{(counts.REVIEW || 0) + (counts.NEEDS_REVIEW || 0)}</b><span>need review</span></div>
         <div className="stat"><b style={{ color: "var(--red)" }}>{counts.FAILED || 0}</b><span>failed</span></div>
       </div>
       <div className="muted small-text" style={{ marginBottom: 16 }}>
@@ -330,19 +330,32 @@ export default function Cleanup() {
 
       {!!reviews.length && (
         <div className="card" style={{ marginBottom: 22 }}>
-          <h3 style={{ marginTop: 0 }}>Residual QC reviews</h3>
-          <p className="muted small-text">Every frame was screened. A flag is not a pass — approve or send back.</p>
+          <h3 style={{ marginTop: 0 }}>Reviews</h3>
+          <p className="muted small-text">
+            Mask ranges stop an episode before cleaning: mark each one Caption (clean it) or Blank (leave it).
+            Leftover ranges are cleaned frames the leftover-subtitle check flagged: Approve, or Re-clean the episode.
+            Open the episode to see the frames.
+          </p>
           <table className="table">
-            <thead><tr><th>EP</th><th>Frame</th><th>Reason</th><th></th></tr></thead>
+            <thead><tr><th>EP</th><th>Frames</th><th>Reason</th><th></th></tr></thead>
             <tbody>
               {reviews.map((r) => (
                 <tr key={r.id}>
-                  <td>{r.show_code} {r.number}</td>
+                  <td><Link to={`/cleanup/episodes/${r.episode_id}`}>{r.show_code} {r.number}</Link></td>
                   <td>{r.cue_or_frame}</td>
                   <td className="small-text">{r.reason}</td>
                   <td className="right">
-                    <button className="small" onClick={() => decide(r.id, "approve")}>Approve</button>
-                    <button className="small ghost" onClick={() => decide(r.id, "reject")}>Keep open</button>
+                    {(r.reason || "").startsWith("mask:") ? (
+                      <>
+                        <button className="small" onClick={() => decide(r.id, "caption")}>Caption</button>
+                        <button className="small ghost" onClick={() => decide(r.id, "blank")}>Blank</button>
+                      </>
+                    ) : (
+                      <>
+                        <button className="small" onClick={() => decide(r.id, "approve")}>Approve</button>
+                        <button className="small ghost" onClick={() => decide(r.id, "reclean")}>Re-clean</button>
+                      </>
+                    )}
                   </td>
                 </tr>
               ))}

@@ -138,6 +138,39 @@ def _edge_card(gray, coords, mid):
     return [left + 1, top + 1, right + 1, bottom + 1]
 
 
+def _box(a):
+    q = np.asarray(a["polygon"], np.float32)
+    return float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max())
+
+
+def caption_block(anchors, width):
+    """-> (caption lines, scene text). The caption is the lowest centred line and the lines stacked
+    right on it; text further up or off to the side (a T-shirt print, a bank card) is scene text.
+
+    Taking every line in the bottom half once stretched the mask over half the frame (HIH EP1
+    6306-6430, 7315-7352, 16689-16792) and made the caption touch the midpoint."""
+    boxes = [(_box(a), a) for a in anchors]
+    centred = [(b, a) for b, a in boxes if .22 * width <= (b[0] + b[2]) / 2 <= .78 * width]
+    if not centred:
+        return anchors, []
+    centred.sort(key=lambda t: -t[0][3])
+    block = [centred[0]]
+    top = centred[0][0][1]
+    line_h = centred[0][0][3] - centred[0][0][1]
+    cx = (centred[0][0][0] + centred[0][0][2]) / 2
+    for b, a in centred[1:]:
+        if top - b[3] <= .8 * line_h and abs((b[0] + b[2]) / 2 - cx) <= .18 * width:
+            block.append((b, a))
+            top = min(top, b[1])
+    keep = {id(a) for _, a in block}
+    # Same row as the block but off-centre (a long line split by the detector) still belongs to it.
+    y0, y1 = min(b[1] for b, _ in block), max(b[3] for b, _ in block)
+    for b, a in boxes:
+        if id(a) not in keep and b[1] >= y0 - .3 * line_h and b[3] <= y1 + .3 * line_h:
+            keep.add(id(a))
+    return [a for a in anchors if id(a) in keep], [a for a in anchors if id(a) not in keep]
+
+
 def frame_mask(frame, recognized, raw_polygons, pad=None):
     """-> (rects [[x0,y0,x1,y1]...], meta). Same decisions as the skill's general-subtitle candidate."""
     h, w = frame.shape[:2]
@@ -147,12 +180,14 @@ def frame_mask(frame, recognized, raw_polygons, pad=None):
                for p, t, c in recognized or [] if float(c) >= .5 and sum(ch.isalnum() for ch in t) >= 2]
     if not anchors:
         return [], {"reason": "no_reliable_text", "style": None, "conf": None, "text": ""}
+    anchors, scene = caption_block(anchors, w)
     pts = np.concatenate([np.asarray(a["polygon"], np.float32) for a in anchors])
     x0, x1, y0, y1 = pts[:, 0].min(), pts[:, 0].max(), pts[:, 1].min(), pts[:, 1].max()
     meta = {"conf": round(min(a["confidence"] for a in anchors), 3),
             "text": " / ".join(a["text"] for a in anchors)[:160],
             "touches_mid": bool(y0 < mid + .02 * h),
-            "text_box": [int(x0), int(y0), int(math.ceil(x1)), int(math.ceil(y1))]}
+            "text_box": [int(x0), int(y0), int(math.ceil(x1)), int(math.ceil(y1))],
+            "scene_text": len(scene)}
     if (x0 + x1) / 2 < .22 * w or (x0 + x1) / 2 > .78 * w:
         return [], meta | {"reason": "off_center_text", "style": None}
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -290,9 +325,15 @@ def classify(records, *, width, height):
             shot = r["frame"]
         r["shot"] = shot
         shots.append(shot)
+    rows = caption_rows(records)
+    if rows:
+        for r in records:
+            t = r.get("text_box")
+            # Centred text wholly above the caption rows: a bank card in a hand, a sign (HIH EP1 16740-16790).
+            if r.get("rects") and t and t[3] < rows[0]:
+                r["rects"], r["reason"], r["style"] = [], "scene_text_above_captions", None
     caption = [bool(r.get("rects")) for r in records]
     n = len(records)
-    rows = caption_rows(records)
 
     def nearest(i, step, limit):
         j = i + step
@@ -333,6 +374,9 @@ def classify(records, *, width, height):
                 r["status"], r["why"] = "auto_blank", "off-centre text outside this episode's caption rows (scene text)"
             else:
                 r["status"], r["why"] = "review", "off-centre text: subtitle or scene sign?"
+            continue
+        if r.get("reason") == "scene_text_above_captions":
+            r["status"], r["why"] = "auto_blank", "centred text above this episode's caption rows (scene text)"
             continue
         if r.get("det") and r.get("reason") == "no_reliable_text":
             r["status"], r["why"] = "auto_blank", "text-like marks but no readable caption, no caption nearby"
