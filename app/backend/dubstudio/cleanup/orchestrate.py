@@ -44,6 +44,9 @@ def _key():
 
 
 def graphql(query, variables=None, timeout=60):
+    # A test thread that outlived its monkeypatch once created four real L40S pods.
+    if __import__("os").environ.get("PYTEST_CURRENT_TEST"):
+        raise OrchestrateError("RunPod is not called from tests")
     key = _key()
     if not key:
         raise OrchestrateError("RUNPOD_API_KEY is not set")

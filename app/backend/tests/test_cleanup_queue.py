@@ -24,7 +24,9 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrate, "list_cleanup_pods", lambda: [dict(KEEP)])
     scheduler._idle_since.clear()
     scheduler._launching.clear()
-    return d
+    yield d
+    # Pod start / stop runs in a thread: let it end while the fakes are still in place.
+    _wait(lambda: not scheduler._scaling.is_set(), 30)
 
 
 def _ep(d, state="QUEUED", job=None, number=7, video="dub-studio-mac/shows/X/ep7/input/src_video/a.mp4"):
