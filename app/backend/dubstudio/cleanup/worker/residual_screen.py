@@ -113,7 +113,7 @@ def card_borders_kept(src_gray, cln_gray, rects, width, height):
 
 
 def screen_range(job):
-    cleaned, source, start, end, rects_by_frame, band, width, height = job
+    cleaned, source, start, end, rects_by_frame, text_by_frame, band, width, height = job
     ocr = _engine()
     mid = (height + 1) // 2
     cap = cv2.VideoCapture(cleaned)
@@ -146,6 +146,12 @@ def screen_range(job):
             if not _text_shaped(box, height):
                 continue
             inside = [a for a in area if _overlap(box, a)]
+            # Leftover subtitle lies on the caption's own text box. Handwriting on a paper just above
+            # the card touches the 10 px halo but not the text (HIH EP1 3113-3202). A caption line the
+            # mask missed still counts: the text box is the mask's, the line is where the text was.
+            tb = text_by_frame[i]
+            if tb and not _overlap(box, tb):
+                inside = []
             if inside and bw >= TEXT_MIN_SHARE * max(a[2] - a[0] for a in inside):
                 kept = None if src is None else ink_kept(src, frame, box)
                 if src is None or (kept is not None and kept >= INK_KEPT):
@@ -227,7 +233,8 @@ def screen(cleaned, masks_json, out, *, workers=None, source=None, sheet=None, l
     workers = max(1, int(workers or max(1, (os.cpu_count() or 2) - 1)))
     step = math.ceil(n / workers)
     t0 = time.time()
-    jobs = [(cleaned, source, a, min(n, a + step), rects, band, width, height) for a in range(0, n, step)]
+    texts = [r.get("text_box") for r in records]
+    jobs = [(cleaned, source, a, min(n, a + step), rects, texts, band, width, height) for a in range(0, n, step)]
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
         parts = list(pool.map(screen_range, jobs))
     checked = sum(c for c, _ in parts)

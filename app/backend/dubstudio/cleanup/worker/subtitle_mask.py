@@ -312,8 +312,10 @@ def card_fill(records, *, width, height):
         shots[r["frame"]] = shot
     by_frame = {r["frame"]: r for r in records if r.get("reason") in ("card", "card_trimmed") and r.get("rects")}
     def same_caption(a, b):
+        # The top must match too: a one-line caption and the two-line caption after it share left,
+        # right and bottom, and borrowing the one-line card left the first line unmasked (HIH EP1 7831).
         return (abs(a[0] - b[0]) <= .03 * width and abs(a[2] - b[2]) <= .03 * width
-                and abs(a[3] - b[3]) <= .02 * height)
+                and abs(a[1] - b[1]) <= .02 * height and abs(a[3] - b[3]) <= .02 * height)
     for r in lines:
         f, t = r["frame"], r["text_box"]
         near = next((by_frame[j] for d in range(1, HOLD_GAP + 1) for j in (f - d, f + d)
@@ -324,9 +326,9 @@ def card_fill(records, *, width, height):
             # on the caption, HIH EP1 6349-6352) are scene text.
             c = near["rects"][0]
             inside = [q for q in r["rects"] if q[1] >= c[1] - 10]
-            r["rects"] = [_union([c, *inside])]
+            r["rects"] = [_union([c, from_margins(t), *inside])]
         else:
-            r["rects"] = [_union([from_margins(r["text_box"]), *r["rects"]])]
+            r["rects"] = [_union([from_margins(t), *r["rects"]])]
         r["reason"], r["style"] = "card_from_episode", "card"
         changed += 1
     return changed
