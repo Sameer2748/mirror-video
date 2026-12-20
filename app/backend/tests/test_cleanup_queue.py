@@ -230,6 +230,65 @@ def test_no_assign_until_minimax_is_ready(db, monkeypatch):
     assert got == [] and _row(db, eid)["state"] == "QUEUED"
 
 
+def test_cancel_queued_episode_never_reaches_a_pod(db):
+    eid = _ep(db)
+    assert scheduler.cancel(db, _row(db, eid), [KEEP]) == "CANCELLED"
+    got = []
+    scheduler.tick(db, launch_one=lambda d, ep, pod: got.append(ep["id"]), read_status=lambda b: None)
+    time.sleep(0.1)
+    assert got == [] and _row(db, eid)["state"] == "CANCELLED"
+
+
+def test_cancel_running_episode_stops_its_pod_job(db):
+    job = {"pod_id": "k", "pod_name": "subtitle-platform-keep-1", "base": "b", "remote": "/workspace/j1",
+           "attempt": 1, "started": time.time()}
+    eid = _ep(db, state="RUNNING", job=job)
+    stopped = []
+    scheduler.cancel(db, _row(db, eid), [KEEP], stopper=lambda remote: stopped.append(remote) or True)
+    r = _row(db, eid)
+    assert stopped == ["/workspace/j1"]
+    assert r["state"] == "CANCELLED" and not r["job"].get("stop_pending")
+    # The pod is free again: the next tick may give it the next episode.
+    nxt = _ep(db, number=8)
+    got = []
+    scheduler.tick(db, launch_one=lambda d, ep, pod: got.append(ep["id"]), read_status=lambda b: None)
+    assert _wait(lambda: got == [nxt])
+
+
+def test_cancel_retries_the_stop_when_the_pod_did_not_answer(db):
+    job = {"pod_id": "k", "base": "b", "remote": "/workspace/j1", "attempt": 1, "started": time.time()}
+    eid = _ep(db, state="RUNNING", job=job)
+    scheduler.cancel(db, _row(db, eid), [KEEP], stopper=lambda remote: False)
+    assert _row(db, eid)["job"]["stop_pending"] is True
+    tries = []
+    scheduler.finish_pending_stops(db, [KEEP], stopper=lambda remote: tries.append(remote) or True)
+    r = _row(db, eid)
+    assert tries == ["/workspace/j1"] and not r["job"].get("stop_pending")
+
+
+def test_job_started_after_a_cancel_is_stopped_at_once(db, monkeypatch):
+    eid = _ep(db)
+    monkeypatch.setattr(scheduler, "_pod_free", lambda pod: True)
+    stopped = []
+    monkeypatch.setattr(scheduler, "stop_job", lambda pod, remote, **kw: stopped.append(remote) or True)
+
+    def start(**kw):
+        db.update("cleanup_episodes", eid, state="CANCELLED")
+        return {"job_id": "j", "base": "b", "remote": "/workspace/j2"}
+    assert scheduler.launch(db, _row(db, eid), KEEP, start=start, policy={}) == "CANCELLED"
+    assert stopped == ["/workspace/j2"]
+
+
+def test_cancel_endpoint_closes_open_reviews(env, monkeypatch):
+    d = capi.db()
+    monkeypatch.setattr(capi.orchestrate, "list_cleanup_pods", lambda: [])
+    monkeypatch.setattr(capi.scheduler, "ensure_loop", lambda fn: None)
+    eid = _ep(d, state="REVIEW", job={"base": "b", "attempt": 1})
+    d.insert("cleanup_reviews", episode_id=eid, cue_or_frame="1-3", reason="leftover: text_left", created=1)
+    assert capi.cancel_ep(eid)["state"] == "CANCELLED"
+    assert d.one("SELECT COUNT(*) AS n FROM cleanup_reviews WHERE episode_id=? AND decision IS NULL", (eid,))["n"] == 0
+
+
 def test_mask_decisions_write_overrides_and_requeue(env, monkeypatch):
     d = capi.db()
     job = {"pod_id": "k", "base": "b", "remote": "/r", "attempt": 1, "masks_key": "b/masks.json"}

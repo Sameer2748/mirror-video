@@ -475,14 +475,50 @@ async def detect_style(file: UploadFile = File(...)):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@router.post("/episodes/{eid}/cancel")
+def cancel_ep(eid: int):
+    """Stop this episode's cleaning. A running job is stopped on its pod; idle extra pods stop after the grace."""
+    d = db()
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    if not e:
+        raise HTTPException(404, "episode not found")
+    try:
+        pods = orchestrate.list_cleanup_pods()
+    except orchestrate.OrchestrateError:
+        pods = []
+    state = scheduler.cancel(d, e, pods)
+    _event(d, batch_id=e["batch_id"], episode_id=eid, type="job.cancelled", payload={"was": e["state"]})
+    scheduler.ensure_loop(db)
+    return {"id": eid, "state": state}
+
+
+@router.post("/batches/{bid}/cancel")
+def cancel_batch(bid: int):
+    """Cancel every episode of this batch that is queued, cleaning or waiting for review."""
+    d = db()
+    if not d.one("SELECT id FROM cleanup_batches WHERE id=?", (bid,)):
+        raise HTTPException(404, "batch not found")
+    try:
+        pods = orchestrate.list_cleanup_pods()
+    except orchestrate.OrchestrateError:
+        pods = []
+    out = {}
+    for e in d.q("SELECT * FROM cleanup_episodes WHERE batch_id=? AND state IN "
+                 "('QUEUED','RETRY_WAIT','ASSIGNED','RUNNING','NEEDS_REVIEW','REVIEW')", (bid,)):
+        out[e["id"]] = scheduler.cancel(d, e, pods)
+    d.update("cleanup_batches", bid, state="cancelled", ended=now())
+    scheduler.ensure_loop(db)
+    return {"batch_id": bid, "cancelled": len(out)}
+
+
 @router.post("/episodes/{eid}/retry")
 def retry_ep(eid: int):
     d = db()
     e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
     if not e:
         raise HTTPException(404, "episode not found")
-    if e["state"] in scheduler.ACTIVE_STATES:
-        raise HTTPException(409, "this episode is cleaning right now")
+    if e["state"] in scheduler.ACTIVE_STATES or e["state"] == "QUEUED":
+        raise HTTPException(409, "this episode is queued or cleaning right now")
     _close_reviews(d, eid, "superseded")
     d.update("cleanup_episodes", eid, state="QUEUED", reason=None, message="retry: waiting for an L40S",
              job=None, updated=now())

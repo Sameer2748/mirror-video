@@ -269,6 +269,59 @@ def _alive_on(pod, remote):
         gpu_pod.unbind()
 
 
+def stop_job(pod, remote, *, stopper=None):
+    """Stop one job on its pod. -> True when the pod reports no cleanup job left."""
+    tgt = _target(pod)
+    if not tgt:
+        return False
+    gpu_pod.bind(tgt)
+    try:
+        return bool((stopper or podjob.stop)(remote))
+    except Exception as ex:
+        print(f"cleanup cancel: could not stop {remote} on {pod.get('name')}: {str(ex)[:200]}", flush=True)
+        return False
+    finally:
+        gpu_pod.unbind()
+
+
+def cancel(db, ep, pods, *, stopper=None):
+    """A person cancels one episode. A running job is stopped on its pod first. -> new state
+
+    The pod is not stopped here: the next queue tick sees it idle and, once nothing is queued, stops it
+    after the idle grace (keep-1 stays). A pod that still runs another job stays up."""
+    state = ep["state"]
+    if state not in ("QUEUED", "RETRY_WAIT", "ASSIGNED", "RUNNING", "NEEDS_REVIEW", "REVIEW"):
+        return state
+    job = _job(ep)
+    freed = None
+    if state == "RUNNING" and job.get("remote"):
+        pod = next((p for p in pods or [] if p.get("id") == job.get("pod_id")), None)
+        freed = stop_job(pod, job["remote"], stopper=stopper) if pod else False
+    if state in ("NEEDS_REVIEW", "REVIEW"):
+        db.ex("UPDATE cleanup_reviews SET decision='cancelled', decided=? WHERE episode_id=? AND decision IS NULL",
+              (now(), ep["id"]))
+    msg = "cancelled"
+    if freed is False:
+        msg = f"cancelled; {job.get('pod_name')} did not confirm the stop, the next check looks again"
+        job["stop_pending"] = True
+    _save(db, ep["id"], state="CANCELLED", job=job, reason=None, message=msg)
+    return "CANCELLED"
+
+
+def finish_pending_stops(db, pods, *, stopper=None):
+    """Cancelled episodes whose pod did not confirm the stop: try again until the pod is free."""
+    by_id = {p.get("id"): p for p in pods or []}
+    for ep in db.q("SELECT * FROM cleanup_episodes WHERE state='CANCELLED'"):
+        job = _job(ep)
+        if not job.get("stop_pending"):
+            continue
+        pod = by_id.get(job.get("pod_id"))
+        if pod and (pod.get("status") or "").upper() == "RUNNING" and not stop_job(pod, job["remote"], stopper=stopper):
+            continue
+        job.pop("stop_pending", None)
+        _save(db, ep["id"], job=job, message="cancelled; the pod job is stopped")
+
+
 def _pod_free(pod):
     """The pod itself says no cleanup job is running there (the truth after a restart)."""
     tgt = _target(pod)
@@ -325,6 +378,12 @@ def launch(db, ep, pod, *, start=podjob.start, policy=None):
                   overrides_key=job.get("overrides_key"))
         job = {"attempt": attempt, "pod_id": pod.get("id"), "pod_name": pod.get("name"),
                "started": time.time(), **j}
+        cur = db.one("SELECT state FROM cleanup_episodes WHERE id=?", (ep["id"],)) or {}
+        if cur.get("state") == "CANCELLED":
+            # Cancelled while the job was being sent: stop it now, the pod must not keep cleaning it.
+            stop_job(pod, j["remote"])
+            _save(db, ep["id"], job={**_job(ep), **job}, message="cancelled; the pod job is stopped")
+            return "CANCELLED"
         _save(db, ep["id"], state="RUNNING", job=job, progress=0.02, message=f"on {pod.get('name')}")
         return "RUNNING"
     except Exception as ex:
@@ -384,6 +443,7 @@ def tick(db, *, execute=True, launch_one=None, read_status=podjob.read_status, a
         pods = []
     if execute:
         recover_assigned(db)
+        finish_pending_stops(db, pods)
         poll(db, pods, read_status=read_status, alive=alive)
     q, busy = _counts(db)
     t = time.time()

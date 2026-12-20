@@ -47,6 +47,12 @@ export default function CleanupEpisode() {
     catch (e: any) { setErr(e.message); } finally { setBusy(false); }
   }
 
+  async function cancel() {
+    setBusy(true); setErr(null);
+    try { await api.post(`/api/cleanup/episodes/${eid}/cancel`); load(); }
+    catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+  }
+
   const play = ep?.public_cleaned?.startsWith("http") ? ep.public_cleaned : (ep?.preview_url || ep?.cleaned_url || "");
   const r2ok = !!(ep?.public_cleaned?.startsWith("http"));
   const open = (ep?.reviews || []).filter((r) => !r.decision);
@@ -79,7 +85,12 @@ export default function CleanupEpisode() {
           {ep.message && (
             <p className="muted small-text">{ep.message}{ep.reason && ep.reason !== ep.message ? ` · ${ep.reason}` : ""}</p>
           )}
-          {["FAILED", "REVIEW", "NEEDS_REVIEW", "DONE"].includes(ep.state) && (
+          {["QUEUED", "ASSIGNED", "RUNNING", "NEEDS_REVIEW", "REVIEW"].includes(ep.state) && (
+            <div className="row" style={{ gap: 8, marginBottom: 16 }}>
+              <button className="small ghost" disabled={busy} onClick={cancel}>Cancel cleaning</button>
+            </div>
+          )}
+          {["FAILED", "CANCELLED", "REVIEW", "NEEDS_REVIEW", "DONE"].includes(ep.state) && (
             <div className="row" style={{ gap: 8, marginBottom: 16 }}>
               <button className="small ghost" disabled={busy} onClick={retry}>Clean again from the start</button>
             </div>

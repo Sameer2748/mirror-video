@@ -28,7 +28,7 @@ type Review = { id: number; episode_id: number; show_code?: string; number?: num
 function chipFor(state: string) {
   const s = (state || "").toUpperCase();
   if (s === "DONE") return "chip-green";
-  if (s === "FAILED") return "chip-red";
+  if (s === "FAILED" || s === "CANCELLED") return "chip-red";
   if (s === "REVIEW" || s === "NEEDS_REVIEW") return "chip-violet";
   if (s === "RUNNING" || s === "ASSIGNED") return "chip-blue";
   return "chip-grey";
@@ -132,6 +132,15 @@ export default function Cleanup() {
     setBusy(`retry-${eid}`); setErr(null);
     try {
       await api.post(`/api/cleanup/episodes/${eid}/retry`);
+      if (open) setOpen(await api.get<Batch>(`/api/cleanup/batches/${open.id}`));
+      load();
+    } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
+  }
+
+  async function cancelEp(eid: number) {
+    setBusy(`cancel-${eid}`); setErr(null);
+    try {
+      await api.post(`/api/cleanup/episodes/${eid}/cancel`);
       if (open) setOpen(await api.get<Batch>(`/api/cleanup/batches/${open.id}`));
       load();
     } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
@@ -320,6 +329,9 @@ export default function Cleanup() {
                     {e.geometry_url && <a className="button small ghost" href={e.geometry_url}>geometry.json</a>}
                     {e.cleaned_url && <a className="button small ghost" href={e.cleaned_url}>cleaned</a>}
                     {e.state === "FAILED" && <button className="small" disabled={!!busy} onClick={() => retry(e.id)}>Retry</button>}
+                    {["QUEUED", "ASSIGNED", "RUNNING", "NEEDS_REVIEW", "REVIEW"].includes(e.state) && (
+                      <button className="small ghost" disabled={!!busy} onClick={() => cancelEp(e.id)}>Cancel</button>
+                    )}
                   </td>
                 </tr>
               ))}

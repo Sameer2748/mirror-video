@@ -60,7 +60,8 @@ def start(*, show: str, ep: int, attempt: str, source_key: str, pod: str, worker
         for p in [jp, *(WORKER / f for f in FILES)]:
             gpu_pod.scp_to(p, f"{remote}/{p.name}", timeout=300)
     q = shlex.quote(remote)
-    gpu_pod.ssh(f"cd {q} && chmod 600 job.json && (nohup python3 -u pod_job.py > job.log 2>&1 & echo $! > job.pid)",
+    # setsid: the job leads its own process group, so a cancel can stop it and all its children at once.
+    gpu_pod.ssh(f"cd {q} && chmod 600 job.json && (nohup setsid python3 -u pod_job.py > job.log 2>&1 & echo $! > job.pid)",
                 timeout=60)
     return {"job_id": job_id, "base": base, "remote": remote}
 
@@ -85,6 +86,16 @@ def log_tail(remote: str, lines: int = 40) -> str:
     return gpu_pod.ssh(f"tail -n {int(lines)} {shlex.quote(remote)}/job.log 2>/dev/null || true", timeout=60)
 
 
-def stop(remote: str) -> None:
+def stop(remote: str) -> bool:
+    """Stop this job and every step it started (mask workers, MiniMax, the leftover check). -> pod is free
+
+    The job runs in its own session, so its process group holds all of its children. Only this job's
+    folder is touched: another episode's job on the same pod keeps running."""
     q = shlex.quote(remote)
-    gpu_pod.ssh(f"kill $(cat {q}/job.pid) 2>/dev/null; pkill -f {shlex.quote(remote)} 2>/dev/null; true", timeout=60)
+    gpu_pod.ssh(
+        f"P=$(cat {q}/job.pid 2>/dev/null); "
+        f"if [ -n \"$P\" ]; then kill -TERM -- -$P 2>/dev/null || kill -TERM $P 2>/dev/null; sleep 3; "
+        f"kill -KILL -- -$P 2>/dev/null || kill -KILL $P 2>/dev/null; fi; "
+        f"pkill -KILL -f {q} 2>/dev/null; true", timeout=60)
+    out = gpu_pod.ssh("pgrep -f 'python3 -u pod_job.py' >/dev/null && echo busy || echo free", timeout=60)
+    return out.strip().endswith("free")
