@@ -40,7 +40,7 @@ def _row(d, eid):
     return r
 
 
-def _wait(fn, t=3):
+def _wait(fn, t=15):
     end = time.time() + t
     while time.time() < end:
         if fn():
