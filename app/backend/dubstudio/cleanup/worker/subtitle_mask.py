@@ -430,6 +430,29 @@ def _union(rects):
     return [min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects)]
 
 
+def _card_edges_kept(caption_frame, frame, rect):
+    """How many of the caption card's four straight edges are still at the same place on this frame."""
+    h, w = frame.shape[:2]
+    x0, y0, x1, y1 = rect
+    a = cv2.cvtColor(caption_frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    b = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    def profiles(g):
+        yy0, yy1 = max(1, y0 - 8), min(h - 1, y1 + 8)
+        xx0, xx1 = max(1, x0 - 8), min(w - 1, x1 + 8)
+        dy = np.abs(g[yy0:yy1 + 1, xx0:xx1] - g[yy0 - 1:yy1, xx0:xx1]).mean(axis=1)
+        dx = np.abs(g[yy0:yy1, xx0:xx1 + 1] - g[yy0:yy1, xx0 - 1:xx1]).mean(axis=0)
+        return dy, dx
+    kept = 0
+    for pa, pb in zip(profiles(a), profiles(b)):
+        band = min(30, len(pa) // 2)
+        for s0, s1 in ((0, band), (len(pa) - band, len(pa))):
+            j = s0 + int(np.argmax(pa[s0:s1]))
+            if pa[j] >= 15 and pb[max(0, j - 2):j + 3].max() >= .4 * pa[j]:
+                kept += 1
+    return kept
+
+
 def caption_evidence(frame, caption_frame, rects, ocr):
     """Is the neighbouring caption still visible here (faded, blurred, mid-transition)? -> (bool, why)"""
     x0, y0, x1, y1 = _union(rects)
@@ -449,8 +472,11 @@ def caption_evidence(frame, caption_frame, rects, ocr):
     w_b, y_b = _ink(crop)
     w_c, y_c = _ink(ref)
     if w_c >= .25:
-        if w_b >= .5 * w_c:
-            return True, f"card {w_b:.2f} of caption frame's {w_c:.2f}"
+        # White share alone is not a card: a white T-shirt behind the caption area reads the same
+        # (BTR EP90 frames between two captions). The card's own straight edges must still be there.
+        edges = _card_edges_kept(caption_frame, frame, _union(rects))
+        if edges >= 2:
+            return True, f"card edges still there ({edges} of 4)"
     elif y_c >= .01:
         if y_b >= .5 * y_c:
             return True, f"yellow text {y_b:.3f} of caption frame's {y_c:.3f}"
