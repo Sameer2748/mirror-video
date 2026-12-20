@@ -288,18 +288,48 @@ def card_fill(records, *, width, height):
     """
     cards = [r for r in records if r.get("reason") == "card" and r.get("text_box") and r.get("rects")]
     lines = [r for r in records if r.get("reason") == "text_lines" and r.get("text_box")]
-    if not lines or len(cards) < CARD_EPISODE * (len(cards) + len(lines)):
+    if not cards or len(cards) < CARD_EPISODE * (len(cards) + len(lines)):
         return 0
-    m = np.median([[t[0] - c[0], t[1] - c[1], c[2] - t[2], c[3] - t[3]]
-                   for t, c in ((r["text_box"], r["rects"][0]) for r in cards)], axis=0)
+    margins = np.array([[t[0] - c[0], t[1] - c[1], c[2] - t[2], c[3] - t[3]]
+                        for t, c in ((r["text_box"], r["rects"][0]) for r in cards)])
+    m = np.median(margins, axis=0)
     left, top, right, bottom = (max(0, int(round(v))) for v in m)
     mid = (height + 1) // 2
+
+    def from_margins(t):
+        return [max(0, t[0] - left), max(mid, t[1] - top), min(width, t[2] + right), min(height, t[3] + bottom)]
+    changed = 0
+    # A card that grew into a bright scene (a white dress around a white card, HIH EP1 2696) goes back to
+    # this episode's own card margins around its text.
+    for r, mg in zip(cards, margins):
+        if any(mg[k] > m[k] + max(20, m[k]) for k in range(4)):
+            r["rects"], r["reason"] = [from_margins(r["text_box"])], "card_trimmed"
+            changed += 1
+    shot, shots = 0, {}
+    for r in records:
+        if r.get("cut") is not None and r["cut"] > CUT_DIFF:
+            shot = r["frame"]
+        shots[r["frame"]] = shot
+    by_frame = {r["frame"]: r for r in records if r.get("reason") in ("card", "card_trimmed") and r.get("rects")}
+    def same_caption(a, b):
+        return (abs(a[0] - b[0]) <= .03 * width and abs(a[2] - b[2]) <= .03 * width
+                and abs(a[3] - b[3]) <= .02 * height)
     for r in lines:
-        t = r["text_box"]
-        card = [max(0, t[0] - left), max(mid, t[1] - top), min(width, t[2] + right), min(height, t[3] + bottom)]
-        r["rects"] = [_union([card, *r["rects"]])]
+        f, t = r["frame"], r["text_box"]
+        near = next((by_frame[j] for d in range(1, HOLD_GAP + 1) for j in (f - d, f + d)
+                     if j in by_frame and shots.get(j) == shots.get(f) and same_caption(by_frame[j]["text_box"], t)),
+                    None)
+        if near:
+            # A card of the same shot holds this caption; lines above it (a T-shirt print stacked right
+            # on the caption, HIH EP1 6349-6352) are scene text.
+            c = near["rects"][0]
+            inside = [q for q in r["rects"] if q[1] >= c[1] - 10]
+            r["rects"] = [_union([c, *inside])]
+        else:
+            r["rects"] = [_union([from_margins(r["text_box"]), *r["rects"]])]
         r["reason"], r["style"] = "card_from_episode", "card"
-    return len(lines)
+        changed += 1
+    return changed
 
 def _grow(rects, px, w, h, mid):
     return [[max(0, x0 - px), max(mid, y0 - px), min(w, x1 + px), min(h, y1 + px)] for x0, y0, x1, y1 in rects]
