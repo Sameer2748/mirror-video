@@ -65,7 +65,15 @@ def _public_url(key):
     return f"{pub.rstrip('/')}/{str(key).lstrip('/')}"
 
 
+V2_FILES = ("cleaned.mp4", "geometry.json", "residual.json", "residual.jpg", "review.jpg", "masks.json",
+            "final_mask.mkv", "status.json")
+
+
 def _decorate(e):
+    job = scheduler._job(e)
+    e["job"] = {k: job.get(k) for k in ("attempt", "pod_name", "job_id", "started")} if job else {}
+    if job.get("base"):
+        e["sheets"] = {n: f"/api/cleanup/episodes/{e['id']}/file/{n}" for n in ("review.jpg", "residual.jpg")}
     local = e.get("cleaned_key") or ""
     e["cleaned_url"] = f"/api/cleanup/episodes/{e['id']}/file/cleaned.mp4" if local else ""
     e["geometry_url"] = f"/api/cleanup/episodes/{e['id']}/file/geometry.json" if e.get("geometry_key") else ""
@@ -364,17 +372,21 @@ def start_batch(bid: int, sync: bool = Query(False)):
     t = now()
     n = 0
     for e in d.q("SELECT id FROM cleanup_episodes WHERE batch_id=? AND state IN ('IMPORTED','FAILED')", (bid,)):
-        d.update("cleanup_episodes", e["id"], state="QUEUED", message="waiting for an L40S", updated=t)
+        d.update("cleanup_episodes", e["id"], state="QUEUED", message="waiting for an L40S", job=None, updated=t)
         n += 1
     d.update("cleanup_batches", bid, state="running", started=t)
+    # The leader's loop sends the jobs (one instance only, even during a deploy); this request only queues.
     scheduler.ensure_loop(db)
-    planned = scheduler.tick(d, execute=not sync)
-    if sync:
-        # tests: one tick only, no background loop
-        return {"batch_id": bid, "queued": n, "engine": "minimax", "elastic": scheduler.snapshot(d),
-                "plan": planned}
+    planned = scheduler.tick(d, execute=False)
     return {"batch_id": bid, "queued": n, "engine": "minimax", "elastic": scheduler.snapshot(d),
             "plan": planned}
+
+
+def start_queue():
+    """App startup: the cleanup loop runs on every instance; only the lock holder schedules."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    scheduler.ensure_loop(db)
 
 
 @router.post("/batches/{bid}/run-local")
@@ -463,20 +475,60 @@ async def detect_style(file: UploadFile = File(...)):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@router.post("/episodes/{eid}/cancel")
+def cancel_ep(eid: int):
+    """Stop this episode's cleaning. A running job is stopped on its pod; idle extra pods stop after the grace."""
+    d = db()
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    if not e:
+        raise HTTPException(404, "episode not found")
+    try:
+        pods = orchestrate.list_cleanup_pods()
+    except orchestrate.OrchestrateError:
+        pods = []
+    state = scheduler.cancel(d, e, pods)
+    _event(d, batch_id=e["batch_id"], episode_id=eid, type="job.cancelled", payload={"was": e["state"]})
+    scheduler.ensure_loop(db)
+    return {"id": eid, "state": state}
+
+
+@router.post("/batches/{bid}/cancel")
+def cancel_batch(bid: int):
+    """Cancel every episode of this batch that is queued, cleaning or waiting for review."""
+    d = db()
+    if not d.one("SELECT id FROM cleanup_batches WHERE id=?", (bid,)):
+        raise HTTPException(404, "batch not found")
+    try:
+        pods = orchestrate.list_cleanup_pods()
+    except orchestrate.OrchestrateError:
+        pods = []
+    out = {}
+    for e in d.q("SELECT * FROM cleanup_episodes WHERE batch_id=? AND state IN "
+                 "('QUEUED','RETRY_WAIT','ASSIGNED','RUNNING','NEEDS_REVIEW','REVIEW')", (bid,)):
+        out[e["id"]] = scheduler.cancel(d, e, pods)
+    d.update("cleanup_batches", bid, state="cancelled", ended=now())
+    scheduler.ensure_loop(db)
+    return {"batch_id": bid, "cancelled": len(out)}
+
+
 @router.post("/episodes/{eid}/retry")
 def retry_ep(eid: int):
     d = db()
     e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
     if not e:
         raise HTTPException(404, "episode not found")
-    d.update("cleanup_episodes", eid, state="IMPORTED", reason=None, message="retry", updated=now())
-    try:
-        row = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
-        pol = _policy(d, row["batch_id"])
-        return _run_one(d, row, max_seconds=pol["max_seconds"], caption_style=pol["caption_style"])
-    except Exception as ex:
-        d.update("cleanup_episodes", eid, state="FAILED", reason=str(ex)[:500], updated=now())
-        raise HTTPException(400, str(ex)[:300])
+    if e["state"] in scheduler.ACTIVE_STATES or e["state"] == "QUEUED":
+        raise HTTPException(409, "this episode is queued or cleaning right now")
+    _close_reviews(d, eid, "superseded")
+    d.update("cleanup_episodes", eid, state="QUEUED", reason=None, message="retry: waiting for an L40S",
+             job=None, updated=now())
+    scheduler.ensure_loop(db)
+    return {"id": eid, "state": "QUEUED"}
+
+
+def _close_reviews(d, eid, decision):
+    d.ex("UPDATE cleanup_reviews SET decision=?, decided=? WHERE episode_id=? AND decision IS NULL",
+         (decision, now(), eid))
 
 
 @router.get("/reviews")
@@ -487,19 +539,66 @@ def list_reviews():
         "JOIN cleanup_episodes e ON e.id=r.episode_id WHERE r.decision IS NULL ORDER BY r.id DESC LIMIT 200")
 
 
+MASK_DECISIONS = ("caption", "blank")
+LEFTOVER_DECISIONS = ("approve", "reclean")
+
+
 @router.post("/reviews/{rid}/decision")
 def decide(rid: int, body: dict):
+    """One review row.
+
+    Mask rows (NEEDS_REVIEW): caption = clean these frames, blank = leave them. When none is open the
+    masks are rebuilt on the pod with these decisions (no OCR again) and the episode is cleaned.
+    Leftover rows (REVIEW): approve = the cleaned frames are fine; reclean = clean the episode again.
+    When none is open and all were approved the episode is DONE."""
     d = db()
     r = d.one("SELECT * FROM cleanup_reviews WHERE id=?", (rid,))
     if not r:
         raise HTTPException(404, "review not found")
-    d.update("cleanup_reviews", rid, decision=(body or {}).get("decision") or "approve",
-             decided=now(), operator=(body or {}).get("operator") or "")
+    decision = (body or {}).get("decision") or "approve"
+    is_mask = str(r.get("reason") or "").startswith("mask:")
+    if decision not in (MASK_DECISIONS if is_mask else LEFTOVER_DECISIONS):
+        raise HTTPException(400, f"{decision!r} is not a decision for this review")
+    d.update("cleanup_reviews", rid, decision=decision, decided=now(), operator=(body or {}).get("operator") or "")
+    eid = r["episode_id"]
+    if decision == "reclean":
+        _close_reviews(d, eid, "superseded")
+        d.update("cleanup_episodes", eid, state="QUEUED", job=None, reason=None,
+                 message="re-clean asked by the reviewer", updated=now())
+        scheduler.ensure_loop(db)
+        return {"ok": True, "open": 0, "state": "QUEUED"}
     open_n = d.one("SELECT COUNT(*) AS n FROM cleanup_reviews WHERE episode_id=? AND decision IS NULL",
-                   (r["episode_id"],))["n"]
-    if open_n == 0:
-        d.update("cleanup_episodes", r["episode_id"], state="DONE", reason=None, message="reviews resolved", updated=now())
-    return {"ok": True, "open": open_n}
+                   (eid,))["n"]
+    state = None
+    if open_n == 0 and is_mask:
+        state = _requeue_with_overrides(d, eid)
+    elif open_n == 0:
+        state = "DONE"
+        d.update("cleanup_episodes", eid, state="DONE", reason=None, message="leftover flags approved", updated=now())
+    return {"ok": True, "open": open_n, "state": state}
+
+
+def _requeue_with_overrides(d, eid):
+    """Every mask range is decided: write the decisions to R2 and queue a rebuild + clean."""
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    job = scheduler._job(e)
+    if not job.get("masks_key") or not job.get("base"):
+        raise HTTPException(409, "this episode has no masks to rebuild")
+    ranges = []
+    for r in d.q("SELECT * FROM cleanup_reviews WHERE episode_id=? AND reason LIKE 'mask:%' "
+                 "AND decision IN ('caption','blank') AND mask_version=?", (eid, job.get("attempt"))):
+        a, _, b = str(r["cue_or_frame"]).partition("-")
+        ranges.append({"start": int(a), "end": int(b or a), "decision": r["decision"], "by": r.get("operator") or ""})
+    key = f"{job['base']}/overrides.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "overrides.json"
+        p.write_text(json.dumps({"ranges": ranges}))
+        storage.put_file(p, key)
+    job["overrides_key"] = key
+    d.update("cleanup_episodes", eid, state="QUEUED", job=json.dumps(job), reason=None,
+             message=f"{len(ranges)} mask ranges decided; rebuilding masks and cleaning", updated=now())
+    scheduler.ensure_loop(db)
+    return "QUEUED"
 
 
 @router.get("/episodes/{eid}")
@@ -520,6 +619,10 @@ def episode_file(eid: int, name: str):
     e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
     if not e:
         raise HTTPException(404, "episode not found")
+    base = scheduler._job(e).get("base")
+    if base and name in V2_FILES and storage.configured():
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(storage.presign(f"{base}/{name}", 3600))
     allowed = {
         "cleaned.mp4": e.get("cleaned_key"),
         "geometry.json": e.get("geometry_key"),
