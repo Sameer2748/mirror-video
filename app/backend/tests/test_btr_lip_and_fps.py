@@ -24,6 +24,13 @@ def test_lipfast_reshape_drops_a_partial_last_frame():
     assert frames.shape == (2, size, size, 3)
 
 
+def test_render_image_has_the_lip_scan_scripts():
+    folder = Path(__file__).resolve().parents[1] / "pipeline_tools"
+    for name in ("lipgpu.py", "lipfast.py", "lipdetect.py"):
+        assert (folder / name).is_file(), name
+    assert "usable" in (folder / "lipfast.py").read_text(encoding="utf-8")
+
+
 def test_lipfast_pads_a_short_audio_slice():
     audio = np.zeros(0, np.int16)
     n, fps = 25, 25

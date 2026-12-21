@@ -2781,7 +2781,7 @@ def point_lipgpu_at_staged(cmd, work):
             src = folder / "lipgpu.py"
             break
     if src is None:
-        return cmd
+        raise RuntimeError("lipgpu.py is not on this box, so the rented machine would run the old crash")
     dest_dir = Path(work) / "_pipe"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / "lipgpu.py"
