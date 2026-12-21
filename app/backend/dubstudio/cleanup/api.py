@@ -294,6 +294,44 @@ async def apply_import(import_id: str, file: UploadFile = File(...),
     return {"batch_id": bid, "ok": n, "bad": parsed["bad"]}
 
 
+@router.post("/batches/{bid}/sheet")
+async def add_sheet(bid: int, file: UploadFile = File(...), tab: str = Form(None)):
+    """Add more episodes to a show that already exists. Episode numbers already in the show are skipped."""
+    d = db()
+    b = d.one("SELECT * FROM cleanup_batches WHERE id=?", (bid,))
+    if not b:
+        raise HTTPException(404, "batch not found")
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "sheet is over 20 MB")
+    _with_show(b)
+    show = b.get("show_name") or b.get("show_code") or ""
+    allow_file = envfile.get("CLEANUP_LOCAL", "").strip().lower() in ("1", "true", "yes")
+    parsed = sheet.parse_rows(data, file.filename or "", tab, {"show_id": show, "show_name": show}, allow_file=allow_file)
+    have = {int(r["number"]) for r in d.q("SELECT number FROM cleanup_episodes WHERE batch_id=?", (bid,))}
+    t = now()
+    added, skipped = [], []
+    for rec in parsed["ok"]:
+        number = int(rec["number"])
+        if number in have:
+            skipped.append({"number": number, "reason": f"EP {number} is already in this show"})
+            continue
+        fp = hashlib.sha256(f"{rec['video']}|{number}".encode()).hexdigest()
+        eid = d.insert(
+            "cleanup_episodes", batch_id=bid, show_code=show, number=number, workflow=rec["workflow"],
+            video_url=rec["video"], srt_url=rec.get("srt") or "", fingerprint=fp,
+            state="QUEUED", message="waiting for an L40S", created=t, updated=t,
+        )
+        have.add(number)
+        added.append({"id": eid, "number": number})
+    if added:
+        d.update("cleanup_batches", bid, state="running", started=b.get("started") or t)
+        scheduler.ensure_loop(db)
+        scheduler.tick(d, execute=False)
+    _event(d, batch_id=bid, type="batch.sheet", payload={"added": [a["number"] for a in added], "skipped": skipped, "bad": parsed["bad"]})
+    return {"batch_id": bid, "added": added, "skipped": skipped, "bad": parsed["bad"]}
+
+
 def _fetch_source(url: str, dest: Path):
     dest.mkdir(parents=True, exist_ok=True)
     p = urlparse(url)

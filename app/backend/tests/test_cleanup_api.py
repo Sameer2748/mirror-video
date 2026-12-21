@@ -121,6 +121,37 @@ def test_cleanup_queue_lists_waiting_and_working(env, tmp_path):
     assert body["working"][0]["show_name"] == "BTR FR US"
 
 
+def test_sheet_upload_adds_episodes_to_an_existing_show(env, tmp_path):
+    c = env["client"]
+    first = tmp_path / "first.csv"
+    first.write_text("Episode number,Source video\n90,https://example.com/ep90.mp4\n", encoding="utf-8")
+    data = first.read_bytes()
+    preview = c.post("/api/cleanup/imports", files={"file": ("first.csv", data, "text/csv")})
+    applied = c.post(
+        f"/api/cleanup/imports/{preview.json()['import_id']}/apply",
+        files={"file": ("first.csv", data, "text/csv")},
+        data={"defaults": json.dumps({"show_name": "BTR FR US", "caption_style": "auto"})},
+    )
+    bid = applied.json()["batch_id"]
+    more = tmp_path / "more.csv"
+    more.write_text(
+        "Episode number,Source video\n"
+        "90,https://example.com/ep90.mp4\n"
+        "91,https://example.com/ep91.mp4\n",
+        encoding="utf-8",
+    )
+    added = c.post(f"/api/cleanup/batches/{bid}/sheet", files={"file": ("more.csv", more.read_bytes(), "text/csv")})
+    assert added.status_code == 200, added.text
+    body = added.json()
+    assert [x["number"] for x in body["added"]] == [91]
+    assert body["skipped"][0]["number"] == 90
+    batch = c.get(f"/api/cleanup/batches/{bid}").json()
+    by_num = {e["number"]: e for e in batch["episodes"]}
+    assert set(by_num) == {90, 91}
+    assert by_num[91]["state"] == "QUEUED"
+    assert by_num[90]["state"] == "IMPORTED"
+
+
 def test_remove_cleanup_show_drops_the_list_row(env, tmp_path):
     c = env["client"]
     sheet = tmp_path / "clean.csv"
