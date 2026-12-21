@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api";
-import { ErrorBox } from "../ui";
+import { ErrorBox, uploadFile } from "../ui";
 
 type Episode = {
   id: number; number: number; state: string; message?: string; reason?: string; progress?: number;
@@ -36,7 +36,9 @@ export default function CleanupShow() {
   const [show, setShow] = useState<Batch | null>(null);
   const [reviews, setReviews] = useState<Review[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
+  const sheetRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(() => {
     if (!bid) return;
@@ -72,6 +74,24 @@ export default function CleanupShow() {
     setBusy(`cancel-${eid}`); setErr(null);
     try { await api.post(`/api/cleanup/episodes/${eid}/cancel`); load(); }
     catch (e: any) { setErr(e.message); } finally { setBusy(""); }
+  }
+
+  async function uploadSheet(file: File) {
+    if (!bid) return;
+    setBusy("sheet"); setErr(null); setNote(null);
+    try {
+      const r = await uploadFile<{ added: { number: number }[]; skipped: { reason: string }[]; bad: { row: number; error: string }[] }>(
+        `/api/cleanup/batches/${bid}/sheet`, file);
+      const added = (r.added || []).map((x) => x.number);
+      const skipped = (r.skipped || []).map((x) => x.reason);
+      const bad = (r.bad || []).map((x) => `row ${x.row}: ${x.error}`);
+      setNote([
+        added.length ? `Queued EP ${added.join(", ")}.` : "No new episodes were added.",
+        skipped.length ? `Skipped: ${skipped.join("; ")}.` : "",
+        bad.length ? `Not read: ${bad.join("; ")}.` : "",
+      ].filter(Boolean).join(" "));
+      load();
+    } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
   }
 
   async function removeShow() {
@@ -112,6 +132,12 @@ export default function CleanupShow() {
               {busy === "start" ? "Starting…" : "Start cleaning"}
             </button>
           )}
+          <button className="button" disabled={!!busy} onClick={() => sheetRef.current?.click()}
+            title="Episode number and Source video link. Same columns as a new show.">
+            {busy === "sheet" ? "Reading the sheet…" : "Sheet upload"}
+          </button>
+          <input ref={sheetRef} type="file" accept=".csv,.xlsx,.xls" hidden
+            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadSheet(f); }} />
           <a className="button" href={`/api/cleanup/batches/${show.id}/results.xlsx`}>Download results sheet</a>
           <button className="ghost danger" disabled={!!busy} onClick={removeShow}>
             {busy === "remove" ? "Removing…" : "Remove show"}
@@ -119,6 +145,7 @@ export default function CleanupShow() {
         </div>
       </div>
       <ErrorBox error={err} />
+      {note && <div className="ok-box">{note}</div>}
       <div className="stats">
         <div className="stat"><b>{(c.RUNNING || 0) + (c.ASSIGNED || 0)}</b><span>cleaning</span></div>
         <div className="stat"><b>{c.QUEUED || 0}</b><span>queued</span></div>
