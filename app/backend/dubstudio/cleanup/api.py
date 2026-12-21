@@ -718,8 +718,8 @@ def _requeue_with_overrides(d, eid):
     if not job.get("masks_key") or not job.get("base"):
         raise HTTPException(409, "this episode has no masks to rebuild")
     ranges = []
-    for r in d.q("SELECT * FROM cleanup_reviews WHERE episode_id=? AND reason LIKE 'mask:%' "
-                 "AND decision IN ('caption','blank') AND mask_version=?", (eid, job.get("attempt"))):
+    for r in d.q("SELECT * FROM cleanup_reviews WHERE episode_id=? AND reason LIKE ? "
+                 "AND decision IN ('caption','blank') AND mask_version=?", (eid, "mask:%", job.get("attempt"))):
         a, _, b = str(r["cue_or_frame"]).partition("-")
         ranges.append({"start": int(a), "end": int(b or a), "decision": r["decision"], "by": r.get("operator") or ""})
     key = f"{job['base']}/overrides.json"
