@@ -141,7 +141,10 @@ def main():
     p.add_argument("--video", required=True); p.add_argument("--out-dir", required=True)
     p.add_argument("--ranges", help="JSON [[start, end], ...] in seconds (default: --piece-second pieces over the whole video)")
     p.add_argument("--piece", type=float, default=15, help="piece length in seconds when --ranges is not given (default 15)")
-    p.add_argument("--talknet", default=os.path.join(HERE, "..", "third_party", "TalkNet-ASD"), help="TalkNet-ASD folder with its two weight files")
+    _tn = os.path.join(HERE, "..", "third_party", "TalkNet-ASD")
+    if not os.path.isfile(os.path.join(_tn, "pretrain_TalkSet.model")):
+        _tn = "/opt/dubstudio/third_party/TalkNet-ASD"
+    p.add_argument("--talknet", default=_tn, help="TalkNet-ASD folder with its two weight files")
     p.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     p.add_argument("--engine", default="auto", choices=["auto", "torch", "onnx"],
                    help="auto = ONNX Runtime on Windows without an NVIDIA GPU, else PyTorch (Mac: MPS, NVIDIA: CUDA)")

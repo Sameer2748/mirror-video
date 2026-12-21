@@ -249,7 +249,8 @@ def commands(runner, j):
             continue
         if step == "lip_gpu" and not (sj.get("params") or {}).get("cmd"):
             add("lip_gpu", ["{py}", "{scripts}/lipgpu.py", "--video", assets.get("src_video") or "",
-                            "--out-dir", "{WORK}/lips_nets"])
+                            "--out-dir", "{WORK}/lips_nets",
+                            "--talknet", "/opt/dubstudio/third_party/TalkNet-ASD"])
             continue
         if step == "story_beat":
             url = storage.presign(storage.work_key(show, ep, "story_beat.json"), cloud.SIGN_S)
