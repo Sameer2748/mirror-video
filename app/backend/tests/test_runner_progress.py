@@ -464,6 +464,8 @@ def test_skip_bookends_omits_opening_from_the_render_tail(tmp_path, monkeypatch)
     assert "bookends" not in names
     assert "transitions" in names
     assert names[names.index("transitions") - 1] == "clean_master"
+    clean_cmd = dict(named)["clean_master"]
+    assert "c['opening_s'] = 0" in clean_cmd[2]
     (tmp_path / "video_groups_nosubs.mp4").write_bytes(b"v")
     assert r._tail_from("transitions", tmp_path) == "render"
 

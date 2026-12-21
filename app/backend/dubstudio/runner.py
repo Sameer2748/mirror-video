@@ -4148,7 +4148,13 @@ class Runner:
                 "    src = want\n"
                 "c['clean_nofx'] = src\n"
                 "c['clean_final'] = src\n"
-                "json.dump(c, open(p, 'w'), indent=1)\n"
+                + (
+                    "c['opening_s'] = 0\n"
+                    "c['ending_s'] = 0\n"
+                    "c['ending_src_s'] = None\n"
+                    if envfile.skip_bookends() else ""
+                )
+                + "json.dump(c, open(p, 'w'), indent=1)\n"
                 "print('clean master', c['clean_nofx'])\n",
                 "{WORK}/config.json", "{WORK}"]
 
