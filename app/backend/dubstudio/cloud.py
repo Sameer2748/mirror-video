@@ -1257,6 +1257,70 @@ def lip_script_inputs(show, ep):
     return urls
 
 
+def submit_lip_piece(show, ep, video_url, ranges, result_key, send, tag):
+    """Run today's lipgpu/lipfast on a rented CPU. The current image still has the old crash."""
+    folder = _lip_script_dir()
+    if folder is None:
+        return submit({"step": "lip_scan", "inputs": {"video": video_url},
+                       "args": {"ranges": ranges, "device": "cpu"},
+                       "outputs": {"result": storage.presign(result_key, SIGN_S, method="PUT")}})
+    import tempfile
+    work = Path(tempfile.mkdtemp(prefix="lip_piece_"))
+    try:
+        pipe = work / "_pipe"
+        pipe.mkdir()
+        for name in ("lipgpu.py", "lipfast.py", "lipdetect.py"):
+            src = folder / name
+            if src.is_file():
+                shutil.copy2(src, pipe / name)
+        (pipe / "ranges.json").write_text(json.dumps(ranges))
+        tar = work / "work_in.tar.gz"
+        with tarfile.open(tar, "w:gz") as tf:
+            for p in pipe.iterdir():
+                tf.add(p, arcname=f"_pipe/{p.name}")
+        in_key = storage.work_key(show, ep, f"lips_cloud/{send}_{tag}_in.tar.gz")
+        storage.put_file(tar, in_key)
+        out_key = storage.work_key(show, ep, f"lips_cloud/{send}_{tag}_out.tar.gz")
+        return submit({
+            "step": "command",
+            "name": "lip_scan",
+            "cmd": ["{PY}", "{WORK}/_pipe/lipgpu.py", "--video", "{F0}", "--out-dir", "{WORK}/lips_nets",
+                    "--talknet", "/opt/dubstudio/third_party/TalkNet-ASD", "--device", "cpu",
+                    "--ranges", "{WORK}/_pipe/ranges.json"],
+            "work_in": storage.presign(in_key, SIGN_S),
+            "files": {"{F0}": video_url},
+            "names": {"{F0}": "video.mp4"},
+            "args": {"ranges": ranges, "device": "cpu"},
+            "outputs": {"work": storage.presign(out_key, SIGN_S, method="PUT"),
+                        "result": storage.presign(result_key, SIGN_S, method="PUT")},
+        }), out_key
+    except Exception:
+        return submit({"step": "lip_scan", "inputs": {"video": video_url},
+                       "args": {"ranges": ranges, "device": "cpu"},
+                       "outputs": {"result": storage.presign(result_key, SIGN_S, method="PUT")}})
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def collect_lip_piece(ok, dest_parent, nets):
+    """Unpack a lip piece. Old workers PUT lips_nets.tar.gz; command jobs PUT the work tar."""
+    tar = Path(dest_parent) / "_piece_dl.tar.gz"
+    storage.download(ok, tar)
+    extract = Path(dest_parent) / "_piece"
+    if extract.exists():
+        shutil.rmtree(extract, ignore_errors=True)
+    extract.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar) as tf:
+        tf.extractall(extract)
+    found = list((extract / "lips_nets").glob("range_*.json"))
+    if not found:
+        found = list(extract.glob("range_*.json"))
+    for f in found:
+        f.replace(Path(nets) / f.name)
+    tar.unlink(missing_ok=True)
+    return len(found)
+
+
 def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=None, tries=3, release_log=None,
              defer_wait=False):
     """Scan the whole source video on rented machines and write `<work>/lips_nets` exactly as the local step would.
@@ -1284,9 +1348,8 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
         jobs = {}
         for i, mine in todo:
             ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{i:02d}.tar.gz")
-            jid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
-                          "args": {"ranges": mine, "device": "cpu"},
-                          "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
+            sent = submit_lip_piece(show, ep, video, mine, ok, send, f"piece_{i:02d}")
+            jid, ok = sent if isinstance(sent, tuple) else (sent, ok)
             log(f"lip piece {i}: sent to a rented cpu machine (job {jid})")
             jobs[jid] = (i, mine, ok)
         if defer_wait:
@@ -1309,13 +1372,7 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
         for jid, st in done.items():
             i, mine, ok = jobs[jid]
             worker_s += st.get("executionTime", 0) / 1000
-            tar = nets.parent / f"_piece_{i:02d}.tar.gz"
-            storage.download(ok, tar)
-            with tarfile.open(tar) as tf:
-                tf.extractall(nets.parent / "_piece")
-            for f in (nets.parent / "_piece" / "lips_nets").glob("range_*.json"):
-                f.replace(nets / f.name)
-            tar.unlink(missing_ok=True)
+            collect_lip_piece(ok, nets.parent, nets)
         idle, hard = [], []
         for jid, reason in failed.items():
             row = jobs[jid][:2]
@@ -1343,9 +1400,8 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
         video = storage.presign(key, SIGN_S)
         scripts = lip_script_inputs(show, ep)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra_i + extra:02d}.tar.gz")
-        jid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
-                      "args": {"ranges": empty, "device": "cpu"},
-                      "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
+        sent = submit_lip_piece(show, ep, video, empty, ok, send, f"empty_{extra_i + extra:02d}")
+        jid, ok = sent if isinstance(sent, tuple) else (sent, ok)
         log(f"lip empty pieces: sent to a rented cpu machine (job {jid})")
         done, failed = wait([jid], on_progress=on_progress)
         if failed:
@@ -1354,13 +1410,7 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
             continue
         st = list(done.values())[0] or {}
         worker_s += st.get("executionTime", 0) / 1000
-        tar = nets.parent / f"_piece_{extra_i + extra:02d}.tar.gz"
-        storage.download(ok, tar)
-        with tarfile.open(tar) as tf:
-            tf.extractall(nets.parent / "_piece")
-        for f in (nets.parent / "_piece" / "lips_nets").glob("range_*.json"):
-            f.replace(nets / f.name)
-        tar.unlink(missing_ok=True)
+        collect_lip_piece(ok, nets.parent, nets)
         retries += 1
         empty = _empty_lip_pieces(nets, cuts)
     if empty:
@@ -1419,13 +1469,7 @@ def lip_scan_tick(show, ep, watch, log=print):
         meta = pieces.get(jid) or {}
         i, ok = meta.get("i"), meta.get("ok")
         if ok:
-            tar = nets.parent / f"_piece_{int(i):02d}.tar.gz"
-            storage.download(ok, tar)
-            with tarfile.open(tar) as tf:
-                tf.extractall(nets.parent / "_piece")
-            for f in (nets.parent / "_piece" / "lips_nets").glob("range_*.json"):
-                f.replace(nets / f.name)
-            tar.unlink(missing_ok=True)
+            collect_lip_piece(ok, nets.parent, nets)
         collected.add(jid)
         worker_s += (st.get("executionTime") or 0) / 1000
     new_ids = [jid for jid in (snap.get("pending") or []) if jid not in failed]
@@ -1447,9 +1491,8 @@ def lip_scan_tick(show, ep, watch, log=print):
         video = storage.presign(video_key, SIGN_S)
         scripts = lip_script_inputs(show, ep)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{int(i):02d}.tar.gz")
-        nid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
-                      "args": {"ranges": mine, "device": "cpu"},
-                      "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
+        sent = submit_lip_piece(show, ep, video, mine, ok, send, f"piece_{int(i):02d}")
+        nid, ok = sent if isinstance(sent, tuple) else (sent, ok)
         log(f"lip piece {i}: sent again ({str(reason)[:80]}) (job {nid})")
         new_pieces[nid] = {"i": i, "ranges": mine, "ok": ok}
         new_ids.append(nid)
@@ -1480,9 +1523,8 @@ def lip_scan_tick(show, ep, watch, log=print):
         video = storage.presign(video_key, SIGN_S)
         scripts = lip_script_inputs(show, ep)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra:02d}.tar.gz")
-        nid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
-                      "args": {"ranges": empty, "device": "cpu"},
-                      "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
+        sent = submit_lip_piece(show, ep, video, empty, ok, send, f"empty_{extra:02d}")
+        nid, ok = sent if isinstance(sent, tuple) else (sent, ok)
         watch["ids"] = [nid]
         watch["pieces"] = {nid: {"i": 1000 + extra, "ranges": empty, "ok": ok}}
         watch["empty_tries"] = extra + 1
@@ -2744,6 +2786,10 @@ def point_lipgpu_at_staged(cmd, work):
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / "lipgpu.py"
     shutil.copy2(src, dest)
+    for name in ("lipfast.py", "lipdetect.py"):
+        extra = src.parent / name
+        if extra.is_file():
+            shutil.copy2(extra, dest_dir / name)
     return [str(dest) if str(c).endswith("lipgpu.py") else c for c in (cmd or [])]
 
 

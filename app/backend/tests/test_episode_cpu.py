@@ -237,6 +237,7 @@ def test_lipgpu_ships_this_repo_file(tmp_path):
     cmd = cloud.point_lipgpu_at_staged(["{py}", "/opt/dubstudio/scripts/lipgpu.py", "--video", "/v"], tmp_path)
     assert str(cmd[1]).endswith("/_pipe/lipgpu.py")
     assert (tmp_path / "_pipe" / "lipgpu.py").is_file()
+    assert (tmp_path / "_pipe" / "lipfast.py").is_file()
 
 
 def test_finished_names_are_the_steps_before_the_status_line():
