@@ -163,10 +163,10 @@ function VisitRow({ g, now, open, openJob, toggle, toggleJob, cancel, retry }: {
 function StepRow({ j, now, open, toggle, cancel, retry, nested, hideRetry }: {
   j: Job; now: number; open: boolean; toggle: () => void; cancel: () => void; retry: () => void; nested?: boolean; hideRetry?: boolean;
 }) {
-  const live = shown === "running";
-  const took = j.started && (live || j.finished) ? (j.finished || now) - j.started : null;
   const parked = j.step !== "review" && ((j.message || "").startsWith("ready for review") || j.message === "STEP wait_review");
   const shown = parked ? "done" : j.status;
+  const live = shown === "running";
+  const took = j.started && (live || j.finished) ? (j.finished || now) - j.started : null;
   const color = shown === "failed" ? "red" : shown === "done" ? "green" : shown === "needs_input" ? "yellow" : "";
   return (
     <div className={`step ${j.status}${nested ? " nested" : ""}`}>
