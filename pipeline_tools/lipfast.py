@@ -112,7 +112,8 @@ def run_range(t0, t1, video, nets, det_kind, every, batch, size, yunet_path, yco
             cmd += ["-i", video, "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}"]
         else:
             cmd += ["-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video]
-        cmd += ["-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        want = max(1, int(round(dur * FPS)))
+        cmd += ["-vf", vf, "-frames:v", str(want + 2), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         return subprocess.run(cmd, capture_output=True).stdout or b""
 
     def _audio(accurate):

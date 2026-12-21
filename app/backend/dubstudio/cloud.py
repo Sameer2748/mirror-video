@@ -1717,6 +1717,46 @@ def heal_config_inputs(db, ep, W):
         if workerish or missing_named or not (isinstance(cur, str) and Path(cur).is_file()):
             data[kind] = local
             changed = True
+    # Generated SRTs are not upload assets. BTR FR 120/122 bookends kept the rented path
+    # /files/F5/src_timed_to_media.srt after that file was never written.
+    W = Path(W)
+    for kind, pats in (("src_srt", ("*_EN_sentences.srt", "*_EN.srt")),
+                       ("dub_srt", ("*_FR_sentences.srt", "*_DE_sentences.srt", "*_sentences.srt"))):
+        cur = data.get(kind)
+        if isinstance(cur, str) and Path(cur).is_file() and "src_timed_to_media.srt" not in cur:
+            continue
+        hit = None
+        for pat in pats:
+            found = sorted(p for p in W.glob(pat) if p.is_file() and "timed" not in p.name)
+            if found:
+                hit = found[0]
+                break
+        if hit is None and storage.configured():
+            row = one("SELECT s.code, e.number FROM episodes e JOIN shows s ON s.id=e.show_id WHERE e.id=?",
+                      (ep["id"],))
+            if row:
+                show = {"code": row["code"]}
+                episode = {"number": row["number"]}
+                for pat in pats:
+                    # R2 names match the work folder: BTRFRUS_EP120_EN_sentences.srt
+                    guess = None
+                    prefix = f"{row['code']}_EP{row['number']}"
+                    if "EN_sentences" in pat:
+                        guess = f"{prefix}_EN_sentences.srt"
+                    elif pat == "*_EN.srt":
+                        guess = f"{prefix}_EN.srt"
+                    elif "FR_sentences" in pat:
+                        guess = f"{prefix}_FR_sentences.srt"
+                    elif "DE_sentences" in pat:
+                        guess = f"{prefix}_DE_sentences.srt"
+                    if guess and work_or_out_in_cloud(show, episode, guess):
+                        hit = W / guess
+                        break
+        if hit is None:
+            continue
+        if cur != str(hit):
+            data[kind] = str(hit)
+            changed = True
     if changed:
         conf.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -3969,12 +4009,12 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
     extra = work_files_named_in_cmds(named_cmds, W)
     ensure_work_for_cloud(show, ep, name, log=log, extra=extra)
+    heal_config_inputs(db, ep, W)
     for rel in work_files_named_in_config(W):
         if rel not in extra:
             extra.append(rel)
     if extra:
         ensure_work_for_cloud(show, ep, name, log=log, extra=extra)
-    heal_config_inputs(db, ep, W)
     if name in CHAIN_NAMES or name in ("check", "qc") or any(n in ("check", "qc") for n, _ in named_cmds):
         heal_config_masters(show, ep, W, O)
     files, packed = {}, []

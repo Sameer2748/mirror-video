@@ -28,7 +28,8 @@ def test_render_image_has_the_lip_scan_scripts():
     folder = Path(__file__).resolve().parents[1] / "pipeline_tools"
     for name in ("lipgpu.py", "lipfast.py", "lipdetect.py"):
         assert (folder / name).is_file(), name
-    assert "usable" in (folder / "lipfast.py").read_text(encoding="utf-8")
+    text = (folder / "lipfast.py").read_text(encoding="utf-8")
+    assert "usable" in text and "-frames:v" in text
 
 
 def test_lipfast_pads_a_short_audio_slice():
