@@ -75,6 +75,31 @@ def read_status(base: str) -> dict | None:
         return None
 
 
+def cmdline_is_job(cmd: bytes) -> bool:
+    """True only for the cleanup job itself, not for the shell that is checking."""
+    return (cmd or b"").startswith(b"python3\x00-u\x00pod_job.py")
+
+
+def job_running() -> bool:
+    """Ask the bound pod whether a cleanup job is running. The check must not match itself."""
+    script = (
+        "import os\n"
+        "for name in os.listdir('/proc'):\n"
+        "    if not name.isdigit():\n"
+        "        continue\n"
+        "    try:\n"
+        "        cmd = open('/proc/' + name + '/cmdline', 'rb').read()\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    if cmd.startswith(b'python3\\x00-u\\x00pod_job.py'):\n"
+        "        print('busy')\n"
+        "        raise SystemExit\n"
+        "print('free')\n"
+    )
+    out = gpu_pod.ssh("python3 -c " + shlex.quote(script), timeout=60)
+    return out.strip().endswith("busy")
+
+
 def pod_alive(remote: str) -> bool:
     """Is the job's process still running on the bound pod?"""
     q = shlex.quote(remote)
@@ -97,5 +122,4 @@ def stop(remote: str) -> bool:
         f"if [ -n \"$P\" ]; then kill -TERM -- -$P 2>/dev/null || kill -TERM $P 2>/dev/null; sleep 3; "
         f"kill -KILL -- -$P 2>/dev/null || kill -KILL $P 2>/dev/null; fi; "
         f"pkill -KILL -f {q} 2>/dev/null; true", timeout=60)
-    out = gpu_pod.ssh("pgrep -f 'python3 -u pod_job.py' >/dev/null && echo busy || echo free", timeout=60)
-    return out.strip().endswith("free")
+    return not job_running()
