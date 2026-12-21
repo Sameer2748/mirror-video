@@ -329,8 +329,7 @@ def _pod_free(pod):
         return False
     gpu_pod.bind(tgt)
     try:
-        out = gpu_pod.ssh("pgrep -f 'python3 -u pod_job.py' >/dev/null && echo busy || echo free", timeout=60)
-        return out.strip().endswith("free")
+        return not podjob.job_running()
     except Exception:
         return False
     finally:

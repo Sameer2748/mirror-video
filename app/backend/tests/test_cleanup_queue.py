@@ -12,6 +12,13 @@ KEEP = {"id": "k", "name": "subtitle-platform-keep-1", "status": "RUNNING", "kee
         "ports": [{"ip": "1.1.1.1", "port": 22}]}
 
 
+def test_busy_check_matches_the_job_and_not_the_checker():
+    from dubstudio.cleanup.podjob import cmdline_is_job
+    assert cmdline_is_job(b"python3\x00-u\x00pod_job.py\x00")
+    assert not cmdline_is_job(b"bash\x00-c\x00pgrep -f python3 -u pod_job.py >/dev/null && echo busy || echo free")
+    assert not cmdline_is_job(b"python3\x00-c\x00looking for python3 -u pod_job.py")
+
+
 @pytest.fixture()
 def db(tmp_path, monkeypatch):
     d = DB(tmp_path / "c.db")
