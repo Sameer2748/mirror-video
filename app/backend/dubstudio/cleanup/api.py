@@ -121,13 +121,28 @@ def put_settings(body: dict):
     return get_settings()
 
 
+def _show_name(batch):
+    pol = _policy_dict((batch or {}).get("policy"))
+    return (pol.get("show_name") or (batch or {}).get("show_code") or "").strip()
+
+
+def _with_show(batch):
+    if not batch:
+        return batch
+    batch["policy"] = _policy_dict(batch.get("policy"))
+    batch["show_name"] = _show_name(batch)
+    return batch
+
+
 @router.get("/batches")
 def list_batches():
     d = db()
     rows = d.q("SELECT * FROM cleanup_batches ORDER BY id DESC LIMIT 80")
     for r in rows:
+        _with_show(r)
         r["counts"] = {x["state"]: x["n"] for x in d.q(
             "SELECT state, COUNT(*) AS n FROM cleanup_episodes WHERE batch_id=? GROUP BY state", (r["id"],))}
+        r["episodes"] = (d.one("SELECT COUNT(*) AS n FROM cleanup_episodes WHERE batch_id=?", (r["id"],)) or {}).get("n") or 0
     return rows
 
 
@@ -137,12 +152,63 @@ def get_batch(bid: int):
     b = d.one("SELECT * FROM cleanup_batches WHERE id=?", (bid,))
     if not b:
         raise HTTPException(404, "batch not found")
+    _with_show(b)
     eps = d.q("SELECT * FROM cleanup_episodes WHERE batch_id=? ORDER BY number, id", (bid,))
     b["episodes"] = [_decorate(e) for e in eps]
     b["counts"] = {}
     for e in eps:
         b["counts"][e["state"]] = b["counts"].get(e["state"], 0) + 1
     return b
+
+
+@router.get("/queue")
+def cleanup_queue():
+    """Which episodes have a cleaning machine, and which are still waiting."""
+    d = db()
+    rows = d.q(
+        "SELECT e.*, b.policy AS batch_policy FROM cleanup_episodes e "
+        "JOIN cleanup_batches b ON b.id=e.batch_id "
+        "WHERE e.state IN ('QUEUED','ASSIGNED','RUNNING') ORDER BY e.id")
+    working, queued = [], []
+    by_pod = {}
+    for e in rows:
+        job = scheduler._job(e)
+        item = {
+            "id": e["id"], "batch_id": e["batch_id"], "show_code": e.get("show_code") or "",
+            "show_name": _show_name({"show_code": e.get("show_code"), "policy": e.get("batch_policy")}),
+            "number": e["number"], "state": e["state"], "progress": e.get("progress") or 0,
+            "message": e.get("message") or "", "pod_name": job.get("pod_name") or "",
+        }
+        if e["state"] == "QUEUED":
+            queued.append(item)
+        else:
+            working.append(item)
+            if item["pod_name"]:
+                by_pod[item["pod_name"]] = item
+    pods = []
+    gpu_error = ""
+    try:
+        listed = orchestrate.public_pods()
+        pods = listed.get("pods") or []
+        gpu_error = listed.get("error") or ""
+    except Exception as ex:
+        gpu_error = str(ex)[:200]
+    machines = []
+    seen = set()
+    for p in pods:
+        name = p.get("name") or ""
+        seen.add(name)
+        machines.append({
+            "name": name, "status": p.get("status") or "", "gpu": p.get("gpu") or "",
+            "keep": bool(p.get("keep")), "episode": by_pod.get(name),
+        })
+    for name, item in by_pod.items():
+        if name not in seen:
+            machines.append({"name": name, "status": "RUNNING", "gpu": "", "keep": False, "episode": item})
+    return {
+        "machines": machines, "working": working, "queued": queued,
+        "elastic": scheduler.snapshot(d), "gpu_error": gpu_error,
+    }
 
 
 @router.get("/batches/{bid}/results.xlsx")
@@ -181,10 +247,14 @@ async def apply_import(import_id: str, file: UploadFile = File(...),
         defaults_d["caption_style"] = normalize_style(defaults_d.get("caption_style") or "auto", allow_auto=True)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    show_name = str(defaults_d.get("show_name") or defaults_d.get("show_id") or "").strip()
+    if show_name:
+        defaults_d["show_name"] = show_name
+        defaults_d["show_id"] = defaults_d.get("show_id") or show_name
     parsed = sheet.parse_rows(data, file.filename or "", tab, defaults_d, allow_file=allow_file)
     d = db()
     t = now()
-    bid = d.insert("cleanup_batches", show_code=(defaults_d.get("show_id") or ""),
+    bid = d.insert("cleanup_batches", show_code=(defaults_d.get("show_id") or show_name or ""),
                    import_hash=import_id, policy=defaults_d, state="imported", created=t)
     n = 0
     for rec in parsed["ok"]:

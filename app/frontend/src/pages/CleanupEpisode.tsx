@@ -6,7 +6,7 @@ import { ErrorBox } from "../ui";
 type Review = { id: number; cue_or_frame?: string; reason?: string; decision?: string | null; mask_version?: number };
 
 type Episode = {
-  id: number; number: number; show_code?: string; state: string; message?: string; reason?: string;
+  id: number; batch_id?: number; number: number; show_code?: string; state: string; message?: string; reason?: string;
   hits?: number; flags?: number; cue_count?: number; frames_checked?: number; progress?: number;
   cleaned_url?: string; geometry_url?: string; qc_url?: string;
   public_cleaned?: string; public_geometry?: string; public_qc?: string; preview_url?: string;
@@ -63,7 +63,7 @@ export default function CleanupEpisode() {
     <div className="page">
       <div className="page-head">
         <div>
-          <Link to="/cleanup" className="muted small-text">← Cleanup</Link>
+          <Link to={ep?.batch_id ? `/cleanup/shows/${ep.batch_id}` : "/cleanup"} className="muted small-text">← Show</Link>
           <h1>Cleanup · {ep?.show_code || "—"} EP{ep?.number ?? eid}</h1>
           <div className="page-sub">
             Burned-in subtitles removed on a subtitle-platform L40S. Every output is on R2.

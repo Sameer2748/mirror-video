@@ -85,6 +85,42 @@ def test_import_sheet_and_results(env, tmp_path, monkeypatch):
     assert c.get(body["cleaned_url"]).status_code == 200
 
 
+def test_cleanup_queue_lists_waiting_and_working(env, tmp_path):
+    c = env["client"]
+    sheet = tmp_path / "clean.csv"
+    sheet.write_text(
+        "Episode number,Source video\n"
+        "18,https://example.com/ep18.mp4\n"
+        "19,https://example.com/ep19.mp4\n",
+        encoding="utf-8",
+    )
+    data = sheet.read_bytes()
+    preview = c.post("/api/cleanup/imports", files={"file": ("clean.csv", data, "text/csv")})
+    assert preview.status_code == 200, preview.text
+    applied = c.post(
+        f"/api/cleanup/imports/{preview.json()['import_id']}/apply",
+        files={"file": ("clean.csv", data, "text/csv")},
+        data={"defaults": json.dumps({"show_name": "BTR FR US", "caption_style": "auto"})},
+    )
+    assert applied.status_code == 200, applied.text
+    bid = applied.json()["batch_id"]
+    batch = c.get(f"/api/cleanup/batches/{bid}").json()
+    assert batch["show_name"] == "BTR FR US"
+    eps = batch["episodes"]
+    from dubstudio.cleanup import api as capi
+    d = capi.db()
+    d.update("cleanup_episodes", eps[0]["id"], state="QUEUED", message="waiting for an L40S")
+    d.update("cleanup_episodes", eps[1]["id"], state="RUNNING", message="cleaning",
+             job=json.dumps({"pod_name": "subtitle-platform-keep-1"}))
+    q = c.get("/api/cleanup/queue")
+    assert q.status_code == 200, q.text
+    body = q.json()
+    assert [r["number"] for r in body["queued"]] == [18]
+    assert body["working"][0]["number"] == 19
+    assert body["working"][0]["pod_name"] == "subtitle-platform-keep-1"
+    assert body["working"][0]["show_name"] == "BTR FR US"
+
+
 def test_cleanup_object_key_has_no_spaces(monkeypatch):
     monkeypatch.setenv("R2_PREFIX", "dub-studio-mac")
     from dubstudio.cleanup import api as capi
