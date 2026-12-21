@@ -4186,6 +4186,7 @@ class Runner:
 
     def _skip_bookends_job(self, by):
         if not envfile.skip_bookends():
+            self._restore_bookends_job(by)
             return
         sj = by.get("bookends")
         if sj and sj["status"] not in DONE:
@@ -4194,6 +4195,25 @@ class Runner:
             fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
             if fresh:
                 by["bookends"] = fresh
+
+    def _restore_bookends_job(self, by):
+        """Put Opening back when the skip flag is off and this run has not rendered yet.
+
+        The skip marked bookends done-as-skipped as soon as the episode started, even
+        before render. Those rows must wait again or the next render would keep the
+        skip. A run that already rendered stays as it is."""
+        sj = by.get("bookends")
+        if not sj or sj.get("status") != "skipped":
+            return
+        if (sj.get("message") or "") != "opening/ending skipped":
+            return
+        render = by.get("render") or {}
+        if render.get("status") in DONE or render.get("status") == "running":
+            return
+        self._set(sj, status="waiting", progress=0, started=None, finished=None, message="")
+        fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
+        if fresh:
+            by["bookends"] = fresh
 
     @staticmethod
     def _file_from_before(path, show=None, ep=None):
@@ -4330,6 +4350,7 @@ class Runner:
                          (j["episode_id"], j["run"]))
         by = {x["step"]: x for x in jobs}
         self._skip_en_subs_job(by)
+        self._skip_bookends_job(by)
 
         work = (j["params"] or {}).get("ctx", {}).get("W") or ep["work_dir"]
         if not Path(work, "config.json").exists() or not Path(work, "manifest_groups.json").exists():

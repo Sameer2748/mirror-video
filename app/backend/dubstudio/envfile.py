@@ -55,7 +55,7 @@ def skip_en_subs():
 
 
 def skip_bookends():
-    """Do not add a source opening/ending. The clean master is the render itself."""
+    """Skip the Opening step. Live keeps the unused source opening and leaves the ending off."""
     return flag("DUBSTUDIO_SKIP_BOOKENDS", False)
 
 

@@ -449,8 +449,7 @@ def test_retrying_transitions_rebuilds_the_video_first(tmp_path):
 
 
 def test_skip_bookends_omits_opening_from_the_render_tail(tmp_path, monkeypatch):
-    """Owner: no source opening/ending on the finished video. Bookends used to fail the
-    whole tail looking for the English sentences SRT."""
+    """The skip flag still omits Opening when it is explicitly on."""
     monkeypatch.setenv("DUBSTUDIO_SKIP_BOOKENDS", "1")
     from dubstudio import cloud
     from dubstudio.runner import Runner
@@ -468,6 +467,72 @@ def test_skip_bookends_omits_opening_from_the_render_tail(tmp_path, monkeypatch)
     assert "c['opening_s'] = 0" in clean_cmd[2]
     (tmp_path / "video_groups_nosubs.mp4").write_bytes(b"v")
     assert r._tail_from("transitions", tmp_path) == "render"
+
+
+def test_opening_stays_on_the_render_tail_and_the_ending_stays_off(tmp_path, monkeypatch):
+    """Live keeps the unused source opening. Bookends writes opening_s; clean_master must not wipe it."""
+    monkeypatch.delenv("DUBSTUDIO_SKIP_BOOKENDS", raising=False)
+    from dubstudio import cloud
+    from dubstudio.runner import Runner
+    r = Runner.__new__(Runner)
+    by = {s: {"id": i, "step": s, "status": "waiting",
+              "params": {"cmd": ["{py}", "dubstitch.py", s, "--no-ending"] if s == "bookends"
+                         else ["{py}", s]}}
+          for i, s in enumerate(cloud.CHAIN)}
+    named, _ = r._tail_commands({"id": 1, "step": "render"}, by, tmp_path)
+    names = [n for n, _ in named]
+    assert "bookends" in names
+    assert names[names.index("bookends") + 1] == "trans_plan"
+    assert names[names.index("transitions") - 1] == "clean_master"
+    assert "--no-ending" in dict(named)["bookends"]
+    clean_cmd = dict(named)["clean_master"]
+    assert "c['opening_s'] = 0" not in clean_cmd[2]
+    (tmp_path / "video_groups_nosubs.mp4").write_bytes(b"v")
+    assert r._tail_from("transitions", tmp_path) == "bookends"
+
+
+def test_skipped_opening_comes_back_if_this_run_has_not_rendered(tmp_path, monkeypatch):
+    """Skip marked Opening skipped at the start of the episode. Turning the skip off
+    must put that row back to waiting, or the page would still say opening skipped."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.delenv("DUBSTUDIO_SKIP_BOOKENDS", raising=False)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="WOBM", code="WOBMESP", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=588, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="waiting",
+              needs=[], resource="cpu")
+    bid = db.insert("jobs", episode_id=eid, run=1, step="bookends", ord=2, status="skipped",
+                    needs=["render"], resource="cpu", message="opening/ending skipped")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    by = {row["step"]: row for row in db.q("SELECT * FROM jobs WHERE episode_id=?", (eid,))}
+    r._skip_bookends_job(by)
+    assert db.one("SELECT status, message FROM jobs WHERE id=?", (bid,)) == {
+        "status": "waiting", "message": ""}
+
+
+def test_skipped_opening_stays_skipped_after_this_run_already_rendered(tmp_path, monkeypatch):
+    """A finished skip-era render is left alone. The next Render press plans Opening again."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.delenv("DUBSTUDIO_SKIP_BOOKENDS", raising=False)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="IMTS", code="IMTSDEUS", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=358, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="done",
+              needs=[], resource="cpu")
+    bid = db.insert("jobs", episode_id=eid, run=1, step="bookends", ord=2, status="skipped",
+                    needs=["render"], resource="cpu", message="opening/ending skipped")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    by = {row["step"]: row for row in db.q("SELECT * FROM jobs WHERE episode_id=?", (eid,))}
+    r._skip_bookends_job(by)
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (bid,))
+    assert row["status"] == "skipped"
+    assert row["message"] == "opening/ending skipped"
 
 
 def test_skip_en_subs_omits_the_english_burn_from_the_render_tail(tmp_path, monkeypatch):
