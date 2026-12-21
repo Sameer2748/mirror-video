@@ -513,6 +513,53 @@ def test_skipped_opening_comes_back_if_this_run_has_not_rendered(tmp_path, monke
         "status": "waiting", "message": ""}
 
 
+def test_skipped_opening_stays_skipped_when_this_run_render_failed(tmp_path, monkeypatch):
+    """A failed render must not reopen Opening. That started a tail with no finished cut."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.delenv("DUBSTUDIO_SKIP_BOOKENDS", raising=False)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="TBK", code="TBK", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=235, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=eid, run=1, step="render", ord=1, status="failed",
+              needs=[], resource="cpu", message="wait_review: wait_review failed")
+    bid = db.insert("jobs", episode_id=eid, run=1, step="bookends", ord=2, status="skipped",
+                    needs=["render"], resource="cpu", message="opening/ending skipped")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    by = {row["step"]: row for row in db.q("SELECT * FROM jobs WHERE episode_id=?", (eid,))}
+    r._skip_bookends_job(by)
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (bid,))
+    assert row["status"] == "skipped"
+    assert row["message"] == "opening/ending skipped"
+
+
+def test_skipped_opening_stays_skipped_when_the_live_pack_already_left_it_out(tmp_path, monkeypatch):
+    """An in-flight pack built while Opening was skipped must finish that way."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.delenv("DUBSTUDIO_SKIP_BOOKENDS", raising=False)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="WOBM", code="WOBMESP", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=590, status="processing",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    db.insert("jobs", episode_id=eid, run=1, step="mksrt_dub", ord=1, status="running",
+              needs=[], resource="cpu",
+              params={"cloud_watch": {"covered": ["render", "verify", "transitions"]}})
+    db.insert("jobs", episode_id=eid, run=1, step="render", ord=2, status="waiting",
+              needs=[], resource="cpu")
+    bid = db.insert("jobs", episode_id=eid, run=1, step="bookends", ord=3, status="skipped",
+                    needs=["render"], resource="cpu", message="opening/ending skipped")
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    by = {row["step"]: row for row in db.q("SELECT * FROM jobs WHERE episode_id=?", (eid,))}
+    r._skip_bookends_job(by)
+    row = db.one("SELECT status, message FROM jobs WHERE id=?", (bid,))
+    assert row["status"] == "skipped"
+    assert row["message"] == "opening/ending skipped"
+
+
 def test_skipped_opening_stays_skipped_after_this_run_already_rendered(tmp_path, monkeypatch):
     """A finished skip-era render is left alone. The next Render press plans Opening again."""
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)

@@ -4208,7 +4208,13 @@ class Runner:
         if (sj.get("message") or "") != "opening/ending skipped":
             return
         render = by.get("render") or {}
-        if render.get("status") in DONE or render.get("status") == "running":
+        # Only a render that has not started. A failed or parked render must stay
+        # where it is, or Opening would start a tail with no finished cut.
+        if render.get("status") != "waiting":
+            return
+        pack = ((by.get("mksrt_dub") or {}).get("params") or {}).get("cloud_watch") or {}
+        covered = pack.get("covered") or []
+        if covered and "bookends" not in covered:
             return
         self._set(sj, status="waiting", progress=0, started=None, finished=None, message="")
         fresh = self.db.one("SELECT * FROM jobs WHERE id=?", (sj["id"],))
