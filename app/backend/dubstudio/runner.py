@@ -176,6 +176,7 @@ class Runner:
         self._file_wait_at = {}
         self._retried_producer = set()
         self._job_threads = {}  # job id -> Thread; watchdog only retries when this is dead
+        self._link_import_threads = {}  # link import id -> download Thread
         self._cpu_farm_empty_since = None
 
     # ---------- lifecycle ----------
@@ -1643,6 +1644,7 @@ class Runner:
         the episode join the normal processing line. A newer sheet row for the same episode replaces an
         older one that has not started."""
         try:
+            self._free_stuck_link_import()
             if self.db.one("SELECT id FROM link_imports WHERE status='running'"):
                 return
             waiting = self.db.q("SELECT * FROM link_imports WHERE status='waiting' ORDER BY id")
@@ -1659,7 +1661,30 @@ class Runner:
                                message="replaced by a newer sheet row")
         row = next(r for r in waiting if r["id"] == newest.get(r["episode_id"]))
         self.db.update("link_imports", row["id"], status="running", started=now(), message="bringing the files down")
-        threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True).start()
+        th = threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True)
+        self._link_import_threads[row["id"]] = th
+        th.start()
+
+    LINK_IMPORT_MAX_S = 45 * 60
+
+    def _free_stuck_link_import(self):
+        """A download that died or ran too long must not hold the only download slot."""
+        row = self.db.one("SELECT * FROM link_imports WHERE status='running' ORDER BY id")
+        if not row:
+            return
+        th = self._link_import_threads.get(row["id"])
+        started = row.get("started") or 0
+        age = now() - started if started else 0
+        alive = th is not None and th.is_alive()
+        if alive and age < self.LINK_IMPORT_MAX_S:
+            return
+        self._link_import_threads.pop(row["id"], None)
+        if age >= self.LINK_IMPORT_MAX_S:
+            self.db.update("link_imports", row["id"], status="failed", finished=now(),
+                           message="download slot timed out")
+        else:
+            self.db.update("link_imports", row["id"], status="waiting", started=None,
+                           message="download stopped; waiting for the download slot")
 
     def _run_link_import(self, iid):
         from . import linksheet
@@ -1694,6 +1719,8 @@ class Runner:
                            message="files are in; the episode joined the processing line")
         except Exception as ex:
             self.db.update("link_imports", iid, status="failed", finished=now(), message=str(ex)[:300])
+        finally:
+            self._link_import_threads.pop(iid, None)
         self.wake.set()
 
     # ---------- loop ----------
