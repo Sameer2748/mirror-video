@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 from dubstudio.db import DB
@@ -166,6 +167,51 @@ def test_leftover_check_row_closes_when_final_check_already_passed(tmp_path, mon
         db.update("jobs", db.one("SELECT id FROM jobs WHERE step=?", (step,))["id"], status="done")
     r._episode_status()
     assert db.one("SELECT status FROM episodes WHERE id=?", (eid,))["status"] == "done"
+
+
+def test_dead_download_thread_frees_the_download_slot(tmp_path, monkeypatch):
+    """A running download whose thread is gone must not block the next episode."""
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="KOTU", code="KOTU", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=18, status="new",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    from dubstudio.db import now
+    iid = db.insert("link_imports", show_id=sid, episode_id=eid, number=18,
+                    src_url="https://example.test/v", audio_url="https://example.test/a",
+                    script_url="", status="running", message="downloading the src video",
+                    created=now(), started=now())
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    r._free_stuck_link_import()
+    row = db.one("SELECT status, message FROM link_imports WHERE id=?", (iid,))
+    assert row["status"] == "waiting"
+    assert "download slot" in row["message"]
+
+
+def test_download_slot_times_out_a_download_that_never_finishes(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = db.insert("shows", name="KOTU", code="KOTU", folder=str(tmp_path), profile={})
+    eid = db.insert("episodes", show_id=sid, number=18, status="new",
+                    work_dir=str(tmp_path), output_dir=str(tmp_path))
+    iid = db.insert("link_imports", show_id=sid, episode_id=eid, number=18,
+                    src_url="https://example.test/v", audio_url="https://example.test/a",
+                    script_url="", status="running", message="downloading the src video",
+                    created=1, started=1)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    hold = threading.Event()
+    th = threading.Thread(target=hold.wait, daemon=True)
+    th.start()
+    r._link_import_threads[iid] = th
+    r._free_stuck_link_import()
+    hold.set()
+    row = db.one("SELECT status, message FROM link_imports WHERE id=?", (iid,))
+    assert row["status"] == "failed"
+    assert row["message"] == "download slot timed out"
 
 
 def test_empty_machine_check_fail_closes_when_masters_are_in_r2(tmp_path, monkeypatch):
