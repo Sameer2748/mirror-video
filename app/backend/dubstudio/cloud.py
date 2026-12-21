@@ -1230,6 +1230,33 @@ def _keep_or_fail_empty_lip_pieces(empty, cuts, nets, duration_s, log):
     return kept
 
 
+def _lip_script_dir():
+    here = Path(__file__).resolve()
+    for folder in (here.parents[1] / "pipeline_tools", here.parents[3] / "pipeline_tools"):
+        if (folder / "lipgpu.py").is_file() and (folder / "lipfast.py").is_file():
+            return folder
+    return None
+
+
+def lip_script_inputs(show, ep):
+    """Today's lipgpu/lipfast/lipdetect, so a cloud lip piece does not run the older image copy."""
+    folder = _lip_script_dir()
+    if folder is None or not show or not ep:
+        return {}
+    urls = {}
+    try:
+        for name in ("lipgpu.py", "lipfast.py", "lipdetect.py"):
+            src = folder / name
+            if not src.is_file():
+                continue
+            key = storage.work_key(show, ep, f"lips_cloud/scripts/{name}")
+            storage.put_file(src, key)
+            urls[name[:-3]] = storage.presign(key, SIGN_S)
+    except Exception:
+        return {}
+    return urls
+
+
 def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=None, tries=3, release_log=None,
              defer_wait=False):
     """Scan the whole source video on rented machines and write `<work>/lips_nets` exactly as the local step would.
@@ -1253,10 +1280,11 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
     hard_tries = 0
     while todo and hard_tries < tries and time.time() - t0 < 7200:
         video = storage.presign(key, SIGN_S)                            # fresh links for each attempt
+        scripts = lip_script_inputs(show, ep)
         jobs = {}
         for i, mine in todo:
             ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{i:02d}.tar.gz")
-            jid = submit({"step": "lip_scan", "inputs": {"video": video},
+            jid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
                           "args": {"ranges": mine, "device": "cpu"},
                           "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
             log(f"lip piece {i}: sent to a rented cpu machine (job {jid})")
@@ -1313,8 +1341,9 @@ def lip_scan(db, show, ep, duration_s, n_pieces=None, log=print, on_progress=Non
             break
         log(f"{len(empty)} piece(s) came back empty; scanning them again")
         video = storage.presign(key, SIGN_S)
+        scripts = lip_script_inputs(show, ep)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra_i + extra:02d}.tar.gz")
-        jid = submit({"step": "lip_scan", "inputs": {"video": video},
+        jid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
                       "args": {"ranges": empty, "device": "cpu"},
                       "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
         log(f"lip empty pieces: sent to a rented cpu machine (job {jid})")
@@ -1401,14 +1430,10 @@ def lip_scan_tick(show, ep, watch, log=print):
         worker_s += (st.get("executionTime") or 0) / 1000
     new_ids = [jid for jid in (snap.get("pending") or []) if jid not in failed]
     new_pieces = {jid: pieces[jid] for jid in new_ids if jid in pieces}
-    empty_audio = []
     gave_up = []
     piece_tries = {str(k): int(v) for k, v in (watch.get("piece_tries") or {}).items()}
     max_tries = max(1, int(envfile.number("DUBSTUDIO_LIP_PIECE_TRIES", 3)))
     for jid, reason in failed.items():
-        if _lip_empty_audio_crash(reason):
-            empty_audio.append(reason)
-            continue
         meta = pieces.get(jid) or {}
         i, mine, ok = meta.get("i"), meta.get("ranges"), meta.get("ok")
         if i is None or mine is None:
@@ -1420,18 +1445,15 @@ def lip_scan_tick(show, ep, watch, log=print):
             continue
         piece_tries[str(i)] = tries + 1
         video = storage.presign(video_key, SIGN_S)
+        scripts = lip_script_inputs(show, ep)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_piece_{int(i):02d}.tar.gz")
-        nid = submit({"step": "lip_scan", "inputs": {"video": video},
+        nid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
                       "args": {"ranges": mine, "device": "cpu"},
                       "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
         log(f"lip piece {i}: sent again ({str(reason)[:80]}) (job {nid})")
         new_pieces[nid] = {"i": i, "ranges": mine, "ok": ok}
         new_ids.append(nid)
         retries += 1
-    if empty_audio and not new_ids:
-        raise RuntimeError(
-            "lip scan crashed because a 15s window had no audio samples "
-            "(empty soundtrack slice). Re-upload the source video with a real soundtrack.")
     if gave_up and not new_ids and not collected:
         raise RuntimeError(
             "lip scan pieces kept failing on the rented machines "
@@ -1456,8 +1478,9 @@ def lip_scan_tick(show, ep, watch, log=print):
         extra = int(watch.get("empty_tries") or 0)
         log(f"{len(empty)} piece(s) came back empty; scanning them again")
         video = storage.presign(video_key, SIGN_S)
+        scripts = lip_script_inputs(show, ep)
         ok = storage.work_key(show, ep, f"lips_cloud/{send}_empty_{extra:02d}.tar.gz")
-        nid = submit({"step": "lip_scan", "inputs": {"video": video},
+        nid = submit({"step": "lip_scan", "inputs": {"video": video, **scripts},
                       "args": {"ranges": empty, "device": "cpu"},
                       "outputs": {"result": storage.presign(ok, SIGN_S, method="PUT")}})
         watch["ids"] = [nid]
