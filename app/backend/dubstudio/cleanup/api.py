@@ -161,6 +161,31 @@ def get_batch(bid: int):
     return b
 
 
+@router.delete("/batches/{bid}")
+def remove_batch(bid: int):
+    """Remove this cleaning show from the list. Cleaned files on R2 are left in place."""
+    d = db()
+    b = d.one("SELECT * FROM cleanup_batches WHERE id=?", (bid,))
+    if not b:
+        raise HTTPException(404, "batch not found")
+    try:
+        pods = orchestrate.list_cleanup_pods()
+    except orchestrate.OrchestrateError:
+        pods = []
+    eps = d.q("SELECT * FROM cleanup_episodes WHERE batch_id=?", (bid,))
+    for e in eps:
+        if e["state"] in ("QUEUED", "RETRY_WAIT", "ASSIGNED", "RUNNING", "NEEDS_REVIEW", "REVIEW"):
+            scheduler.cancel(d, e, pods)
+    ids = [e["id"] for e in eps]
+    for eid in ids:
+        d.ex("DELETE FROM cleanup_reviews WHERE episode_id=?", (eid,))
+    d.ex("DELETE FROM cleanup_events WHERE batch_id=?", (bid,))
+    d.ex("DELETE FROM cleanup_episodes WHERE batch_id=?", (bid,))
+    d.ex("DELETE FROM cleanup_batches WHERE id=?", (bid,))
+    _event(d, type="batch.removed", payload={"batch_id": bid, "show": b.get("show_code") or "", "episodes": len(ids)})
+    return {"ok": True, "batch_id": bid, "episodes": len(ids)}
+
+
 @router.get("/queue")
 def cleanup_queue():
     """Which episodes have a cleaning machine, and which are still waiting."""

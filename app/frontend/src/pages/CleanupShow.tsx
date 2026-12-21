@@ -74,6 +74,17 @@ export default function CleanupShow() {
     catch (e: any) { setErr(e.message); } finally { setBusy(""); }
   }
 
+  async function removeShow() {
+    if (!show) return;
+    const name = show.show_name || show.show_code || `Show ${show.id}`;
+    if (!confirm(`Remove ${name} from cleaning?\n\nThe show leaves this list. Cleaned files already stored are not deleted.`)) return;
+    setBusy("remove"); setErr(null);
+    try {
+      await api.del(`/api/cleanup/batches/${show.id}`);
+      nav("/cleanup");
+    } catch (e: any) { setErr(e.message); setBusy(""); }
+  }
+
   if (!show) return <div className="page">{err ? <ErrorBox error={err} /> : <div className="muted">Loading…</div>}</div>;
 
   const name = show.show_name || show.show_code || `Show ${show.id}`;
@@ -102,6 +113,9 @@ export default function CleanupShow() {
             </button>
           )}
           <a className="button" href={`/api/cleanup/batches/${show.id}/results.xlsx`}>Download results sheet</a>
+          <button className="ghost danger" disabled={!!busy} onClick={removeShow}>
+            {busy === "remove" ? "Removing…" : "Remove show"}
+          </button>
         </div>
       </div>
       <ErrorBox error={err} />

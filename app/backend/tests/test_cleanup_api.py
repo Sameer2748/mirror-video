@@ -121,6 +121,25 @@ def test_cleanup_queue_lists_waiting_and_working(env, tmp_path):
     assert body["working"][0]["show_name"] == "BTR FR US"
 
 
+def test_remove_cleanup_show_drops_the_list_row(env, tmp_path):
+    c = env["client"]
+    sheet = tmp_path / "clean.csv"
+    sheet.write_text("Episode number,Source video\n90,https://example.com/ep90.mp4\n", encoding="utf-8")
+    data = sheet.read_bytes()
+    preview = c.post("/api/cleanup/imports", files={"file": ("clean.csv", data, "text/csv")})
+    applied = c.post(
+        f"/api/cleanup/imports/{preview.json()['import_id']}/apply",
+        files={"file": ("clean.csv", data, "text/csv")},
+        data={"defaults": json.dumps({"show_name": "BTR FR US", "caption_style": "auto"})},
+    )
+    bid = applied.json()["batch_id"]
+    gone = c.delete(f"/api/cleanup/batches/{bid}")
+    assert gone.status_code == 200, gone.text
+    assert gone.json()["ok"] is True
+    assert c.get(f"/api/cleanup/batches/{bid}").status_code == 404
+    assert all(b["id"] != bid for b in c.get("/api/cleanup/batches").json())
+
+
 def test_cleanup_object_key_has_no_spaces(monkeypatch):
     monkeypatch.setenv("R2_PREFIX", "dub-studio-mac")
     from dubstudio.cleanup import api as capi
