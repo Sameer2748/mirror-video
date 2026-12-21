@@ -59,7 +59,9 @@ class FakeCloud:
 
     def submit(self, job):
         jid = f"job{len(self.jobs)}"
-        key = job["outputs"]["result"].split("r2/", 1)[1]
+        out = job.get("outputs") or {}
+        url = out.get("work") or out.get("result")
+        key = url.split("r2/", 1)[1]
         self.jobs[jid] = (job["args"]["ranges"], key)
         return jid
 
@@ -98,6 +100,7 @@ class FakeCloud:
         monkeypatch.setattr(cloud, "ensure_input_in_cloud", lambda *a, **k: "input/video.mp4")
         monkeypatch.setattr(cloud.storage, "presign", lambda key, *a, **k: f"https://r2/{key}")
         monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: str(rel))
+        monkeypatch.setattr(cloud.storage, "put_file", lambda p, key: (self.bucket / key).parent.mkdir(parents=True, exist_ok=True) or (self.bucket / key).write_bytes(Path(p).read_bytes()))
         monkeypatch.setattr(cloud.storage, "download", self.download)
         return self
 
@@ -3009,6 +3012,8 @@ def test_lip_scan_tick_does_not_resubmit_empty_audio_crash(tmp_path, ep, monkeyp
     sent = []
     monkeypatch.setattr(cloud, "submit", lambda *a, **k: sent.append(1) or "new")
     monkeypatch.setattr(cloud.storage, "presign", lambda *a, **k: "https://r2/x")
+    monkeypatch.setattr(cloud.storage, "work_key", lambda show, ep, rel: str(rel))
+    monkeypatch.setattr(cloud.storage, "put_file", lambda *a, **k: None)
     monkeypatch.setattr(cloud, "lip_script_inputs", lambda *a, **k: {})
     watch = {"n_pieces": 8, "ids": [f"j{i}" for i in range(8)], "video_key": "input/video.mp4", "send": "s",
              "pieces": {f"j{i}": {"i": i, "ranges": [[i * 15, i * 15 + 15]], "ok": "k"} for i in range(8)}}
