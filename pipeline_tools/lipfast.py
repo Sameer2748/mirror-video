@@ -103,17 +103,50 @@ def run_range(t0, t1, video, nets, det_kind, every, batch, size, yunet_path, yco
     model, head, det = nets
     T = timing if timing is not None else {}
     t = time.time(); dur = t1 - t0
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-threads", "0", "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video, "-vf",
-                          f"fps={FPS},scale={size}:{size}:force_original_aspect_ratio=decrease,pad={size}:{size}:(ow-iw)/2:(oh-ih)/2",
-                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
-    frames = np.frombuffer(raw, np.uint8).reshape(-1, size, size, 3)
+    vf = f"fps={FPS},scale={size}:{size}:force_original_aspect_ratio=decrease,pad={size}:{size}:(ow-iw)/2:(oh-ih)/2"
+    frame_n = size * size * 3
+
+    def _decode(accurate):
+        cmd = ["ffmpeg", "-v", "error", "-threads", "0"]
+        if accurate:
+            cmd += ["-i", video, "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}"]
+        else:
+            cmd += ["-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video]
+        cmd += ["-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        return subprocess.run(cmd, capture_output=True).stdout or b""
+
+    def _audio(accurate):
+        cmd = ["ffmpeg", "-v", "error"]
+        if accurate:
+            cmd += ["-i", video, "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}"]
+        else:
+            cmd += ["-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video]
+        cmd += ["-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
+        return subprocess.run(cmd, capture_output=True).stdout or b""
+
+    raw = _decode(False)
+    usable = (len(raw) // frame_n) * frame_n
+    if usable == 0:
+        raw = _decode(True)
+        usable = (len(raw) // frame_n) * frame_n
+    frames = (np.frombuffer(raw[:usable], np.uint8).reshape(-1, size, size, 3)
+              if usable else np.zeros((0, size, size, 3), np.uint8))
     want = max(1, int(round(dur * FPS)))
     if len(frames) > want:
         frames = frames[:want]
-    au = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}", "-i", video, "-vn", "-ac", "1", "-ar", "16000",
-                         "-f", "s16le", "-"], capture_output=True).stdout
-    audio = np.frombuffer(au, np.int16); n = len(frames)
+    au = _audio(False)
+    if not au:
+        au = _audio(True)
+    audio = np.frombuffer(au, np.int16) if au else np.zeros(0, np.int16)
+    n = len(frames)
+    need = int(round(max(n, 1) / FPS * 16000))
+    if len(audio) < need:
+        audio = np.pad(audio, (0, need - len(audio)))
     T["decode"] = T.get("decode", 0) + time.time() - t
+    if n == 0:
+        return dict(idx=-1, cls="range", text=f"{t0}-{t1}s", start_s=t0, end_s=t1, window=[round(t0, 3), round(t1, 3)],
+                    frames=0, faces_frames=0, tracks=[], scores=[], visual=[], intervals=[], intervals_visual=[],
+                    method=dict(det=det_kind, every=every, batch=batch, size=size), mouth=[], aperture=[])
     t = time.time(); mo, ap, mboxes = mesh_pass(frames); T["facemesh"] = T.get("facemesh", 0) + time.time() - t
     t = time.time(); idx = list(range(0, n, every))
     if det_kind == "s3fd": dd = s3fd_batch(det, frames, idx, batch=batch)

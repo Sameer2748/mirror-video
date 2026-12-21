@@ -245,7 +245,24 @@ def lip_scan(job_in):
     args = job_in.get("args", {})
     rngs = args.get("ranges") or ([args["range"]] if args.get("range") else None)
     out = f"{WORK}/lips_nets"
-    cmd = [PIPE_PY, f"{CODE}/scripts/lipgpu.py", "--video", f"{WORK}/video.mp4", "--out-dir", out,
+    script = f"{CODE}/scripts/lipgpu.py"
+    inputs = job_in.get("inputs") or {}
+    if inputs.get("lipgpu") and inputs.get("lipfast"):
+        # Image scripts can be older than the website. The job brings today's lipgpu/lipfast.
+        sdir = f"{WORK}/scripts"
+        os.makedirs(sdir, exist_ok=True)
+        src = f"{CODE}/scripts"
+        if os.path.isdir(src):
+            for name in os.listdir(src):
+                p = os.path.join(src, name)
+                if os.path.isfile(p):
+                    shutil.copy2(p, os.path.join(sdir, name))
+        fetch(inputs["lipgpu"], f"{sdir}/lipgpu.py")
+        fetch(inputs["lipfast"], f"{sdir}/lipfast.py")
+        if inputs.get("lipdetect"):
+            fetch(inputs["lipdetect"], f"{sdir}/lipdetect.py")
+        script = f"{sdir}/lipgpu.py"
+    cmd = [PIPE_PY, script, "--video", f"{WORK}/video.mp4", "--out-dir", out,
            "--talknet", f"{CODE}/third_party/TalkNet-ASD", "--device", args.get("device", "auto")]
     if rngs:
         with open(f"{WORK}/ranges.json", "w") as f:

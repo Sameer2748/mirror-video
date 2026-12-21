@@ -2795,10 +2795,12 @@ def cmd_transitions(a):
     def _fps(path):
         raw = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0",
                               path], capture_output=True, text=True).stdout.strip()
-        rate = raw.split("/")
+        # ffprobe csv=p=0 can leave a trailing comma: "30000/1001," (BOD DE withsubs EP10).
+        raw = raw.split(",")[0].strip()
+        rate = [p.strip() for p in raw.split("/")]
         if not raw or not rate[0]:
             raise RuntimeError(f"ffprobe has no frame rate for {path!r} (got {raw!r})")
-        return int(rate[0]) / int(rate[1]) if len(rate) == 2 else float(rate[0])
+        return int(rate[0]) / int(rate[1]) if len(rate) == 2 and rate[1] else float(rate[0])
     pad_vf = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
     def grab(path, t0, t1, zoom):
         """Frames of this take only, already the same size (and zoom) as the cut."""

@@ -3000,7 +3000,7 @@ def test_ghost_on_machine_when_that_farm_has_no_in_progress(monkeypatch):
 
 
 def test_lip_scan_tick_does_not_resubmit_empty_audio_crash(tmp_path, ep, monkeypatch):
-    """BTR FR 122/127: every piece IndexError on empty mfcc, UI sat at 0 of 8 while tickets piled up."""
+    """BTR FR 122/127: empty mfcc used to crash; retry the piece after the scan can pad that slice."""
     show, episode = ep
     reason = 'IndexError: index 0 is out of bounds for axis 0 with size 0'
     monkeypatch.setattr(cloud, "open_idle_count", lambda kind="cpu": 0)
@@ -3008,11 +3008,13 @@ def test_lip_scan_tick_does_not_resubmit_empty_audio_crash(tmp_path, ep, monkeyp
         "done": {}, "failed": {i: reason for i in ids}, "pending": [], "on_machine": 0, "waiting": 0})
     sent = []
     monkeypatch.setattr(cloud, "submit", lambda *a, **k: sent.append(1) or "new")
-    watch = {"n_pieces": 8, "ids": [f"j{i}" for i in range(8)],
+    monkeypatch.setattr(cloud.storage, "presign", lambda *a, **k: "https://r2/x")
+    monkeypatch.setattr(cloud, "lip_script_inputs", lambda *a, **k: {})
+    watch = {"n_pieces": 8, "ids": [f"j{i}" for i in range(8)], "video_key": "input/video.mp4", "send": "s",
              "pieces": {f"j{i}": {"i": i, "ranges": [[i * 15, i * 15 + 15]], "ok": "k"} for i in range(8)}}
-    with pytest.raises(RuntimeError, match="no audio samples"):
-        cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
-    assert not sent
+    out = cloud.lip_scan_tick(show, episode, watch, log=lambda m: None)
+    assert sent
+    assert out.get("pending") is True
 
 
 def test_whisper_writes_the_sentences_srt_that_words_reads_first(monkeypatch):
