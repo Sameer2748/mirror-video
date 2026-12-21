@@ -1703,16 +1703,18 @@ def heal_config_inputs(db, ep, W):
     if not isinstance(data, dict):
         return
     changed = False
-    for kind in INPUT_CONFIG_KEYS:
+    for kind in tuple(INPUT_CONFIG_KEYS) + ("src_srt", "dub_srt"):
         a = one("SELECT path FROM assets WHERE episode_id=? AND kind=? AND role='input'", (ep["id"], kind))
         local = (a or {}).get("path")
         if not local:
             continue
         cur = data.get(kind)
         workerish = isinstance(cur, str) and cur.startswith(("/work/", "/files/", "/out/", "/app/output/"))
+        missing_named = isinstance(cur, str) and "src_timed_to_media.srt" in cur and not Path(cur).is_file()
         # Masters are not on Render. Still point config at the asset path so the worker GET
         # uses the same name as the R2 object (EP103 mksrt looked at a leftover /files/F1/…).
-        if workerish or not (isinstance(cur, str) and Path(cur).is_file()):
+        # BTR FR 122 bookends opened /files/F5/src_timed_to_media.srt after that file was never uploaded.
+        if workerish or missing_named or not (isinstance(cur, str) and Path(cur).is_file()):
             data[kind] = local
             changed = True
     if changed:
