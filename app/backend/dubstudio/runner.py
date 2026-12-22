@@ -1659,13 +1659,19 @@ class Runner:
             if row["id"] != newest.get(row["episode_id"]):
                 self.db.update("link_imports", row["id"], status="failed", finished=now(),
                                message="replaced by a newer sheet row")
-        row = next(r for r in waiting if r["id"] == newest.get(r["episode_id"]))
+        # `started` of a waiting row is "not before": a file at Google's download limit, tried again later.
+        row = next((r for r in waiting if r["id"] == newest.get(r["episode_id"])
+                    and (r.get("started") or 0) <= now()), None)
+        if not row:
+            return
         self.db.update("link_imports", row["id"], status="running", started=now(), message="bringing the files down")
         th = threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True)
         self._link_import_threads[row["id"]] = th
         th.start()
 
     LINK_IMPORT_MAX_S = 45 * 60
+    DRIVE_QUOTA_WAIT_S = 60 * 60
+    DRIVE_QUOTA_GIVE_UP_S = 48 * 3600
 
     def _free_stuck_link_import(self):
         """A download that died or ran too long must not hold the only download slot."""
@@ -1717,6 +1723,14 @@ class Runner:
             self.submit(ep["id"])
             self.db.update("link_imports", iid, status="done", finished=now(),
                            message="files are in; the episode joined the processing line")
+        except linksheet.DriveQuota as ex:
+            # The next rows go on; this one comes back by itself. Failing it made the sheet look wrong.
+            if now() - (row.get("created") or now()) > self.DRIVE_QUOTA_GIVE_UP_S:
+                self.db.update("link_imports", iid, status="failed", finished=now(),
+                               message=f"{ex}. Still blocked after 2 days: make a copy of the file in Drive and use its link")
+            else:
+                self.db.update("link_imports", iid, status="waiting", started=now() + self.DRIVE_QUOTA_WAIT_S,
+                               message=f"{ex}. The link is fine; trying again every hour")
         except Exception as ex:
             self.db.update("link_imports", iid, status="failed", finished=now(), message=str(ex)[:300])
         finally:
