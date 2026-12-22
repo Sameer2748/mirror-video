@@ -1759,7 +1759,15 @@ def measure_source_sub_zoom(video, samples=48):
 
 def source_is_cleaned(work):
     """The source video is the subtitle-free copy from Cleaning, and its cleaning data is in the work folder."""
-    return os.path.isfile(os.path.join(work, "cleanup_geometry.json"))
+    p = os.path.join(work, "cleanup_geometry.json")
+    if not os.path.isfile(p):
+        return False
+    try:
+        mine = json.load(open(p, encoding="utf-8")).get("for_video")
+        src = json.load(open(os.path.join(work, "config.json"), encoding="utf-8")).get("src_video")
+    except (OSError, ValueError, AttributeError):
+        return True
+    return not mine or not src or os.path.basename(src) == mine     # another source was given since: not its data
 
 
 def _cleaned_renderer():

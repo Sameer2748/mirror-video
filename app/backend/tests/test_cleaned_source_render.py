@@ -93,6 +93,7 @@ def cleaned(env, monkeypatch):
     monkeypatch.setattr(storage, "get_bytes", lambda k: objects[k])
     monkeypatch.setattr(storage, "copy", lambda a, b: (objects.update({b: objects[a]}), {"size": len(objects[a])})[1])
     monkeypatch.setattr(storage, "delete", lambda k: objects.pop(k, None))
+    monkeypatch.setattr(storage, "put_bytes", lambda k, data, ctype="": objects.update({k: data}))
     monkeypatch.setattr(storage, "ensure_local", lambda show, ep, rel: (lambda p: p if p.exists() else None)(Path(ep["work_dir"]) / rel))
     monkeypatch.setattr(storage, "mirror", lambda show, ep, rel, background=True: None)
     monkeypatch.setattr(main, "proxy_make", lambda eid, force=False: {})

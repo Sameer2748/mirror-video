@@ -118,6 +118,7 @@ EXTRA_INDEXES = (
 
 # columns added after the first release (an existing library is upgraded in place, see DB._migrate)
 ADDED_COLUMNS = (("shows", "owner_id", "INTEGER REFERENCES users(id)"),
+                 ("link_imports", "clean_url", "TEXT"),             # the sheet's "cleaned data" link
                  ("episodes", "created_by", "INTEGER REFERENCES users(id)"),
                  # files uploaded in the browser live in R2; `path` is where a worker caches them while it runs
                  ("assets", "r2_key", "TEXT"),
