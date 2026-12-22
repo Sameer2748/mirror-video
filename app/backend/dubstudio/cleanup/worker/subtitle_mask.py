@@ -37,7 +37,7 @@ from concurrent.futures import ProcessPoolExecutor
 import cv2
 import numpy as np
 
-VERSION = "subtitle-mask-2.2"
+VERSION = "subtitle-mask-2.3"
 TOP_LIMIT = 0.25          # nothing above this share of the frame height is read or masked (was 0.5, the midpoint)
 WORK_WIDTH = 720          # OCR runs on the part of the frame below TOP_LIMIT, scaled to this width
 DET_SIDE = 736            # RapidOCR detector size cap (long side); its default upscales and is 3x slower
@@ -49,6 +49,7 @@ LOOSEN_FRAC = 0.005       # grow held / loosened masks by this share of the shor
 CARRY_MATCH = 0.60        # same letters at the same place: 0.77-1.00 on one caption, about 0.30 once it changed (Odyssey EP13)
 CARRY_COVERED = 0.60      # a line rectangle with at least this share already masked is not missing ...
 CARRY_END = 0.40          # ... unless an end this wide (share of the line's height) with letters in it is open
+LINE_ENDS = 0.50          # widen a text line at both ends by this share of its letters' height (last comma, quotes)
 CUT_DIFF = 30.0           # mean abs grey difference of 64x64 thumbnails that marks a shot cut
 
 _ocr = None
@@ -644,6 +645,32 @@ def carry_lines(video, records, *, width, height):
     return changed
 
 
+def cover_line_ends(records, *, width, height):
+    """Widen every open-text line at both ends, so its last comma or full stop is inside. -> frames changed
+
+    The detector's box often ends at the last letter. Its mark then stayed in the video: the full stop of
+    "at all." and the comma of "members," (Odyssey EP13 642, 14961-14970). Both ends, for opening quotes and so
+    the area stays centred on the text. Cards already hold their whole text and are left alone."""
+    pad = max(6, round(min(height, width) * .01))
+    n, changed = len(records), 0
+
+    def style(i):
+        for d in range(HOLD_GAP + 1):                        # a held frame has no style; its mask is a neighbour's
+            for j in (i - d, i + d):
+                if 0 <= j < n and records[j].get("style") and records[j].get("shot") == records[i].get("shot"):
+                    return records[j]["style"]
+        return None
+    for i, r in enumerate(records):
+        if not r.get("rects") or style(i) != "open_text":
+            continue
+        out = []
+        for x0, y0, x1, y1 in r["rects"]:
+            e = int(round(LINE_ENDS * max(0, y1 - y0 - 2 * pad)))
+            out.append([max(0, x0 - e), y0, min(width, x1 + e), y1])
+        r["rects"], changed = out, changed + 1
+    return changed
+
+
 def write_mask_video(records, path, *, width, height, fps):
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
            "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "ffv1", "-level", "3", str(path)]
@@ -694,6 +721,7 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     classify(records, width=pr["width"], height=pr["height"])
     confirm_holds(video, records, width=pr["width"], height=pr["height"])
     carried = carry_lines(video, records, width=pr["width"], height=pr["height"])
+    cover_line_ends(records, width=pr["width"], height=pr["height"])
     mask_path = os.path.join(out_dir, "mask.mkv")
     write_mask_video(records, mask_path, width=pr["width"], height=pr["height"], fps=f"{pr['fps_num']}/{pr['fps_den']}")
     counts = Counter(r["status"] for r in records)
