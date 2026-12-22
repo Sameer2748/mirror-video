@@ -47,7 +47,8 @@ HOLD_GAP = 12             # blank frames between two caption frames of a shot th
 HOLD_EDGE = 4             # blank frames before / after a caption run that take its mask (fade in / out)
 LOOSEN_FRAC = 0.005       # grow held / loosened masks by this share of the short side (~5 px at 1080)
 CARRY_MATCH = 0.60        # same letters at the same place: 0.77-1.00 on one caption, about 0.30 once it changed (Odyssey EP13)
-CARRY_COVERED = 0.60      # a line rectangle with at least this share already masked is not missing
+CARRY_COVERED = 0.60      # a line rectangle with at least this share already masked is not missing ...
+CARRY_END = 0.40          # ... unless an end this wide (share of the line's height) with letters in it is open
 CUT_DIFF = 30.0           # mean abs grey difference of 64x64 thumbnails that marks a shot cut
 
 _ocr = None
@@ -551,6 +552,45 @@ def _covered(rect, rects):
     return float(m.mean()) if m.size else 1.0
 
 
+def _open_end(rect, rects):
+    """The left or right end of a mostly masked line that no rectangle covers (a last short word). -> rect or None"""
+    x0, y0, x1, y1 = rect
+    cols = np.zeros(x1 - x0, bool)
+    for a0, b0, a1, b1 in rects:
+        if min(b1, y1) - max(b0, y0) >= .6 * (y1 - y0):
+            cols[max(0, a0 - x0):max(0, a1 - x0)] = True
+    if not cols.any() or cols.all():
+        return None
+    left, right = int(np.argmax(cols)), int(np.argmax(cols[::-1]))
+    if max(left, right) < CARRY_END * (y1 - y0):
+        return None
+    # A little into the masked part: _letters() trims its rectangle's edges, and the cut can run along a letter.
+    return [x0, y0, min(x1, x0 + left + 10), y1] if left >= right else [max(x0, x1 - right - 10), y0, x1, y1]
+
+
+def _same_line(near, here, q, rects):
+    """Does this frame still show the line's letters where it has no mask?"""
+    def match(rect):
+        a, b = _letters(near, rect), _letters(here, rect)
+        return a is not None and b is not None and float((a * b).sum()) >= CARRY_MATCH
+    if not match(q):
+        return False
+    if _covered(q, rects) < CARRY_COVERED:
+        return True
+    end = _open_end(q, rects)
+    if end is None or not match(end):
+        return False
+    # Letters, not only the same scenery: strokes about as strong as in the rest of the line.
+    x0, y0, x1, y1 = q
+    ink = np.abs(near[y0:y1, x0:x1].astype(np.float32) - cv2.GaussianBlur(near[y0:y1, x0:x1].astype(np.float32), (0, 0), 12))
+    part = ink[:, end[0] - x0:end[2] - x0]
+    return float(np.percentile(part, 97)) >= .6 * float(np.percentile(ink, 97))
+
+
+def _open(q, rects):
+    return _covered(q, rects) < CARRY_COVERED or _open_end(q, rects) is not None
+
+
 def carry_lines(video, records, *, width, height):
     """Mask a caption line on every frame that shows it, not only where OCR read it. -> frames changed
 
@@ -558,7 +598,8 @@ def carry_lines(video, records, *, width, height):
     together, sees the unmasked letters there and paints them back over the masked frames: "Although Phoebe
     said she" stayed on 7588-7604 because 7584-7587, 7600 and 7609-7615 had no mask on it (Odyssey EP13).
     A centred line masked on a frame at most HOLD_GAP away in the same shot is added when the same letters
-    are still in this frame's pixels. A changed caption does not match, so its old box is not carried."""
+    are still in this frame's pixels. The same goes for a line whose box stops before its last word: the "I"
+    of "how will I" stayed on 7616-7620. A changed caption does not match, so its old box is not carried."""
     def lines(r):
         return [q for q in r.get("rects") or [] if abs((q[0] + q[2]) / 2 - width / 2) <= .1 * width]
     n = len(records)
@@ -570,7 +611,7 @@ def carry_lines(video, records, *, width, height):
         for d in range(1, HOLD_GAP + 1):
             for j in (i - d, i + d):
                 if 0 <= j < n and usable[j] and records[j].get("shot") == r.get("shot"):
-                    want.setdefault(i, []).extend((j, q) for q in lines(records[j]) if _covered(q, r["rects"]) < CARRY_COVERED)
+                    want.setdefault(i, []).extend((j, q) for q in lines(records[j]) if _open(q, r["rects"]))
     if not want:
         return 0
     need = set(want) | {j for v in want.values() for j, _ in v}
@@ -588,10 +629,9 @@ def carry_lines(video, records, *, width, height):
                 i = todo.pop(0)
                 r, added = records[i], []
                 for j, q in want[i]:                            # nearest frame first
-                    if i not in gray or j not in gray or _covered(q, r["rects"] + added) >= CARRY_COVERED:
+                    if i not in gray or j not in gray or not _open(q, r["rects"] + added):
                         continue
-                    a, b = _letters(gray[j], q), _letters(gray[i], q)
-                    if a is not None and b is not None and float((a * b).sum()) >= CARRY_MATCH:
+                    if _same_line(gray[j], gray[i], q, r["rects"] + added):
                         added.append(list(q))
                 if added:
                     r["rects"] = [list(q) for q in r["rects"]] + added

@@ -51,3 +51,25 @@ def test_a_shot_cut_is_not_crossed(tmp_path):
     _video(v, ["Although she said"] * 10)
     r = _recs(10, {5, 6, 7, 8, 9}, shot=lambda i: 0 if i < 5 else 5)
     assert sm.carry_lines(str(v), r, width=W, height=H) == 0
+
+
+def test_a_box_that_stops_before_the_last_word_is_completed(tmp_path):
+    v = tmp_path / "v.avi"
+    _video(v, ["Although she said I"] * 6)
+    r = _recs(6, set())
+    full = [60, 300, 440, 345]
+    for i, x in enumerate(r):
+        x["rects"][0] = [60, 300, 352, 345] if i in (2, 3) else list(full)
+    assert sm.carry_lines(str(v), r, width=W, height=H) == 2
+    assert full in r[2]["rects"] and full in r[3]["rects"]
+
+
+def test_a_box_that_is_only_a_little_wider_adds_nothing(tmp_path):
+    v = tmp_path / "v.avi"
+    _video(v, ["Although she said"] * 6)
+    r = _recs(6, set())
+    r[2]["rects"][0] = [60, 300, 430, 345]
+    r[3]["rects"][0] = [60, 300, 470, 345]
+    before = [[list(q) for q in x["rects"]] for x in r]
+    assert sm.carry_lines(str(v), r, width=W, height=H) == 0
+    assert [x["rects"] for x in r] == before
