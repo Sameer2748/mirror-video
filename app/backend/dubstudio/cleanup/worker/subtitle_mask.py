@@ -37,7 +37,7 @@ from concurrent.futures import ProcessPoolExecutor
 import cv2
 import numpy as np
 
-VERSION = "subtitle-mask-2.1"
+VERSION = "subtitle-mask-2.2"
 TOP_LIMIT = 0.25          # nothing above this share of the frame height is read or masked (was 0.5, the midpoint)
 WORK_WIDTH = 720          # OCR runs on the part of the frame below TOP_LIMIT, scaled to this width
 DET_SIDE = 736            # RapidOCR detector size cap (long side); its default upscales and is 3x slower
@@ -46,6 +46,8 @@ CONFIDENT = 0.80          # recognition confidence for an auto-approved caption 
 HOLD_GAP = 12             # blank frames between two caption frames of a shot that are filled (fade / blur)
 HOLD_EDGE = 4             # blank frames before / after a caption run that take its mask (fade in / out)
 LOOSEN_FRAC = 0.005       # grow held / loosened masks by this share of the short side (~5 px at 1080)
+CARRY_MATCH = 0.60        # same letters at the same place: 0.77-1.00 on one caption, about 0.30 once it changed (Odyssey EP13)
+CARRY_COVERED = 0.60      # a line rectangle with at least this share already masked is not missing
 CUT_DIFF = 30.0           # mean abs grey difference of 64x64 thumbnails that marks a shot cut
 
 _ocr = None
@@ -527,6 +529,81 @@ def confirm_holds(video, records, *, width, height):
     return held
 
 
+def _letters(gray, rect):
+    """The line's strokes without the scene's slow light changes, for comparing two frames. -> array or None"""
+    x0, y0, x1, y1 = rect
+    ins = max(0, min(10, (y1 - y0) // 4, (x1 - x0) // 4))      # the rectangle's own padding is scene, not letters
+    c = gray[y0 + ins:y1 - ins, x0 + ins:x1 - ins].astype(np.float32)
+    if c.shape[0] < 6 or c.shape[1] < 12:
+        return None
+    c = c - cv2.GaussianBlur(c, (0, 0), 12)
+    c -= c.mean()
+    n = float(np.sqrt((c * c).sum()))
+    return None if n < 1e-3 else c / n
+
+
+def _covered(rect, rects):
+    """Share of rect that the frame's rectangles already mask."""
+    x0, y0, x1, y1 = rect
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    for a0, b0, a1, b1 in rects:
+        m[max(0, b0 - y0):max(0, b1 - y0), max(0, a0 - x0):max(0, a1 - x0)] = 1
+    return float(m.mean()) if m.size else 1.0
+
+
+def carry_lines(video, records, *, width, height):
+    """Mask a caption line on every frame that shows it, not only where OCR read it. -> frames changed
+
+    OCR can lose one line of a three / four line caption for a few frames. MiniMax cleans 49 frames
+    together, sees the unmasked letters there and paints them back over the masked frames: "Although Phoebe
+    said she" stayed on 7588-7604 because 7584-7587, 7600 and 7609-7615 had no mask on it (Odyssey EP13).
+    A centred line masked on a frame at most HOLD_GAP away in the same shot is added when the same letters
+    are still in this frame's pixels. A changed caption does not match, so its old box is not carried."""
+    def lines(r):
+        return [q for q in r.get("rects") or [] if abs((q[0] + q[2]) / 2 - width / 2) <= .1 * width]
+    n = len(records)
+    usable = [bool(r.get("rects")) and r.get("reason") == "text_lines" and r.get("status") != "review" for r in records]
+    want = {}
+    for i, r in enumerate(records):
+        if not usable[i]:
+            continue
+        for d in range(1, HOLD_GAP + 1):
+            for j in (i - d, i + d):
+                if 0 <= j < n and usable[j] and records[j].get("shot") == r.get("shot"):
+                    want.setdefault(i, []).extend((j, q) for q in lines(records[j]) if _covered(q, r["rects"]) < CARRY_COVERED)
+    if not want:
+        return 0
+    need = set(want) | {j for v in want.values() for j, _ in v}
+    cap = cv2.VideoCapture(video)
+    gray, changed, todo, last = {}, 0, sorted(want), max(need)
+    try:
+        for f in range(last + 1):
+            if not cap.grab():
+                break
+            if f in need:
+                ok, fr = cap.retrieve()
+                if ok:
+                    gray[f] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            while todo and (f >= todo[0] + HOLD_GAP or f == last):
+                i = todo.pop(0)
+                r, added = records[i], []
+                for j, q in want[i]:                            # nearest frame first
+                    if i not in gray or j not in gray or _covered(q, r["rects"] + added) >= CARRY_COVERED:
+                        continue
+                    a, b = _letters(gray[j], q), _letters(gray[i], q)
+                    if a is not None and b is not None and float((a * b).sum()) >= CARRY_MATCH:
+                        added.append(list(q))
+                if added:
+                    r["rects"] = [list(q) for q in r["rects"]] + added
+                    r["carried"] = len(added)
+                    changed += 1
+                for k in [k for k in gray if k < i - HOLD_GAP]:
+                    del gray[k]
+    finally:
+        cap.release()
+    return changed
+
+
 def write_mask_video(records, path, *, width, height, fps):
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
            "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "ffv1", "-level", "3", str(path)]
@@ -576,11 +653,12 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     card_fill(records, width=pr["width"], height=pr["height"])
     classify(records, width=pr["width"], height=pr["height"])
     confirm_holds(video, records, width=pr["width"], height=pr["height"])
+    carried = carry_lines(video, records, width=pr["width"], height=pr["height"])
     mask_path = os.path.join(out_dir, "mask.mkv")
     write_mask_video(records, mask_path, width=pr["width"], height=pr["height"], fps=f"{pr['fps_num']}/{pr['fps_den']}")
     counts = Counter(r["status"] for r in records)
     summary = {"frames": len(records), "statuses": dict(counts), "seconds": round(time.time() - t0, 1),
-               "workers": len(jobs), "needs_review": counts.get("review", 0)}
+               "workers": len(jobs), "needs_review": counts.get("review", 0), "carried_frames": carried}
     doc = {"version": VERSION, "source": os.path.basename(video), "probe": pr, "summary": summary,
            "settings": {"top_limit": TOP_LIMIT, "work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
                         "hold_edge": HOLD_EDGE, "loosen_frac": LOOSEN_FRAC, "cut_diff": CUT_DIFF},
