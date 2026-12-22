@@ -1173,7 +1173,7 @@ def upload_link_sheet(request: Request, sid: int, file: UploadFile = File(...)):
             eid, _found = _new_episode(request, show, row["number"])
         db().ex("DELETE FROM link_imports WHERE episode_id=? AND status IN ('waiting','failed')", (eid,))
         db().insert("link_imports", show_id=sid, episode_id=eid, number=row["number"],
-                    src_url=row["video"], audio_url=row["audio"], script_url=row["script"],
+                    src_url=row["video"], audio_url=row["audio"], script_url=row["script"], clean_url=row.get("clean"),
                     status="waiting", message="waiting for the download slot", created=now())
         queued.append({"number": epslot.public(row["number"]), "episode_id": eid})
     runner().wake.set()
@@ -2749,17 +2749,6 @@ def _serve_media(show, ep, rel, local, media_type):
 
 
 # ---------------- a cleaned source: the subtitle-free copy from Cleaning, used by this episode's render ----------------
-CLEANED_NOTE = "cleaned_source.json"
-
-
-def _cleaned_note(show, ep):
-    p = storage.ensure_local(show, ep, CLEANED_NOTE) or Path(ep["work_dir"]) / CLEANED_NOTE
-    try:
-        return json.loads(Path(p).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
 def _swap_source(show, ep, asset, new):
     """Point the episode at another copy of the same source picture (asset row and config.json)."""
     db().update("assets", asset["id"], path=new["path"], r2_key=new["r2_key"], size=new.get("size"), mtime=None)
@@ -2800,8 +2789,9 @@ def cleaned_source_targets(cid: int, request: Request):
 
 @app.get("/api/episodes/{eid}/cleaned-source")
 def cleaned_source_state(eid: int):
+    from .cleanup import attach
     e = _get("episodes", eid); show = _get("shows", e["show_id"])
-    n = _cleaned_note(show, e)
+    n = attach.note(show, e)
     return {"on": bool(n), "cleanup_episode_id": n.get("cleanup_episode_id")}
 
 
@@ -2809,7 +2799,7 @@ def cleaned_source_state(eid: int):
 def use_cleaned_source(eid: int, body: dict = Body(...)):
     """Render this episode from the cleaned video. Matching, groups and scene edit stay as they are: the cleaned
     video has the same frames as the source. Nothing renders by itself -- press Render afterwards."""
-    from .cleanup import adaptive, geometry as cgeo
+    from .cleanup import attach, geometry as cgeo
     e, show, a = _cleaned_ready(eid)
     ce = cleanup_api.db().one("SELECT * FROM cleanup_episodes WHERE id=?", (int(body.get("cleanup_episode_id") or 0),))
     if not ce:
@@ -2822,18 +2812,12 @@ def use_cleaned_source(eid: int, body: dict = Body(...)):
         raise HTTPException(409, "this cleaning has no video or no cleaning data")
     try:
         geo = cgeo.expand_geometry(json.loads(storage.get_bytes(ce["geometry_key"])))
-        probe = a.get("probe") if isinstance(a.get("probe"), dict) else {}
-        v = probe.get("video") or {}
-        errs = cgeo.validate_geometry(geo, width=v.get("width"), height=v.get("height"), fps=v.get("fps"))
-        want = v.get("duration") or probe.get("duration")
-        have = len(geo.get("frames") or []) / cgeo.fps_of(geo)
     except ValueError as ex:
         raise HTTPException(409, f"the cleaning data cannot be used: {ex}")
-    if not errs and want and abs(have - float(want)) > 0.5:
-        errs = [f"the cleaned video is {have:.1f} s and this source is {float(want):.1f} s"]
+    errs = attach.problems(geo, a.get("probe"))
     if errs:
         raise HTTPException(409, "this cleaned video is not from this episode's source: " + "; ".join(errs[:3]))
-    old = _cleaned_note(show, e)
+    old = attach.note(show, e)
     before = old.get("before") or {k: a.get(k) for k in ("path", "r2_key", "size")}
     stem = Path(before["path"]).stem
     path = str(Path(before["path"]).with_name(f"{stem}_cleaned_c{ce['id']}.mp4"))
@@ -2841,15 +2825,9 @@ def use_cleaned_source(eid: int, body: dict = Body(...)):
     info = storage.copy(ce["cleaned_key"], key)
     if not info:
         raise HTTPException(502, "the cleaned video could not be copied")
-    work = Path(e["work_dir"]); work.mkdir(parents=True, exist_ok=True)
     storage.ensure_local(show, e, "config.json")         # so the data is added to the real config, not a new one
-    with tempfile.TemporaryDirectory() as t:
-        g = Path(t) / "geometry.json"
-        g.write_text(json.dumps(geo), encoding="utf-8")
-        adaptive.attach_cleanup_geometry(work, g)
-    (work / CLEANED_NOTE).write_text(json.dumps({"cleanup_episode_id": ce["id"], "before": before}), encoding="utf-8")
-    for rel in ("cleanup_geometry.json", CLEANED_NOTE):
-        storage.mirror(show, e, rel, background=False)
+    attach.save(show, e, geo, path)
+    attach.save_note(show, e, {"cleanup_episode_id": ce["id"], "before": before})
     _swap_source(show, e, a, {"path": path, "r2_key": key, "size": info["size"]})
     proxy_make(eid, force=True)                           # the editor should show the cleaned picture too
     return {"on": True, "cleanup_episode_id": ce["id"]}
@@ -2858,13 +2836,12 @@ def use_cleaned_source(eid: int, body: dict = Body(...)):
 @app.delete("/api/episodes/{eid}/cleaned-source")
 def drop_cleaned_source(eid: int):
     """Back to the original source video and the normal subtitle style."""
+    from .cleanup import attach
     e, show, a = _cleaned_ready(eid)
-    n = _cleaned_note(show, e)
+    n = attach.note(show, e)
     if not n:
         return {"on": False}
-    for rel in ("cleanup_geometry.json", CLEANED_NOTE):
-        storage.delete(storage.work_key(show, e, rel))
-        (Path(e["work_dir"]) / rel).unlink(missing_ok=True)
+    attach.drop(show, e)
     _swap_source(show, e, a, n["before"])
     p = Path(e["work_dir"]) / "config.json"
     if p.is_file():

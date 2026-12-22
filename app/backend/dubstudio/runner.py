@@ -1694,12 +1694,22 @@ class Runner:
 
     def _run_link_import(self, iid):
         from . import linksheet
+        from .cleanup import attach
         row = self.db.one("SELECT * FROM link_imports WHERE id=?", (iid,))
         if not row:
             return
         try:
             ep = self.db.one("SELECT * FROM episodes WHERE id=?", (row["episode_id"],))
             show = self.db.one("SELECT * FROM shows WHERE id=?", (row["show_id"],))
+            geo = clean_why = src_name = None
+            if row.get("clean_url"):
+                self.db.update("link_imports", iid, message="downloading the cleaned data")
+                try:
+                    geo = attach.read(linksheet.fetch(row["clean_url"], Path(ep["work_dir"]) / "input" / "clean_dl", "clean_data"))
+                except linksheet.DriveQuota:
+                    raise
+                except Exception as ex:                      # the episode still runs, with the normal render
+                    clean_why = str(ex)
             for kind, url in (("src_video", row["src_url"]), ("dub_audio", row["audio_url"]),
                               ("dub_script", row["script_url"])):
                 self.db.update("link_imports", iid, message=f"downloading the {kind.replace('_', ' ')}")
@@ -1708,6 +1718,11 @@ class Runner:
                 info, problems = scan.check_asset(kind, str(path))
                 if problems:
                     raise RuntimeError("; ".join(problems))
+                if kind == "src_video":
+                    src_name = path.name
+                    bad = attach.problems(geo, (info or {}).get("probe"), path) if geo else []
+                    if bad:
+                        geo, clean_why = None, bad[0]
                 key = None
                 if storage.configured():
                     key = storage.input_key(show, ep, kind, path.name)
@@ -1720,9 +1735,16 @@ class Runner:
                 # Copier done: video/audio live in R2. Drop the local master so the website disk stays empty.
                 if key and kind in storage.MEDIA_KINDS:
                     path.unlink(missing_ok=True)
+            done = "files are in; the episode joined the processing line"
+            if geo:
+                attach.save(show, ep, geo, src_name)
+                done += "; cleaned data saved, the cleaned-video render will be used"
+            else:
+                attach.drop(show, ep)                        # data of an earlier video of this episode
+                if clean_why:
+                    done += f"; normal render, the cleaned data was not used: {clean_why}"
             self.submit(ep["id"])
-            self.db.update("link_imports", iid, status="done", finished=now(),
-                           message="files are in; the episode joined the processing line")
+            self.db.update("link_imports", iid, status="done", finished=now(), message=done[:300])
         except linksheet.DriveQuota as ex:
             # The next rows go on; this one comes back by itself. Failing it made the sheet look wrong.
             if now() - (row.get("created") or now()) > self.DRIVE_QUOTA_GIVE_UP_S:

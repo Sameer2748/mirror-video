@@ -18,6 +18,7 @@ EXTS = {
     "src_video": (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi", ".mxf"),
     "dub_audio": (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"),
     "dub_script": (".docx", ".doc", ".txt"),
+    "clean_data": (".json",),
 }
 _HEADER = {
     "episode": "number", "ep": "number", "episode number": "number", "ep number": "number", "number": "number",
@@ -137,6 +138,10 @@ def _header_name(cell):
         return None
     if name in _HEADER:
         return _HEADER[name]
+    if any(w.startswith("clean") for w in name.split()) and "video" in name.split():
+        return "clean_video"
+    if "geometry" in name.split() or ("data" in name.split() and any(w.startswith("clean") for w in name.split())):
+        return "clean"                      # "Cleaned data", "cleanup_data", "geometry": the data file from Cleaning
     words = [w for w in name.split() if w not in {"url", "urls", "link", "links", "file", "files", "address", "path",
                                                    "the", "dub", "dubbed", "target", "src", "source"}]
     for key, keywords in _WORDS_FOR:
@@ -149,13 +154,18 @@ def _header_name(cell):
 
 def _header_map(row):
     keys = [_header_name(c) for c in row]
+    if "video" not in keys and "clean_video" in keys:
+        keys[keys.index("clean_video")] = "video"
     if {"number", "video", "audio", "script"} <= set(keys):
-        return {name: keys.index(name) for name in ("number", "video", "audio", "script")}
+        return {name: keys.index(name) for name in ("number", "video", "audio", "script", "clean", "clean_video") if name in keys}
     return None
 
 
 def parse_sheet(path):
-    """-> [{number, video, audio, script}]. The first row may be a header, or the four columns in that order."""
+    """-> [{number, video, audio, script}]. The first row may be a header, or the four columns in that order.
+
+    A titled sheet may also have "cleaned data" (the data file from Cleaning): then the item has `clean`, and the
+    video has to be the cleaned one -- from "cleaned video" when the sheet has both videos. An empty cell is fine."""
     rows = _rows_of(Path(path))
     if not rows:
         raise ValueError("the sheet is empty")
@@ -174,7 +184,7 @@ def parse_sheet(path):
         header = {"number": 0, "video": 1, "audio": 2, "script": 3}
     out, seen = [], set()
     for i, row in enumerate(data, start=start):
-        if len(row) <= max(header.values()):
+        if len(row) <= max(header[k] for k in ("number", "video", "audio", "script")):
             raise ValueError(f"row {i} needs four columns: episode, source video, audio, script")
         raw_n = _cell(row[header["number"]])
         try:
@@ -193,6 +203,10 @@ def parse_sheet(path):
                     f"row {i}: the {label} link must start with http:// or https:// (got {url!r}). "
                     "If the Drive file is a hyperlink under the filename, upload .xlsx not .csv")
             item[key] = url
+        extra = {k: _as_url(row[header[k]]) for k in ("clean", "clean_video") if k in header and len(row) > header[k]}
+        if extra.get("clean"):
+            item["clean"] = extra["clean"]
+            item["video"] = extra.get("clean_video") or item["video"]
         out.append(item)
     if not out:
         raise ValueError("the sheet has no episodes")
@@ -293,7 +307,7 @@ def _filename(url, headers, kind):
     if Path(name).suffix.lower() not in EXTS[kind]:
         ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
         guess = { "video/mp4": ".mp4", "audio/mpeg": ".mp3", "audio/wav": ".wav",
-                  "text/plain": ".txt",
+                  "text/plain": ".txt", "application/json": ".json",
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx"}.get(ctype)
         if guess:
             name += guess

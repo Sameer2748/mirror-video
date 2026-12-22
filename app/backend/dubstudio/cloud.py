@@ -2118,9 +2118,10 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
     Refuse to send only when a required file is neither here nor in R2."""
     W = Path(ep["work_dir"])
     need = list(required_work_files(name))
-    if "manifest_groups.json" in need and not (W / "cleanup_geometry.json").is_file():
+    if "manifest_groups.json" in need:
         try:                                                 # a cleaned source: its data travels in the work tar
-            storage.ensure_local(show, ep, "cleanup_geometry.json")
+            from .cleanup import attach
+            attach.restore(show, ep)
         except Exception as ex:
             log(f"could not look for the cleaning data: {ex}")
     for n in extra or ():
