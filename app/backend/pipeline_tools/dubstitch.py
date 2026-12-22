@@ -2796,6 +2796,23 @@ def clip_switches(cfg, segs, min_jump):
                     "inn": _switch_side(ending, es)})
     return out
 
+def short_sound(path, slack=5.0):
+    """"sound 0.4 s of 403.2 s" when the sound stops well before the picture, else None. The length of the file
+    alone does not show it: a container is as long as its longest stream (TBK stills 201)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", path],
+                       capture_output=True, text=True).stdout
+    d = {}
+    for s in json.loads(r or "{}").get("streams") or []:
+        try:
+            d.setdefault(s.get("codec_type"), float(s.get("duration")))
+        except (TypeError, ValueError):
+            pass
+    v, au = d.get("video"), d.get("audio")
+    if v is None or au is None or au >= v - slack:
+        return None
+    return f"sound {au:.1f} s of {v:.1f} s"
+
+
 def cmd_transitions(a):
     import numpy as np, random
     cfg = load(a.work, "config.json")
@@ -2803,6 +2820,9 @@ def cmd_transitions(a):
     if not src or not os.path.exists(src): raise SystemExit("no clean master -- run `bookends` first")
     out = os.path.abspath(a.out)
     if out == os.path.abspath(src): raise SystemExit("--out must be a new file (bookends' clean master is the input)")
+    if os.path.basename(src) == os.path.basename(out):
+        raise SystemExit("the only clean video here is the finished one from an earlier render -- run `render` first "
+                         "(its transitions would be put on twice)")
     W, H, FPS = probe_video(src)
     n = int(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
                             "stream=nb_read_packets", "-of", "csv=p=0", src], capture_output=True, text=True).stdout.strip())  # real frame count
@@ -2954,6 +2974,8 @@ def cmd_transitions(a):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", src, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
                     "-b:a", "192k", "-t", f"{n / FPS:.6f}", "-movflags", "+faststart", out], check=True)
+    if short_sound(out):
+        raise SystemExit(f"the dub sound was cut off: {short_sound(out)} (input: {short_sound(src) or 'complete'})")
     vd = probe_duration_ms(out)
     for k in range(len(chunks)):
         for ext in ("", ".ok"):
@@ -4261,6 +4283,8 @@ def cmd_check(a):
         ok = "video" in st and "audio" in st and (ref is None or abs(d - ref) <= 2 * 1000 / FPS + 60)
         print(f"{'OK ' if ok else 'BAD'} {os.path.basename(p)}: {d / 1000:.3f}s, streams {sorted(set(st))}")
         if not ok: bad.append(f"{os.path.basename(p)}: streams {st}, {d} ms vs clean {ref} ms")
+        elif short_sound(p):
+            print(f"BAD {os.path.basename(p)}: {short_sound(p)}"); bad.append(f"{os.path.basename(p)}: {short_sound(p)}")
     t_srt = (cfg.get("translation") or {}).get("out")
     if not (t_srt and os.path.exists(t_srt)):
         # AI translate writes the SRT; a later cloud unpack of config.json (scene/cut) can wipe

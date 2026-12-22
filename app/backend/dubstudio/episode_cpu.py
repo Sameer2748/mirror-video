@@ -80,6 +80,10 @@ EDIT_LIST_FILES = (
 )
 
 
+# These read the picture `render` / `bookends` wrote on the same machine.
+REBUILD_STEPS = ("verify", "bookends", "trans_plan", "transitions", "subs_dub", "subs_en")
+
+
 def one_cpu_on():
     """True when every episode uses one CPU. DUBSTUDIO_ONE_CPU=1."""
     return envfile.flag("DUBSTUDIO_ONE_CPU", False)
@@ -286,6 +290,15 @@ def commands(runner, j):
                 "n = apply(sys.argv[2]); "
                 "print('the scene edit is the edit list: %s pieces' % n)",
                 str(app_root), str(work)])
+            continue
+        if step in REBUILD_STEPS and (by.get("render") or {}).get("status") in ("done", "skipped"):
+            # Render is ticked, but its picture was only on the machine that is gone now. Packing this step alone
+            # found nothing (BTR FR 120: "no rendered video") or, worse, took the finished video from the last render
+            # as its input (TBK stills 201: effects twice, subtitles early, 0.4 s of sound).
+            tail, _mark = _tail(runner, sj, by, work, show, ep)       # starts at render when the picture is gone
+            for name, cmd in tail:
+                add(name, cmd)
+            tail_done = True
             continue
         if step == "render":
             # `j` is the one-CPU head (mksrt_dub). The tail must start from the
