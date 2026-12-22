@@ -3,6 +3,8 @@ import { Link, useParams } from "react-router-dom";
 import { api } from "../api";
 import { ErrorBox } from "../ui";
 
+type Target = { id: number; number: number; code: string; status: string; same_show: boolean };
+
 type Review = { id: number; cue_or_frame?: string; reason?: string; decision?: string | null; mask_version?: number };
 
 type Episode = {
@@ -132,6 +134,8 @@ export default function CleanupEpisode() {
               <div className="muted">No cleaned video yet.</div>
             )}
           </div>
+          {ep.state === "DONE" && <UseInDub cid={ep.id} />}
+
           <div className="card">
             <h3 style={{ marginTop: 0 }}>Files (R2)</h3>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -143,6 +147,58 @@ export default function CleanupEpisode() {
             {ep.cleaned_key && <p className="muted small-text" style={{ marginTop: 12 }}>Object: <code>{ep.cleaned_key}</code></p>}
           </div>
         </>
+      )}
+    </div>
+  );
+}
+
+function UseInDub({ cid }: { cid: number }) {
+  const [rows, setRows] = useState<Target[] | null>(null);
+  const [pick, setPick] = useState<number | null>(null);
+  const [on, setOn] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    api.get<{ episodes: Target[] }>(`/api/cleanup-targets/${cid}`).then((r) => {
+      setRows(r.episodes);
+      const same = r.episodes.filter((x) => x.same_show);
+      if (same.length === 1) setPick(same[0].id);
+    }).catch((e) => setErr(e.message));
+  }, [cid]);
+  useEffect(() => {
+    if (!pick) { setOn(false); return; }
+    api.get<{ on: boolean; cleanup_episode_id?: number }>(`/api/episodes/${pick}/cleaned-source`)
+      .then((r) => setOn(r.on && r.cleanup_episode_id === cid)).catch(() => setOn(false));
+  }, [pick, cid]);
+  async function change(use: boolean) {
+    if (!pick) return;
+    setBusy(true); setErr(null);
+    try {
+      if (use) await api.post(`/api/episodes/${pick}/cleaned-source`, { cleanup_episode_id: cid });
+      else await api.del(`/api/episodes/${pick}/cleaned-source`);
+      setOn(use);
+    } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+  }
+  return (
+    <div className="card" style={{ marginBottom: 22 }}>
+      <h3 style={{ marginTop: 0 }}>Use in the dub episode</h3>
+      <p className="muted small-text">
+        The render then uses this cleaned video, zooms each shot by the cleaning data (up to 1.18×) and sizes the
+        subtitle box over the repaired area. Matching, groups and scene edit do not change. Press Render in the editor after this.
+      </p>
+      <ErrorBox error={err} />
+      {rows && !rows.length && <div className="muted">No dub episode has this number.</div>}
+      {!!rows?.length && (
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <select value={pick ?? ""} disabled={busy} onChange={(e) => setPick(Number(e.target.value) || null)}>
+            <option value="">Choose the show…</option>
+            {rows.map((r) => <option key={r.id} value={r.id}>{r.code} EP{r.number} · {r.status}</option>)}
+          </select>
+          {on
+            ? <button className="small ghost" disabled={busy} onClick={() => change(false)}>Go back to the original source</button>
+            : <button className="small" disabled={busy || !pick} onClick={() => change(true)}>{busy ? "Switching…" : "Use this cleaned video"}</button>}
+          {on && pick && <Link className="button ghost" to={`/episodes/${pick}`}>Open the episode</Link>}
+        </div>
       )}
     </div>
   );

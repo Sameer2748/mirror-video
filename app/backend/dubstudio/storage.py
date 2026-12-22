@@ -484,6 +484,16 @@ def head(key):
             "modified": r.headers.get("last-modified")}
 
 
+def copy(src_key, dest_key):
+    """Copy an object inside the bucket (R2 does it; nothing passes through this box). Up to 5 GB."""
+    from urllib.parse import quote
+    r = _call("PUT", dest_key, headers={"x-amz-copy-source": f"/{settings()['bucket']}/{quote(src_key, safe='/')}"},
+              timeout=600.0)
+    if "<Error>" in (r.text or ""):                          # a copy can fail after a 200
+        raise RuntimeError(f"R2 copy {src_key}: {_error_text(r.text)}")
+    return head(dest_key)
+
+
 def delete(key):
     _call("DELETE", key, timeout=60.0)
     return {"deleted": key}

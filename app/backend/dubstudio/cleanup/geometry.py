@@ -31,7 +31,34 @@ def load_geometry(path):
         raise GeometryError(f"cleanup data is not JSON: {e}") from e
     if not isinstance(geo, dict):
         raise GeometryError("cleanup data must be an object")
-    return geo
+    return expand_geometry(geo)
+
+
+def compact_geometry(geo):
+    """The same data as runs of equal frames: [count, shot_start_frame, box or null, status].
+
+    One row per frame is about 3 MB for an episode; only work files of 1 MB or under travel to the rented machine."""
+    runs = []
+    for f in geo["frames"]:
+        row = [f.get("shot_start_frame"), f.get("box_xyxy_px"), f.get("status") or ""]
+        if runs and runs[-1][1:] == row:
+            runs[-1][0] += 1
+        else:
+            runs.append([1, *row])
+    return {**{k: v for k, v in geo.items() if k != "frames"}, "runs": runs}
+
+
+def expand_geometry(geo):
+    if geo.get("frames") is not None or not isinstance(geo.get("runs"), list):
+        return geo
+    fps = fps_of(geo)
+    frames = []
+    for n, shot, box, status in geo["runs"]:
+        for _ in range(int(n)):
+            i = len(frames)
+            frames.append({"frame": i, "source_time_s": i / fps, "shot_start_frame": shot,
+                           "box_xyxy_px": box, "status": status})
+    return {**{k: v for k, v in geo.items() if k != "runs"}, "frames": frames}
 
 
 def parse_fps(v):

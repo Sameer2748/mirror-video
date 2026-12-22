@@ -1757,8 +1757,51 @@ def measure_source_sub_zoom(video, samples=48):
     }
 
 
+def source_is_cleaned(work):
+    """The source video is the subtitle-free copy from Cleaning, and its cleaning data is in the work folder."""
+    return os.path.isfile(os.path.join(work, "cleanup_geometry.json"))
+
+
+def _cleaned_renderer():
+    """dubstudio/cleanup's renderer: beside this file on the rented machine, in the app's package otherwise."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if os.path.isfile(os.path.join(here, "cleanrender", "adaptive.py")):
+        sys.path.insert(0, here)
+        from cleanrender import adaptive
+    else:
+        sys.path.insert(0, os.path.dirname(here))
+        from dubstudio.cleanup import adaptive
+    return adaptive
+
+
+def burn_on_cleaned(a, cfg, video, srt, off):
+    """Subtitles for a cleaned source: one zoom per source shot (up to 1.18) from the cleaning data, and a box that
+    covers the text and the repaired area. -> True, or False when this cut cannot use the data (normal box then)."""
+    if not source_is_cleaned(a.work):
+        return False
+    try:
+        T = cfg.get("transitions") or {}
+        half = float(T.get("length") or 1)
+        plan = [dict(switch_time_s=float(q["t"]), half_before_s=TRANSITION_HALF.get(q.get("style"), 0.3) * half,
+                     half_after_s=TRANSITION_HALF.get(q.get("style"), 0.3) * half) for q in T.get("plan") or []]
+        rep = _cleaned_renderer().maybe_render_subs(
+            a.work, video, srt, a.out, offset_s=off, font=find_font(a.font, 38), transitions=plan)
+    except (ValueError, KeyError, ImportError) as e:         # GeometryError / MappingError are ValueErrors
+        print(f"cleaned source: the cleaning data does not fit this cut ({e}); using the normal subtitle style")
+        return False
+    print(f"cleaned source: {rep['frames']} frames, {rep['groups']} shots, zoom up to "
+          f"{max([g['zoom'] for g in rep['shots']] or [1]):.2f}x, box grown on {len(rep['box_grown_shots'])} shots")
+    cfg = load(a.work, "config.json")
+    cfg.setdefault("subs_outputs", {})[os.path.abspath(a.out)] = dict(
+        srt=os.path.abspath(srt), video=os.path.abspath(video), offset_s=off, style="cleaned")
+    save(a.work, "config.json", cfg)
+    return True
+
+
 def _hide_source_subs_on(work, cfg=None):
     """True when this episode zooms source so burned-in captions fall off the frame."""
+    if source_is_cleaned(work):
+        return False                                         # there is no caption left to hide
     marker = os.path.join(work, "hide_source_subs.json")
     try:
         if os.path.isfile(marker) and json.loads(open(marker, encoding="utf-8").read()).get("on"):
@@ -1802,6 +1845,8 @@ def source_hide_zoom(work, cfg):
 
     Opening/ending are cut from the source, so they use this number too. If auto-zoom is
     on and render has not written the cache yet, measure the source here."""
+    if source_is_cleaned(work):
+        return None                                          # an old source_zoom.json belongs to the uncleaned video
     try:
         z = float((cfg or {}).get("source_sub_zoom") or 0)
     except (TypeError, ValueError):
@@ -1894,6 +1939,9 @@ def cmd_render(a):
     W, H, _src_fps = probe_video(cfg["src_video"]); FPS = out_fps(cfg)
     crop_h = None
     hide_z = None
+    if a.subs != "keep" and source_is_cleaned(a.work):
+        print("cleaned source: no burned-in captions to hide, picture stays as it is")
+        a.subs = "keep"
     if a.subs == "crop":
         cache = os.path.join(a.work, "crop.json")
         crop_h = load(a.work, "crop.json")["crop_h"] if os.path.exists(cache) else detect_subtitle_band(cfg["src_video"])
@@ -2247,6 +2295,8 @@ def cmd_subs(a):
     # opening and ending free of any strip (they have no dub audio and no subtitles).
     on_master = clean is not None and os.path.abspath(video) == os.path.abspath(clean)
     off = a.offset if a.offset is not None else (cfg.get("opening_s", 0) if on_master else 0)
+    if burn_on_cleaned(a, cfg, video, srt, off):
+        return
     if a.style == "box":   # every show except TDMB: transparent full-frame subtitle PNGs (pngsubs.py), see Step 8
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import pngsubs
         wd = os.path.join(a.work, "pngsubs_" + re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(a.out))[0]))
@@ -2484,7 +2534,7 @@ def cmd_bookends(a):
     measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else None
     # Auto-zoom hides burned-in captions on opening/ending the same way as the cut.
     # Do not shorten those pads to dodge the caption box: the theme still has subs.
-    if hide_z is None:
+    if hide_z is None and not source_is_cleaned(a.work):
         cbp = os.path.join(a.work, "caption_box.json")
         box = load(a.work, "caption_box.json")["box"] if os.path.exists(cbp) else detect_caption_box(src)
         if box:
