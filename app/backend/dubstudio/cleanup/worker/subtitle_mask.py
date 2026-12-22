@@ -1,8 +1,9 @@
 """Per-frame subtitle masks for MiniMax, built on the cleanup pod.
 
 Masking follows the minimax-matched-subtitle-render skill (Dec 18 studies): RapidOCR anchors in the
-bottom half, the whole card for card styles (bright-card runs or four strong edges), and one padded
-rectangle per text line for open text. Nothing is masked above the frame's midpoint.
+the lower three quarters, the whole card for card styles (bright-card runs or four strong edges), and one
+padded rectangle per text line for open text. Nothing is masked above TOP_LIMIT of the frame height (a tall
+three/four line caption used to be cut at the midpoint and its top line survived).
 
 Each decoded frame gets a record and a status:
   auto_caption  confident centred subtitle text; mask = card or line rectangles
@@ -10,7 +11,7 @@ Each decoded frame gets a record and a status:
   held          blank or unreadable frame inside a short gap / fade of a caption run of the same shot;
                 takes the neighbouring frames' mask, grown a little
   loosened      subtitle text read with low confidence; own mask joined with neighbours, grown a little
-  review        a person must look: off-centre text (could be scene signage), text touching the midpoint,
+  review        a person must look: off-centre text (could be scene signage), text touching the top limit,
                 or text-like regions with no readable caption nearby
 A shot cut is never crossed when holding or loosening. OCR silence is not proof of a clean frame: the
 all-frame residual screen after MiniMax is the independent check.
@@ -36,8 +37,9 @@ from concurrent.futures import ProcessPoolExecutor
 import cv2
 import numpy as np
 
-VERSION = "subtitle-mask-2.0"
-WORK_WIDTH = 720          # OCR runs on the bottom half scaled to this width
+VERSION = "subtitle-mask-2.1"
+TOP_LIMIT = 0.25          # nothing above this share of the frame height is read or masked (was 0.5, the midpoint)
+WORK_WIDTH = 720          # OCR runs on the part of the frame below TOP_LIMIT, scaled to this width
 DET_SIDE = 736            # RapidOCR detector size cap (long side); its default upscales and is 3x slower
 REC_EVERY = 12            # re-read the text at least this often while the layout stays the same
 CONFIDENT = 0.80          # recognition confidence for an auto-approved caption frame
@@ -47,6 +49,11 @@ LOOSEN_FRAC = 0.005       # grow held / loosened masks by this share of the shor
 CUT_DIFF = 30.0           # mean abs grey difference of 64x64 thumbnails that marks a shot cut
 
 _ocr = None
+
+
+def top_row(h):
+    """First frame row that may be read / masked."""
+    return int(math.ceil(h * TOP_LIMIT))
 
 
 def _engine():
@@ -68,7 +75,7 @@ def _runs(boolrow):
 def _white_card(gray, anchors, pad=0):
     """Bright card that holds the whole OCR text span (rapid_card_mask.produce)."""
     h, w = gray.shape
-    ymin = (h + 1) // 2
+    ymin = top_row(h)
     coords = np.concatenate([np.asarray(a["polygon"], np.float32) for a in anchors])
     x0, x1 = float(coords[:, 0].min()), float(coords[:, 0].max())
     y0, y1 = float(coords[:, 1].min()), float(coords[:, 1].max())
@@ -147,8 +154,9 @@ def caption_block(anchors, width):
     """-> (caption lines, scene text). The caption is the lowest centred line and the lines stacked
     right on it; text further up or off to the side (a T-shirt print, a bank card) is scene text.
 
-    Taking every line in the bottom half once stretched the mask over half the frame (HIH EP1
-    6306-6430, 7315-7352, 16689-16792) and made the caption touch the midpoint."""
+    Taking every line of the read area once stretched the mask over half the frame (HIH EP1
+    6306-6430, 7315-7352, 16689-16792) and made the caption touch the limit. Only lines stacked right
+    on the lowest centred line join the caption, so a tall caption can grow upward past the midpoint."""
     boxes = [(_box(a), a) for a in anchors]
     centred = [(b, a) for b, a in boxes if .22 * width <= (b[0] + b[2]) / 2 <= .78 * width]
     if not centred:
@@ -174,7 +182,7 @@ def caption_block(anchors, width):
 def frame_mask(frame, recognized, raw_polygons, pad=None):
     """-> (rects [[x0,y0,x1,y1]...], meta). Same decisions as the skill's general-subtitle candidate."""
     h, w = frame.shape[:2]
-    mid = (h + 1) // 2
+    mid = top_row(h)
     pad = max(6, round(min(h, w) * .01)) if pad is None else int(pad)
     anchors = [{"polygon": np.asarray(p, np.float32).tolist(), "text": t, "confidence": float(c)}
                for p, t, c in recognized or [] if float(c) >= .5 and sum(ch.isalnum() for ch in t) >= 2]
@@ -248,7 +256,7 @@ def analyse_range(job):
             out.append({"frame": i, "decode": "failed"})
             continue
         h, w = frame.shape[:2]
-        mid = (h + 1) // 2
+        mid = top_row(h)
         thumb = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 64)).astype(np.float32)
         cut = None if prev_thumb is None else float(np.abs(thumb - prev_thumb).mean())
         prev_thumb = thumb
@@ -294,7 +302,7 @@ def card_fill(records, *, width, height):
                         for t, c in ((r["text_box"], r["rects"][0]) for r in cards)])
     m = np.median(margins, axis=0)
     left, top, right, bottom = (max(0, int(round(v))) for v in m)
-    mid = (height + 1) // 2
+    mid = top_row(height)
 
     def from_margins(t):
         return [max(0, t[0] - left), max(mid, t[1] - top), min(width, t[2] + right), min(height, t[3] + bottom)]
@@ -349,7 +357,7 @@ def caption_rows(records):
 
 def classify(records, *, width, height):
     """Statuses for every frame, shot-aware. Mutates and returns records."""
-    mid = (height + 1) // 2
+    mid = top_row(height)
     grow = max(2, round(min(width, height) * LOOSEN_FRAC))
     shot, shots = 0, []
     for r in records:
@@ -379,7 +387,7 @@ def classify(records, *, width, height):
             r["status"], r["why"] = "review", "frame did not decode"
             continue
         if r.get("touches_mid") and r.get("rects"):
-            r["status"], r["why"] = "review", "subtitle touches the midpoint; nothing above it is masked"
+            r["status"], r["why"] = "review", "subtitle touches the top limit; nothing above it is masked"
             continue
         if r.get("rects"):
             conf = r.get("conf") or 0
@@ -485,7 +493,7 @@ def caption_evidence(frame, caption_frame, rects, ocr):
 
 def confirm_holds(video, records, *, width, height):
     """Decode only the candidate frames; mask them only when the caption is still in their pixels."""
-    mid = (height + 1) // 2
+    mid = top_row(height)
     grow = max(2, round(min(width, height) * LOOSEN_FRAC))
     cand = [r for r in records if r.get("status") == "hold_candidate"]
     if not cand:
@@ -574,7 +582,7 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     summary = {"frames": len(records), "statuses": dict(counts), "seconds": round(time.time() - t0, 1),
                "workers": len(jobs), "needs_review": counts.get("review", 0)}
     doc = {"version": VERSION, "source": os.path.basename(video), "probe": pr, "summary": summary,
-           "settings": {"work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
+           "settings": {"top_limit": TOP_LIMIT, "work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
                         "hold_edge": HOLD_EDGE, "loosen_frac": LOOSEN_FRAC, "cut_diff": CUT_DIFF},
            "timestamps": "frame_index / fps, constant frame rate verified with ffprobe",
            "records": records}
@@ -599,12 +607,13 @@ def review_sheet(video, doc, out, *, statuses=("review", "held", "loosened"), li
         if not ok:
             continue
         h, w = fr.shape[:2]
-        half = fr[h // 2:].copy()
+        t0 = top_row(h)
+        half = fr[t0:].copy()
         over = half.copy()
         for x0, y0, x1, y1 in r.get("rects") or []:
-            cv2.rectangle(over, (x0, y0 - h // 2), (x1, y1 - h // 2), (0, 0, 255), -1)
+            cv2.rectangle(over, (x0, y0 - t0), (x1, y1 - t0), (0, 0, 255), -1)
         half = cv2.addWeighted(half, .6, over, .4, 0)
-        t = cv2.resize(half, (360, 180))
+        t = cv2.resize(half, (360, 240))
         t = cv2.copyMakeBorder(t, 20, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
         cv2.putText(t, f"{r['frame']} {r['status']} {r.get('why', '')[:30]}", (3, 14), cv2.FONT_HERSHEY_SIMPLEX, .36, (255, 255, 255), 1)
         tiles.append(t)
