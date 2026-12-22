@@ -97,8 +97,16 @@ def load_plan(work, *, video_w, video_h, fps, srt_text, font_path, opening_s=0, 
     return planned, cues, layouts
 
 
+BOX_MAX_H = 0.45          # a box that has to grow over a capped repair never takes more than this share of the frame
+
+
 def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
-    """50% black rounded box; width = max(text, mapped cleanup); height from target text."""
+    """50% black rounded box, sized per cue.
+
+    width  = max(text width + 50, mapped cleanup width + 16)
+    height = text height + padding, or the visible mapped cleanup height + 16 when that is taller
+    Zoom normally brings the cleaned strip down to the text height, so height is the text's. When a shot
+    needs more than ZOOM_CAP, the picture is not zoomed further: the box grows over the rest of the repair."""
     tw, bh = layout["text_w"], layout["box_h"]
     font = layout["font"]
     lines, lh = layout["lines"], layout["line_h"]
@@ -108,6 +116,9 @@ def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
         b = [min(x[0] for x in transformed), min(x[1] for x in transformed),
              max(x[2] for x in transformed), max(x[3] for x in transformed)]
         bw = min(int(w * 920 / 960), max(bw, math.ceil(max(0, b[2] - b[0]) + 16)))
+        region_h = math.ceil(max(0, b[3] - b[1]))
+        if region_h > bh:       # zoom could not bring the repair down to the text card: cover the rest
+            bh = min(region_h + 16, int(h * BOX_MAX_H))
         cx = (b[0] + b[2]) / 2
         cy = (b[1] + b[3]) / 2
     else:
@@ -237,7 +248,8 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
         stdin=subprocess.PIPE,
     )
     cache = {}
-    gap_frames = unknown = 0
+    gap_frames = unknown = grown_frames = 0
+    grown = {}
     try:
         for i in range(count):
             raw = decoder.stdout.read(w * h * 3)
@@ -267,6 +279,9 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
                         layouts[k], shotboxes.get(r.get("shot"), []), z, w, h, active)
                 x, y, alpha, rgb = cache[key]
                 hh, ww = alpha.shape[:2]
+                if active and hh > layouts[k]["box_h"] + 8:
+                    grown[r.get("shot")] = max(grown.get(r.get("shot"), 0), hh - 1 - layouts[k]["box_h"])
+                    grown_frames += 1
                 roi = frame[y:y + hh, x:x + ww]
                 if roi.shape[0] == hh and roi.shape[1] == ww:
                     roi[:] = np.clip(rgb * alpha + roi * (1 - alpha), 0, 255).astype(np.uint8)
@@ -284,6 +299,8 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
         "unknown_geometry_frames": unknown,
         "groups": len(groups),
         "capped_shots": sum(1 for g in groups if g.get("required_zoom", 1) > ZOOM_CAP),
+        "box_grown_shots": {str(k): int(v) for k, v in sorted(grown.items(), key=lambda t: str(t[0]))},
+        "box_grown_frames": grown_frames,
         "shots": groups,
         "flags": planned.get("flags") or [],
         "out": str(dest),
