@@ -61,10 +61,6 @@ def _unsupported(clip):
         reasons.append("overlay")
     if clip.get("crop") is not None:
         reasons.append("crop")
-    if clip.get("zoom") is not None:
-        reasons.append("clip zoom transform")
-    if clip.get("pan_x") is not None or clip.get("pan_y") is not None:
-        reasons.append("pan")
     if float(clip.get("rotation_deg") or 0) != 0:
         reasons.append("rotation")
     if float(clip.get("speed") or 1) < 0:
@@ -105,9 +101,11 @@ def clips_from_manifest(manifest, *, source_id, cleaned_id, opening_s=0.0, endin
         if it1 <= it0:
             continue
         black = bool(s.get("black"))
-        broll = bool(s.get("broll") or s.get("video"))
+        # An imported clip (`video`) is another picture: the cleaning data says nothing about it. B-roll reused
+        # from this same source is ordinary cleaned footage and keeps its data.
+        broll = bool(s.get("video"))
         kind = "black" if black else ("broll" if broll else "episode")
-        sid = s.get("source_id") or source_id
+        sid = s.get("source_id") or (f"import:{s['video']}" if broll else source_id)
         cid = s.get("cleaned_video_id") or (cleaned_id if kind == "episode" else sid)
         speed = (us1 - us0) / (it1 - it0) if (it1 - it0) > 1e-6 else 1.0
         clips.append({
@@ -125,6 +123,8 @@ def clips_from_manifest(manifest, *, source_id, cleaned_id, opening_s=0.0, endin
             "incoming_transition": {"type": "cut" if i else "continue"},
             "black": black,
             "broll": broll,
+            "clip_zoom": s.get("zoom"),
+            "clip_pan": (s.get("pan_x"), s.get("pan_y")),
         })
     if ending_s and src_dur_s:
         last = clips[-1]["output_end_s"] if clips else opening_s
@@ -185,6 +185,26 @@ def validate_clips(clips, geo):
     return flags, blocking
 
 
+def clip_box(box, clip, w, h):
+    """Where the cleaned box sits after the clip's own zoom / pan (dubstitch.crop_filter, same numbers)."""
+    try:
+        z = max(1.0, min(float(clip.get("clip_zoom") or 1), 8.0))
+    except (TypeError, ValueError):
+        z = 1.0
+    if not box or z <= 1.001:
+        return box
+    px, py = clip.get("clip_pan") or (None, None)
+    if px is None and py is None:
+        fx, fy = 0.5, 1.0                                   # B-roll zoom is anchored at the bottom
+    else:
+        fx = (max(-1.0, min(1.0, float(px or 0))) + 1) / 2
+        fy = (max(-1.0, min(1.0, float(py or 0))) + 1) / 2
+    left, top = (w - w / z) * fx, (h - h / z) * fy
+    x1, y1 = max(0, round((box[0] - left) * z)), max(0, round((box[1] - top) * z))
+    x2, y2 = min(w, round((box[2] - left) * z)), min(h, round((box[3] - top) * z))
+    return [x1, y1, x2, y2] if x2 > x1 and y2 > y1 else None
+
+
 def mapped_frame(clips, geo, t):
     starts = [c["output_start_s"] for c in clips]
     i = max(0, min(len(clips) - 1, bisect.bisect_right(starts, t) - 1))
@@ -219,7 +239,7 @@ def build_runs(clips, geo, out_fps):
             row = {
                 "clip_id": c["clip_id"],
                 "shot": f["shot_start_frame"],
-                "box": f.get("box_xyxy_px"),
+                "box": clip_box(f.get("box_xyxy_px"), c, geo["width"], geo["height"]),
                 "zoom": 1.0,
                 "unknown": f.get("status") == "unknown",
             }
@@ -269,6 +289,27 @@ def required_zoom(box, text_h, frame_h):
     return max(1.0, h / max(y2, 1.0), (h - b) / max(y1, 1.0))
 
 
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f\uac00-\ud7af]")
+_NO_LINE_START = set("、。，．！？」』）〉》】ーぁぃぅぇぉっゃゅょァィゥェォッャュョ・…!?,.)")
+
+
+def _pieces(text):
+    """(piece, joiner) in order. Japanese / Chinese has no spaces, so it may break between any two characters."""
+    if not _CJK.search(text or ""):
+        return [(w, " ") for w in (text or "").split() or [""]]
+    words = text.split()
+    if sum(len(w) == 1 for w in words) > 0.6 * len(words):   # dynsrt writes "彼 を 引 き": those gaps are not spaces
+        words = ["".join(words)]
+    out = []
+    for word in words:
+        for k, ch in enumerate(word):
+            if out and k and ch in _NO_LINE_START:
+                out[-1] = (out[-1][0] + ch, out[-1][1])
+            else:
+                out.append((ch, "" if k else " "))
+    return out or [("", " ")]
+
+
 def measure_text_height(text, *, frame_w, font_path, max_size=40, min_size=22, pad_v=26, max_lines=2):
     from PIL import Image, ImageDraw, ImageFont
     draw = ImageDraw.Draw(Image.new("RGB", (max(int(frame_w), 64), 64)))
@@ -276,8 +317,8 @@ def measure_text_height(text, *, frame_w, font_path, max_size=40, min_size=22, p
     for size in range(max_size, min_size - 1, -1):
         font = ImageFont.truetype(font_path, size)
         lines, line = [], ""
-        for word in (text or "").split() or [""]:
-            v = (line + " " + word).strip()
+        for word, joiner in _pieces(text):
+            v = (line + joiner + word).strip()
             if line and draw.textbbox((0, 0), v, font=font)[2] > maxw:
                 lines.append(line)
                 line = word

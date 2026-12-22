@@ -2748,6 +2748,134 @@ def _serve_media(show, ep, rel, local, media_type):
     return None
 
 
+# ---------------- a cleaned source: the subtitle-free copy from Cleaning, used by this episode's render ----------------
+CLEANED_NOTE = "cleaned_source.json"
+
+
+def _cleaned_note(show, ep):
+    p = storage.ensure_local(show, ep, CLEANED_NOTE) or Path(ep["work_dir"]) / CLEANED_NOTE
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _swap_source(show, ep, asset, new):
+    """Point the episode at another copy of the same source picture (asset row and config.json)."""
+    db().update("assets", asset["id"], path=new["path"], r2_key=new["r2_key"], size=new.get("size"), mtime=None)
+    p = storage.ensure_local(show, ep, "config.json")
+    if p and Path(p).is_file():
+        c = json.loads(Path(p).read_text(encoding="utf-8"))
+        c["src_video"] = new["path"]
+        Path(p).write_text(json.dumps(c, indent=1), encoding="utf-8")
+        storage.mirror(show, ep, "config.json", background=False)
+
+
+def _cleaned_ready(eid):
+    e = _get("episodes", eid); show = _get("shows", e["show_id"])
+    if not storage.configured():
+        raise HTTPException(409, "the cloud storage is not set up on this machine")
+    if db().one("SELECT id FROM jobs WHERE episode_id=? AND status='running' LIMIT 1", (eid,)):
+        raise HTTPException(409, "this episode is running now: wait until it stops, then switch the source")
+    a = db().one("SELECT * FROM assets WHERE episode_id=? AND kind='src_video' AND role='input'", (eid,))
+    if not a:
+        raise HTTPException(409, "this episode has no source video")
+    return e, show, a
+
+
+@app.get("/api/cleanup-targets/{cid}")
+def cleaned_source_targets(cid: int, request: Request):
+    """The dub episodes that could use this cleaned video: the same episode number, the same show code first."""
+    ce = cleanup_api.db().one("SELECT * FROM cleanup_episodes WHERE id=?", (cid,))
+    if not ce:
+        raise HTTPException(404, "cleaning episode not found")
+    where, args = _own_filter(request, "s.owner_id")
+    rows = db().q("SELECT e.id, e.number, e.status, s.code FROM episodes e JOIN shows s ON s.id=e.show_id "
+                  f"WHERE e.number=?{where} ORDER BY s.code", [ce["number"]] + args)
+    flat = lambda v: re.sub(r"[^A-Z0-9]", "", str(v or "").upper())
+    for r in rows:
+        r["same_show"] = flat(r["code"]) == flat(ce["show_code"])
+    return {"state": ce["state"], "episodes": sorted(rows, key=lambda r: (not r["same_show"], r["code"]))}
+
+
+@app.get("/api/episodes/{eid}/cleaned-source")
+def cleaned_source_state(eid: int):
+    e = _get("episodes", eid); show = _get("shows", e["show_id"])
+    n = _cleaned_note(show, e)
+    return {"on": bool(n), "cleanup_episode_id": n.get("cleanup_episode_id")}
+
+
+@app.post("/api/episodes/{eid}/cleaned-source")
+def use_cleaned_source(eid: int, body: dict = Body(...)):
+    """Render this episode from the cleaned video. Matching, groups and scene edit stay as they are: the cleaned
+    video has the same frames as the source. Nothing renders by itself -- press Render afterwards."""
+    from .cleanup import adaptive, geometry as cgeo
+    e, show, a = _cleaned_ready(eid)
+    ce = cleanup_api.db().one("SELECT * FROM cleanup_episodes WHERE id=?", (int(body.get("cleanup_episode_id") or 0),))
+    if not ce:
+        raise HTTPException(404, "cleaning episode not found")
+    if ce["state"] != "DONE":
+        raise HTTPException(409, "this cleaning is not approved yet: finish its checks first")
+    if ce["number"] != e["number"]:
+        raise HTTPException(409, f"the cleaned video is episode {ce['number']}, not {e['number']}")
+    if not ce.get("cleaned_key") or not ce.get("geometry_key"):
+        raise HTTPException(409, "this cleaning has no video or no cleaning data")
+    try:
+        geo = cgeo.expand_geometry(json.loads(storage.get_bytes(ce["geometry_key"])))
+        probe = a.get("probe") if isinstance(a.get("probe"), dict) else {}
+        v = probe.get("video") or {}
+        errs = cgeo.validate_geometry(geo, width=v.get("width"), height=v.get("height"), fps=v.get("fps"))
+        want = v.get("duration") or probe.get("duration")
+        have = len(geo.get("frames") or []) / cgeo.fps_of(geo)
+    except ValueError as ex:
+        raise HTTPException(409, f"the cleaning data cannot be used: {ex}")
+    if not errs and want and abs(have - float(want)) > 0.5:
+        errs = [f"the cleaned video is {have:.1f} s and this source is {float(want):.1f} s"]
+    if errs:
+        raise HTTPException(409, "this cleaned video is not from this episode's source: " + "; ".join(errs[:3]))
+    old = _cleaned_note(show, e)
+    before = old.get("before") or {k: a.get(k) for k in ("path", "r2_key", "size")}
+    stem = Path(before["path"]).stem
+    path = str(Path(before["path"]).with_name(f"{stem}_cleaned_c{ce['id']}.mp4"))
+    key = storage.input_key(show, e, "src_video", Path(path).name)
+    info = storage.copy(ce["cleaned_key"], key)
+    if not info:
+        raise HTTPException(502, "the cleaned video could not be copied")
+    work = Path(e["work_dir"]); work.mkdir(parents=True, exist_ok=True)
+    storage.ensure_local(show, e, "config.json")         # so the data is added to the real config, not a new one
+    with tempfile.TemporaryDirectory() as t:
+        g = Path(t) / "geometry.json"
+        g.write_text(json.dumps(geo), encoding="utf-8")
+        adaptive.attach_cleanup_geometry(work, g)
+    (work / CLEANED_NOTE).write_text(json.dumps({"cleanup_episode_id": ce["id"], "before": before}), encoding="utf-8")
+    for rel in ("cleanup_geometry.json", CLEANED_NOTE):
+        storage.mirror(show, e, rel, background=False)
+    _swap_source(show, e, a, {"path": path, "r2_key": key, "size": info["size"]})
+    proxy_make(eid, force=True)                           # the editor should show the cleaned picture too
+    return {"on": True, "cleanup_episode_id": ce["id"]}
+
+
+@app.delete("/api/episodes/{eid}/cleaned-source")
+def drop_cleaned_source(eid: int):
+    """Back to the original source video and the normal subtitle style."""
+    e, show, a = _cleaned_ready(eid)
+    n = _cleaned_note(show, e)
+    if not n:
+        return {"on": False}
+    for rel in ("cleanup_geometry.json", CLEANED_NOTE):
+        storage.delete(storage.work_key(show, e, rel))
+        (Path(e["work_dir"]) / rel).unlink(missing_ok=True)
+    _swap_source(show, e, a, n["before"])
+    p = Path(e["work_dir"]) / "config.json"
+    if p.is_file():
+        c = json.loads(p.read_text(encoding="utf-8"))
+        c.pop("source_cleaned", None); c.pop("cleanup_geometry", None)
+        p.write_text(json.dumps(c, indent=1), encoding="utf-8")
+        storage.mirror(show, e, "config.json", background=False)
+    proxy_make(eid, force=True)
+    return {"on": False}
+
+
 _preview_healing = set()
 _preview_heal_lock = threading.Lock()
 

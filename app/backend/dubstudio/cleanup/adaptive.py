@@ -50,7 +50,7 @@ def work_is_cleaned(work):
 
 def attach_cleanup_geometry(work, geo_path, *, width=None, height=None, fps=None):
     """Copy a sheet/upload geometry.json into work and mark the episode for Codex render."""
-    from .geometry import load_geometry, parse_fps, validate_geometry
+    from .geometry import compact_geometry, parse_fps, validate_geometry
     work = Path(work)
     geo_path = Path(geo_path)
     geo = load_geometry(geo_path)
@@ -60,12 +60,13 @@ def attach_cleanup_geometry(work, geo_path, *, width=None, height=None, fps=None
         raise GeometryError("; ".join(errs))
     dest = work / "cleanup_geometry.json"
     work.mkdir(parents=True, exist_ok=True)
-    if geo_path.resolve() != dest.resolve():
-        dest.write_text(geo_path.read_text(encoding="utf-8"), encoding="utf-8")
+    dest.write_text(json.dumps(compact_geometry(geo), separators=(",", ":")), encoding="utf-8")
     cfgp = work / "config.json"
-    cfg = json.loads(cfgp.read_text(encoding="utf-8")) if cfgp.is_file() else {}
+    if not cfgp.is_file():                      # the file alone switches it on; an invented config would hide the real one
+        return dest
+    cfg = json.loads(cfgp.read_text(encoding="utf-8"))
     cfg["source_cleaned"] = True
-    cfg["cleanup_geometry"] = str(dest)
+    cfg["cleanup_geometry"] = dest.name
     cfgp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     return dest
 
@@ -140,7 +141,7 @@ def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
     return x0, y0, a, rgb
 
 
-def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, preview_seconds=0):
+def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, preview_seconds=0, transitions=None):
     """Burn onto an already-transitioned master. Returns a report dict."""
     import cv2
     work = Path(work)
@@ -181,9 +182,7 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
     runs = planned["runs"]
     groups = planned["shots"]
     starts = [r["start_frame"] for r in runs]
-    full = runs[-1]["end_frame"]
-    if n_vid:
-        full = min(full, n_vid)
+    full = n_vid or runs[-1]["end_frame"]       # every frame of the clean video: a shorter copy fails the final check
     count = min(full, round(preview_seconds * fps)) if preview_seconds else full
     shotboxes = {}
     for r in runs:
@@ -196,7 +195,10 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
 
     trans = []
     tplan = work / "transitions_plan.json"
-    if tplan.is_file():
+    if transitions is not None:                 # what `dubstitch transitions` really put in the clean video
+        trans = sorted(transitions, key=lambda x: x["switch_time_s"])
+        times = [x["switch_time_s"] for x in trans]
+    elif tplan.is_file():
         raw = json.loads(tplan.read_text(encoding="utf-8"))
         trans = raw.get("transitions") or raw.get("switches") or []
         times = []
@@ -309,8 +311,8 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
     return report
 
 
-def maybe_render_subs(work, video, srt, out, *, offset_s=0, font=None):
+def maybe_render_subs(work, video, srt, out, *, offset_s=0, font=None, transitions=None):
     """If this episode is source-cleaned, run adaptive subs. Return report or None."""
     if not work_is_cleaned(work):
         return None
-    return render_adaptive(work, video, srt, out, offset_s=offset_s, font_path=font)
+    return render_adaptive(work, video, srt, out, offset_s=offset_s, font_path=font, transitions=transitions)

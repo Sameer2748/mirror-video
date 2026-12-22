@@ -2118,6 +2118,11 @@ def ensure_work_for_cloud(show, ep, name, log=print, extra=()):
     Refuse to send only when a required file is neither here nor in R2."""
     W = Path(ep["work_dir"])
     need = list(required_work_files(name))
+    if "manifest_groups.json" in need and not (W / "cleanup_geometry.json").is_file():
+        try:                                                 # a cleaned source: its data travels in the work tar
+            storage.ensure_local(show, ep, "cleanup_geometry.json")
+        except Exception as ex:
+            log(f"could not look for the cleaning data: {ex}")
     for n in extra or ():
         if n and n not in need:
             need.append(n)
@@ -2790,6 +2795,9 @@ def point_library_at_staged_app(cmd, work):
     return out
 
 
+CLEAN_RENDER_FILES = ("__init__.py", "adaptive.py", "geometry.py", "mapping.py")
+
+
 def stage_dubstitch(work):
     """Copy this image's dubstitch.py and the modules it imports from the same folder (pngsubs, dynsubs).
 
@@ -2804,6 +2812,11 @@ def stage_dubstitch(work):
         src = src_dir / name
         if src.is_file():
             shutil.copy2(src, dest_dir / name)
+    clean_src = Path(__file__).resolve().parent / "cleanup"        # subtitles on a cleaned source
+    clean_dest = dest_dir / "cleanrender"
+    clean_dest.mkdir(exist_ok=True)
+    for name in CLEAN_RENDER_FILES:
+        shutil.copy2(clean_src / name, clean_dest / name)
     fonts = src_dir / "fonts"
     if fonts.is_dir():
         dest_fonts = dest_dir / "fonts"
