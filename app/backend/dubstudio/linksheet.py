@@ -315,6 +315,11 @@ def _save_response(r, dest_dir, kind):
     head = r.read(256)
     if _looks_like_html(head, r.headers):
         rest = (head + r.read()).decode("utf-8", "replace")
+        if _is_quota_page(rest):
+            raise DriveQuota()
+        if "accounts.google.com" in (urlparse(r.geturl()).netloc or ""):
+            raise NotShared(f"the {kind.replace('_', ' ')} file is private: in Google Drive set Share to "
+                            "'Anyone with the link', then try again")
         nxt = _virus_scan_url(rest) or _confirm_from_html(rest)
         if nxt:
             raise _VirusScan(nxt)
@@ -329,6 +334,25 @@ def _save_response(r, dest_dir, kind):
                 break
             f.write(chunk)
     return dest
+
+
+class DriveQuota(Exception):
+    """Google's own limit on one file: "Too many users have viewed or downloaded this file recently".
+
+    The link is right and the file is there. No other address of the file helps; the limit ends by itself,
+    usually within a day (WOBMESP 616-655)."""
+
+    def __init__(self):
+        super().__init__("Google Drive's download limit for this file is reached (too many downloads recently)")
+
+
+class NotShared(Exception):
+    """Drive sent us to its sign-in page."""
+
+
+def _is_quota_page(html):
+    s = html.lower()
+    return "quota exceeded" in s or "too many users have viewed or downloaded this file" in s
 
 
 class _VirusScan(Exception):
