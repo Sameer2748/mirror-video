@@ -1,8 +1,9 @@
 """Per-frame subtitle masks for MiniMax, built on the cleanup pod.
 
 Masking follows the minimax-matched-subtitle-render skill (Dec 18 studies): RapidOCR anchors in the
-bottom half, the whole card for card styles (bright-card runs or four strong edges), and one padded
-rectangle per text line for open text. Nothing is masked above the frame's midpoint.
+the lower three quarters, the whole card for card styles (bright-card runs or four strong edges), and one
+padded rectangle per text line for open text. Nothing is masked above TOP_LIMIT of the frame height (a tall
+three/four line caption used to be cut at the midpoint and its top line survived).
 
 Each decoded frame gets a record and a status:
   auto_caption  confident centred subtitle text; mask = card or line rectangles
@@ -10,7 +11,7 @@ Each decoded frame gets a record and a status:
   held          blank or unreadable frame inside a short gap / fade of a caption run of the same shot;
                 takes the neighbouring frames' mask, grown a little
   loosened      subtitle text read with low confidence; own mask joined with neighbours, grown a little
-  review        a person must look: off-centre text (could be scene signage), text touching the midpoint,
+  review        a person must look: off-centre text (could be scene signage), text touching the top limit,
                 or text-like regions with no readable caption nearby
 A shot cut is never crossed when holding or loosening. OCR silence is not proof of a clean frame: the
 all-frame residual screen after MiniMax is the independent check.
@@ -36,17 +37,26 @@ from concurrent.futures import ProcessPoolExecutor
 import cv2
 import numpy as np
 
-VERSION = "subtitle-mask-2.0"
-WORK_WIDTH = 720          # OCR runs on the bottom half scaled to this width
+VERSION = "subtitle-mask-2.2"
+TOP_LIMIT = 0.25          # nothing above this share of the frame height is read or masked (was 0.5, the midpoint)
+WORK_WIDTH = 720          # OCR runs on the part of the frame below TOP_LIMIT, scaled to this width
 DET_SIDE = 736            # RapidOCR detector size cap (long side); its default upscales and is 3x slower
 REC_EVERY = 12            # re-read the text at least this often while the layout stays the same
 CONFIDENT = 0.80          # recognition confidence for an auto-approved caption frame
 HOLD_GAP = 12             # blank frames between two caption frames of a shot that are filled (fade / blur)
 HOLD_EDGE = 4             # blank frames before / after a caption run that take its mask (fade in / out)
 LOOSEN_FRAC = 0.005       # grow held / loosened masks by this share of the short side (~5 px at 1080)
+CARRY_MATCH = 0.60        # same letters at the same place: 0.77-1.00 on one caption, about 0.30 once it changed (Odyssey EP13)
+CARRY_COVERED = 0.60      # a line rectangle with at least this share already masked is not missing ...
+CARRY_END = 0.40          # ... unless an end this wide (share of the line's height) with letters in it is open
 CUT_DIFF = 30.0           # mean abs grey difference of 64x64 thumbnails that marks a shot cut
 
 _ocr = None
+
+
+def top_row(h):
+    """First frame row that may be read / masked."""
+    return int(math.ceil(h * TOP_LIMIT))
 
 
 def _engine():
@@ -68,7 +78,7 @@ def _runs(boolrow):
 def _white_card(gray, anchors, pad=0):
     """Bright card that holds the whole OCR text span (rapid_card_mask.produce)."""
     h, w = gray.shape
-    ymin = (h + 1) // 2
+    ymin = top_row(h)
     coords = np.concatenate([np.asarray(a["polygon"], np.float32) for a in anchors])
     x0, x1 = float(coords[:, 0].min()), float(coords[:, 0].max())
     y0, y1 = float(coords[:, 1].min()), float(coords[:, 1].max())
@@ -147,8 +157,9 @@ def caption_block(anchors, width):
     """-> (caption lines, scene text). The caption is the lowest centred line and the lines stacked
     right on it; text further up or off to the side (a T-shirt print, a bank card) is scene text.
 
-    Taking every line in the bottom half once stretched the mask over half the frame (HIH EP1
-    6306-6430, 7315-7352, 16689-16792) and made the caption touch the midpoint."""
+    Taking every line of the read area once stretched the mask over half the frame (HIH EP1
+    6306-6430, 7315-7352, 16689-16792) and made the caption touch the limit. Only lines stacked right
+    on the lowest centred line join the caption, so a tall caption can grow upward past the midpoint."""
     boxes = [(_box(a), a) for a in anchors]
     centred = [(b, a) for b, a in boxes if .22 * width <= (b[0] + b[2]) / 2 <= .78 * width]
     if not centred:
@@ -174,7 +185,7 @@ def caption_block(anchors, width):
 def frame_mask(frame, recognized, raw_polygons, pad=None):
     """-> (rects [[x0,y0,x1,y1]...], meta). Same decisions as the skill's general-subtitle candidate."""
     h, w = frame.shape[:2]
-    mid = (h + 1) // 2
+    mid = top_row(h)
     pad = max(6, round(min(h, w) * .01)) if pad is None else int(pad)
     anchors = [{"polygon": np.asarray(p, np.float32).tolist(), "text": t, "confidence": float(c)}
                for p, t, c in recognized or [] if float(c) >= .5 and sum(ch.isalnum() for ch in t) >= 2]
@@ -248,7 +259,7 @@ def analyse_range(job):
             out.append({"frame": i, "decode": "failed"})
             continue
         h, w = frame.shape[:2]
-        mid = (h + 1) // 2
+        mid = top_row(h)
         thumb = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 64)).astype(np.float32)
         cut = None if prev_thumb is None else float(np.abs(thumb - prev_thumb).mean())
         prev_thumb = thumb
@@ -294,7 +305,7 @@ def card_fill(records, *, width, height):
                         for t, c in ((r["text_box"], r["rects"][0]) for r in cards)])
     m = np.median(margins, axis=0)
     left, top, right, bottom = (max(0, int(round(v))) for v in m)
-    mid = (height + 1) // 2
+    mid = top_row(height)
 
     def from_margins(t):
         return [max(0, t[0] - left), max(mid, t[1] - top), min(width, t[2] + right), min(height, t[3] + bottom)]
@@ -349,7 +360,7 @@ def caption_rows(records):
 
 def classify(records, *, width, height):
     """Statuses for every frame, shot-aware. Mutates and returns records."""
-    mid = (height + 1) // 2
+    mid = top_row(height)
     grow = max(2, round(min(width, height) * LOOSEN_FRAC))
     shot, shots = 0, []
     for r in records:
@@ -379,7 +390,7 @@ def classify(records, *, width, height):
             r["status"], r["why"] = "review", "frame did not decode"
             continue
         if r.get("touches_mid") and r.get("rects"):
-            r["status"], r["why"] = "review", "subtitle touches the midpoint; nothing above it is masked"
+            r["status"], r["why"] = "review", "subtitle touches the top limit; nothing above it is masked"
             continue
         if r.get("rects"):
             conf = r.get("conf") or 0
@@ -485,7 +496,7 @@ def caption_evidence(frame, caption_frame, rects, ocr):
 
 def confirm_holds(video, records, *, width, height):
     """Decode only the candidate frames; mask them only when the caption is still in their pixels."""
-    mid = (height + 1) // 2
+    mid = top_row(height)
     grow = max(2, round(min(width, height) * LOOSEN_FRAC))
     cand = [r for r in records if r.get("status") == "hold_candidate"]
     if not cand:
@@ -517,6 +528,120 @@ def confirm_holds(video, records, *, width, height):
             r["status"], r["why"] = "auto_blank", f"gap between captions: {why}"
     cap.release()
     return held
+
+
+def _letters(gray, rect):
+    """The line's strokes without the scene's slow light changes, for comparing two frames. -> array or None"""
+    x0, y0, x1, y1 = rect
+    ins = max(0, min(10, (y1 - y0) // 4, (x1 - x0) // 4))      # the rectangle's own padding is scene, not letters
+    c = gray[y0 + ins:y1 - ins, x0 + ins:x1 - ins].astype(np.float32)
+    if c.shape[0] < 6 or c.shape[1] < 12:
+        return None
+    c = c - cv2.GaussianBlur(c, (0, 0), 12)
+    c -= c.mean()
+    n = float(np.sqrt((c * c).sum()))
+    return None if n < 1e-3 else c / n
+
+
+def _covered(rect, rects):
+    """Share of rect that the frame's rectangles already mask."""
+    x0, y0, x1, y1 = rect
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    for a0, b0, a1, b1 in rects:
+        m[max(0, b0 - y0):max(0, b1 - y0), max(0, a0 - x0):max(0, a1 - x0)] = 1
+    return float(m.mean()) if m.size else 1.0
+
+
+def _open_end(rect, rects):
+    """The left or right end of a mostly masked line that no rectangle covers (a last short word). -> rect or None"""
+    x0, y0, x1, y1 = rect
+    cols = np.zeros(x1 - x0, bool)
+    for a0, b0, a1, b1 in rects:
+        if min(b1, y1) - max(b0, y0) >= .6 * (y1 - y0):
+            cols[max(0, a0 - x0):max(0, a1 - x0)] = True
+    if not cols.any() or cols.all():
+        return None
+    left, right = int(np.argmax(cols)), int(np.argmax(cols[::-1]))
+    if max(left, right) < CARRY_END * (y1 - y0):
+        return None
+    # A little into the masked part: _letters() trims its rectangle's edges, and the cut can run along a letter.
+    return [x0, y0, min(x1, x0 + left + 10), y1] if left >= right else [max(x0, x1 - right - 10), y0, x1, y1]
+
+
+def _same_line(near, here, q, rects):
+    """Does this frame still show the line's letters where it has no mask?"""
+    def match(rect):
+        a, b = _letters(near, rect), _letters(here, rect)
+        return a is not None and b is not None and float((a * b).sum()) >= CARRY_MATCH
+    if not match(q):
+        return False
+    if _covered(q, rects) < CARRY_COVERED:
+        return True
+    end = _open_end(q, rects)
+    if end is None or not match(end):
+        return False
+    # Letters, not only the same scenery: strokes about as strong as in the rest of the line.
+    x0, y0, x1, y1 = q
+    ink = np.abs(near[y0:y1, x0:x1].astype(np.float32) - cv2.GaussianBlur(near[y0:y1, x0:x1].astype(np.float32), (0, 0), 12))
+    part = ink[:, end[0] - x0:end[2] - x0]
+    return float(np.percentile(part, 97)) >= .6 * float(np.percentile(ink, 97))
+
+
+def _open(q, rects):
+    return _covered(q, rects) < CARRY_COVERED or _open_end(q, rects) is not None
+
+
+def carry_lines(video, records, *, width, height):
+    """Mask a caption line on every frame that shows it, not only where OCR read it. -> frames changed
+
+    OCR can lose one line of a three / four line caption for a few frames. MiniMax cleans 49 frames
+    together, sees the unmasked letters there and paints them back over the masked frames: "Although Phoebe
+    said she" stayed on 7588-7604 because 7584-7587, 7600 and 7609-7615 had no mask on it (Odyssey EP13).
+    A centred line masked on a frame at most HOLD_GAP away in the same shot is added when the same letters
+    are still in this frame's pixels. The same goes for a line whose box stops before its last word: the "I"
+    of "how will I" stayed on 7616-7620. A changed caption does not match, so its old box is not carried."""
+    def lines(r):
+        return [q for q in r.get("rects") or [] if abs((q[0] + q[2]) / 2 - width / 2) <= .1 * width]
+    n = len(records)
+    usable = [bool(r.get("rects")) and r.get("reason") == "text_lines" and r.get("status") != "review" for r in records]
+    want = {}
+    for i, r in enumerate(records):
+        if not usable[i]:
+            continue
+        for d in range(1, HOLD_GAP + 1):
+            for j in (i - d, i + d):
+                if 0 <= j < n and usable[j] and records[j].get("shot") == r.get("shot"):
+                    want.setdefault(i, []).extend((j, q) for q in lines(records[j]) if _open(q, r["rects"]))
+    if not want:
+        return 0
+    need = set(want) | {j for v in want.values() for j, _ in v}
+    cap = cv2.VideoCapture(video)
+    gray, changed, todo, last = {}, 0, sorted(want), max(need)
+    try:
+        for f in range(last + 1):
+            if not cap.grab():
+                break
+            if f in need:
+                ok, fr = cap.retrieve()
+                if ok:
+                    gray[f] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            while todo and (f >= todo[0] + HOLD_GAP or f == last):
+                i = todo.pop(0)
+                r, added = records[i], []
+                for j, q in want[i]:                            # nearest frame first
+                    if i not in gray or j not in gray or not _open(q, r["rects"] + added):
+                        continue
+                    if _same_line(gray[j], gray[i], q, r["rects"] + added):
+                        added.append(list(q))
+                if added:
+                    r["rects"] = [list(q) for q in r["rects"]] + added
+                    r["carried"] = len(added)
+                    changed += 1
+                for k in [k for k in gray if k < i - HOLD_GAP]:
+                    del gray[k]
+    finally:
+        cap.release()
+    return changed
 
 
 def write_mask_video(records, path, *, width, height, fps):
@@ -568,13 +693,14 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     card_fill(records, width=pr["width"], height=pr["height"])
     classify(records, width=pr["width"], height=pr["height"])
     confirm_holds(video, records, width=pr["width"], height=pr["height"])
+    carried = carry_lines(video, records, width=pr["width"], height=pr["height"])
     mask_path = os.path.join(out_dir, "mask.mkv")
     write_mask_video(records, mask_path, width=pr["width"], height=pr["height"], fps=f"{pr['fps_num']}/{pr['fps_den']}")
     counts = Counter(r["status"] for r in records)
     summary = {"frames": len(records), "statuses": dict(counts), "seconds": round(time.time() - t0, 1),
-               "workers": len(jobs), "needs_review": counts.get("review", 0)}
+               "workers": len(jobs), "needs_review": counts.get("review", 0), "carried_frames": carried}
     doc = {"version": VERSION, "source": os.path.basename(video), "probe": pr, "summary": summary,
-           "settings": {"work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
+           "settings": {"top_limit": TOP_LIMIT, "work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
                         "hold_edge": HOLD_EDGE, "loosen_frac": LOOSEN_FRAC, "cut_diff": CUT_DIFF},
            "timestamps": "frame_index / fps, constant frame rate verified with ffprobe",
            "records": records}
@@ -599,12 +725,13 @@ def review_sheet(video, doc, out, *, statuses=("review", "held", "loosened"), li
         if not ok:
             continue
         h, w = fr.shape[:2]
-        half = fr[h // 2:].copy()
+        t0 = top_row(h)
+        half = fr[t0:].copy()
         over = half.copy()
         for x0, y0, x1, y1 in r.get("rects") or []:
-            cv2.rectangle(over, (x0, y0 - h // 2), (x1, y1 - h // 2), (0, 0, 255), -1)
+            cv2.rectangle(over, (x0, y0 - t0), (x1, y1 - t0), (0, 0, 255), -1)
         half = cv2.addWeighted(half, .6, over, .4, 0)
-        t = cv2.resize(half, (360, 180))
+        t = cv2.resize(half, (360, 240))
         t = cv2.copyMakeBorder(t, 20, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))
         cv2.putText(t, f"{r['frame']} {r['status']} {r.get('why', '')[:30]}", (3, 14), cv2.FONT_HERSHEY_SIMPLEX, .36, (255, 255, 255), 1)
         tiles.append(t)

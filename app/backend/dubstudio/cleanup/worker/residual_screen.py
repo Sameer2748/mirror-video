@@ -6,7 +6,7 @@ For each decoded frame of the cleaned video:
                   that had no mask
   card_left       a large bright card inside the cleaned area (skill residual_qc card check)
 Flags are candidates for a person to compare with the source; no detector proves a frame clean.
-This uses RapidOCR detection with a full-frame-width view of the bottom half, a different view from
+This uses RapidOCR detection with a full-frame-width view of the frame below TOP_LIMIT, a different view from
 the mask pass, but the same OCR family: it is not an independent model.
 
 Writes residual.json and, with --sheet, a JPEG of flagged frames (source | cleaned).
@@ -24,6 +24,7 @@ from concurrent.futures import ProcessPoolExecutor
 import cv2
 import numpy as np
 
+TOP_LIMIT = 0.25          # same limit as subtitle_mask.py: nothing above this share of the frame height is read
 WORK_WIDTH = 960
 TEXT_MAX_H = 0.08         # a subtitle line is at most this share of the frame height (~86 px at 1080)
 TEXT_MIN_ASPECT = 1.5     # and at least this many times wider than tall
@@ -115,7 +116,7 @@ def card_borders_kept(src_gray, cln_gray, rects, width, height):
 def screen_range(job):
     cleaned, source, start, end, rects_by_frame, text_by_frame, band, width, height = job
     ocr = _engine()
-    mid = (height + 1) // 2
+    mid = int(math.ceil(height * TOP_LIMIT))
     cap = cv2.VideoCapture(cleaned)
     cap.set(cv2.CAP_PROP_POS_FRAMES, start)
     scap = None
@@ -183,7 +184,7 @@ def caption_band(records, height):
         return None
     y0 = min(a for a, _ in ys) - int(.05 * height)
     y1 = max(b for _, b in ys) + int(.05 * height)
-    return [0, max((height + 1) // 2, y0), 10 ** 6, min(height, y1)]
+    return [0, max(int(math.ceil(height * TOP_LIMIT)), y0), 10 ** 6, min(height, y1)]
 
 
 def contact_sheet(source, cleaned, flags, out, limit=40):
@@ -200,10 +201,11 @@ def contact_sheet(source, cleaned, flags, out, limit=40):
             if not ok:
                 fr = np.zeros((360, 360, 3), np.uint8)
             h = fr.shape[0]
-            half = fr[h // 2:].copy()
+            t0 = int(math.ceil(h * TOP_LIMIT))
+            half = fr[t0:].copy()
             for hit in f.get("hits") or []:
                 x0, y0, x1, y1 = hit["box"]
-                cv2.rectangle(half, (x0, y0 - h // 2), (x1, y1 - h // 2), (0, 0, 255), max(2, fr.shape[1] // 400))
+                cv2.rectangle(half, (x0, y0 - t0), (x1, y1 - t0), (0, 0, 255), max(2, fr.shape[1] // 400))
             row.append(cv2.resize(half, (300, 150)))
         t = np.hstack(row)
         t = cv2.copyMakeBorder(t, 20, 0, 0, 0, cv2.BORDER_CONSTANT, value=(25, 25, 25))

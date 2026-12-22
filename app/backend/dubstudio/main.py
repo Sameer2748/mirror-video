@@ -2748,6 +2748,34 @@ def _serve_media(show, ep, rel, local, media_type):
     return None
 
 
+_preview_healing = set()
+_preview_heal_lock = threading.Lock()
+
+
+def _heal_dub_preview(show, ep, key, src_path):
+    """Make the missing editor copy of the dub from the original in R2, once, off the request."""
+    def go():
+        tmp = None
+        try:
+            with _preview_heal_lock:                        # one at a time: this box also serves every editor
+                work = Path(ep["work_dir"]); work.mkdir(parents=True, exist_ok=True)
+                tmp = work / f"dub_heal{Path(key).suffix or '.mp3'}"
+                storage.download(key, tmp)
+                tlm.dub_preview(work, tmp)
+                tlm.record_dub_preview(work, src_path)
+                storage.mirror(show, ep, tlm.DUB_PREVIEW, background=False)
+            _preview_healing.discard(ep["id"])
+        except Exception as ex:                             # stays in the set: no retry on every click
+            print(f"dub preview for {show['code']} ep{ep['number']} not made: {ex}", flush=True)
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
+    if ep["id"] in _preview_healing:
+        return
+    _preview_healing.add(ep["id"])
+    threading.Thread(target=go, daemon=True, name=f"dub-preview-{ep['id']}").start()
+
+
 @app.get("/api/episodes/{eid}/media/{kind}")
 def media(eid: int, kind: str):
     e = _get("episodes", eid)
@@ -2758,7 +2786,7 @@ def media(eid: int, kind: str):
             raise HTTPException(404, "the preview copy is not made yet")
         return r
     if kind == "dub_preview":                     # what the editor plays (exact AAC copy; see timeline.dub_preview)
-        a = db().one("SELECT path FROM assets WHERE episode_id=? AND kind='dub_audio' AND role='input'", (eid,))
+        a = db().one("SELECT * FROM assets WHERE episode_id=? AND kind='dub_audio' AND role='input'", (eid,))
         p = None
         if a and Path(a["path"]).exists():
             try:
@@ -2766,9 +2794,15 @@ def media(eid: int, kind: str):
             except RuntimeError as ex:
                 raise HTTPException(500, str(ex))
         r = _serve_media(show, e, tlm.DUB_PREVIEW, p, "audio/mp4")
-        if not r:
+        if r:
+            return r
+        # The 540p picture was made but the audio copy never reached R2 (BODDEUS 64 and 41 more): the bin showed
+        # the dub, Play said "no supported sources". Play the original now and make the copy for next time.
+        key = _input_in_cloud(show, e, a, "dub_audio") if a else None
+        if not key:
             raise HTTPException(404, "no dub_audio")
-        return r
+        _heal_dub_preview(show, e, key, a["path"])
+        return RedirectResponse(storage.presign(key, 10800), status_code=307, headers={"Cache-Control": "no-store"})
     if kind not in ("src_video", "dub_audio"):
         raise HTTPException(404, "unknown media")
     a = db().one("SELECT * FROM assets WHERE episode_id=? AND kind=? AND role='input'", (eid, kind))
