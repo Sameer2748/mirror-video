@@ -231,6 +231,30 @@ def test_only_the_step_that_broke_fails_and_the_cpu_is_freed(tmp_path, monkeypat
     assert "FINAL CHECK FAILED" in (tmp_path / "c.log").read_text()
 
 
+def test_a_step_the_machine_killed_is_tried_once_more(monkeypatch, tmp_path):
+    """BTR FR 120 / 121: `exit -9` is the rented machine ending the process, not a fault of the episode."""
+    from dubstudio import runner as runner_mod
+    for error, attempt, again in (("exit -9", 0, True), ("exit -9", 2, False), ("exit 1", 0, False)):
+        rows = [{"id": 1, "episode_id": 9, "run": 1, "step": "lip_gpu", "status": "running", "params": {}, "log_path": ""},
+                {"id": 2, "episode_id": 9, "run": 1, "step": "lip_mesh", "status": "running", "params": {}, "log_path": "",
+                 "attempt": attempt}]
+        db = _DB(rows)
+        r = _runner(db)
+        r.episode_context = lambda eid: ({"code": "B"}, {"id": eid, "number": 1, "work_dir": str(tmp_path), "output_dir": str(tmp_path)}, {})
+        r._jobs_by_step = lambda j: {x["step"]: dict(db.rows[x["id"]]) for x in rows}
+        r._set = lambda j, **k: db.rows[j["id"]].update(k)
+        r._visit = lambda *a, **k: None
+        r._release_runpod = lambda j, keep=(): None
+        r._object_mtime = lambda key: 100.0
+        retried = []
+        r.retry = retried.append
+        files = {"one_cpu_status.txt": "FAIL lip_mesh", "one_cpu_error.txt": f"FAIL lip_mesh\n{error}\nmesh 180-195 done"}
+        monkeypatch.setattr(runner_mod.storage, "work_key", lambda show, ep, rel: rel)
+        monkeypatch.setattr(runner_mod.storage, "download", lambda key, dest: Path(dest).write_text(files[key]))
+        r._fail_one_cpu_step(dict(rows[0]), {"order": ["lip_gpu", "lip_mesh"], "covered": ["lip_gpu", "lip_mesh"]}, "x")
+        assert retried == ([2] if again else []), (error, attempt)
+
+
 def test_the_chain_driver_still_compiles():
     from dubstudio import cloud
     compile(cloud.CHAIN_DRIVER, "_cloud_chain.py", "exec")

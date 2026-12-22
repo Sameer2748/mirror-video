@@ -2838,6 +2838,19 @@ class Runner:
         lost = self._lost_input(report)
         if lost:
             self._restart_from_scratch(j["episode_id"], f"{lost} was not in storage")
+        elif self._machine_killed(report) and failed_row and (failed_row.get("attempt") or 0) < self.KILLED_TRIES:
+            # Nothing is wrong with the episode: the rented machine ended the process (BTR FR 120, 121). One more try.
+            print(f"{show['code']} ep{ep['number']} {name}: killed by the machine, trying again on another", flush=True)
+            if failed_row["id"] != j["id"] and (self.db.one("SELECT * FROM jobs WHERE id=?", (j["id"],)) or {}).get("status") == "failed":
+                self._set(j, status="waiting", progress=0, finished=None, message="")
+            self.retry(failed_row["id"])
+
+    KILLED_TRIES = 2
+
+    @staticmethod
+    def _machine_killed(report):
+        """The step's process was ended from outside (exit -9 / 137: out of memory), not by an error of its own."""
+        return bool(re.search(r"^exit (-9|137)\s*$", report or "", re.M))
 
     SCRATCH_NOTE = "restarted from scratch: "
 
@@ -4286,7 +4299,7 @@ class Runner:
         has_clean = self._file_from_before(work / "clean_noglow.mp4", show, ep)
         if step in ("check", "qc", "scene_sheet", "dynsrt"):
             return "render"
-        if step in ("bookends", "trans_plan", "transitions", "subs_dub", "subs_en") and not has_groups:
+        if step in ("verify", "bookends", "trans_plan", "transitions", "subs_dub", "subs_en") and not has_groups:
             return "render"
         if step in ("trans_plan", "transitions", "subs_dub", "subs_en") and not has_clean:
             return "render" if envfile.skip_bookends() else "bookends"
