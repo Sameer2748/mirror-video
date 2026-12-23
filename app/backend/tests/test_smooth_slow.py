@@ -117,7 +117,28 @@ def test_no_list_no_long_wait(tmp_path, monkeypatch):
     assert t[0] < 120
 
 
-def test_repeated_frames_are_dropped():
-    keep, t = S.unique_times([0, 5, 5, .1, 5, 5, 5, .1, 5, 5, 5, 5])
-    assert 3 not in keep and 7 not in keep and keep[0] == 0 and keep[-1] == 11
-    assert all(y >= x for x, y in zip(t, t[1:]))
+def frames(moves):
+    """Small pictures that move by the given steps, and their differences (0 = the same picture again)."""
+    import numpy as np
+    pos = np.cumsum([0] + list(moves)); return [np.full((4, 4), float(p)) for p in pos], [0.0] + [abs(float(m)) for m in moves]
+
+
+def test_repeats_are_dropped_also_when_every_picture_is_held():
+    assert S.unique_frames(*frames([5, 5, 0, 5, 5, 5, 0, 5, 5])) == [0, 1, 2, 4, 5, 6, 8, 9]
+    assert S.unique_frames(*frames([1, 0, 0] * 8)) == [0] + list(range(1, 24, 3))                 # held for 3 frames (WOBMESP 620, 2:07)
+    assert S.unique_frames(*frames([1, 0, 0] * 3 + [45] + [0, 0, 1] * 3)) == [0, 1, 4, 7, 10, 13, 16, 19]      # beside a cut
+    assert S.unique_frames(*frames([.3, .01] * 9)) == [0] + list(range(1, 18, 2))                # hardly moving
+
+
+def test_a_slow_movement_is_not_a_repeat():
+    keep = S.unique_frames(*frames([4] * 8 + [.6] * 12 + [4] * 8))
+    assert len([k for k in keep if 9 <= k <= 20]) >= 4                                           # it adds up: some stay
+    assert S.unique_frames(*frames([0] * 10)) == list(range(11))                                 # a still picture: nothing to do
+
+
+def test_no_freeze_before_a_cut_or_at_the_end():
+    keep, jump = [0, 3, 6, 9, 12, 15, 18], [0, 1, 1, 50, 1, 1, 1]
+    parts = S.shots(keep, jump); assert parts == [(0, 2), (3, 6)]
+    T = S.even_times(keep, parts, 21, .5)
+    assert T[2] == 8.5 and T[3] == 9 and T[-1] == 20.5 and all(b > a for a, b in zip(T, T[1:]))
+    assert S.shots(list(range(8)), [0, 25, 24, 26, 25, 24, 26, 25]) == [(0, 7)]                  # a fast camera move is no cut

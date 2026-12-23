@@ -15,13 +15,20 @@ Usage: smoothslow.py --job todo.json --video V --rife rife.tar.gz     (the GPU j
 import argparse, hashlib, json, os, subprocess, sys, tarfile, tempfile, time, urllib.request
 
 BELOW, MAX_S, MIN_FRAMES = 0.8, 10.0, 6
-CUT, FAR = 28.0, 22.0        # mean grey difference of 64x64 thumbnails: a cut / too far apart to make a frame between
+FAR = 22.0        # mean grey difference of 64x64 thumbnails: too far apart to make a frame between
+# RIFE 4.25 stands still for the first and the last tenth between two frames and moves evenly in between (measured on
+# optical flow, 2026-12-23: asked for 0.1 it gives 0.00, 0.3 -> 0.25, 0.5 -> 0.48, 0.9 -> 1.00). Asked with this
+# correction the movement does not stop for a moment at every source frame.
+STILL = 0.1
 
 
-def key(seg, nf, fps, src_bytes):
+VERSION = "v2"     # part of every file name: a better way of smoothing makes new files (dubstitch.smooth_key has it too)
+
+
+def key(seg, nf, fps, src_bytes, version=VERSION):
     """The file name of a smoothed clip: which source video (its size tells a cleaned copy from the original), which
     window, how many frames. `dubstitch.smooth_file` makes the same name."""
-    return hashlib.md5(f"{src_bytes}|{seg['us_start_ms']:.3f}|{seg['us_end_ms']:.3f}|{nf}|{fps}|v1".encode()).hexdigest()[:16]
+    return hashlib.md5(f"{src_bytes}|{seg['us_start_ms']:.3f}|{seg['us_end_ms']:.3f}|{nf}|{fps}|{version}".encode()).hexdigest()[:16]
 
 
 def frames_of(seg, fps):
@@ -55,25 +62,56 @@ def choose(segments, rows, fps, below=BELOW, max_s=MAX_S):
     return out
 
 
-def unique_times(diff):
-    """Source frames that really are new, and when each belongs. AI and converted footage repeats 20-30% of its
-    frames; keeping the repeats would keep the stutter. Times stay within about a frame of the real ones."""
+def level(diff, k, r=6):
+    """How much a new picture differs from the one before it around frame k: a high percentile, because footage that
+    holds every picture for 2-3 frames has mostly zeros here. A cut next to it does not count."""
     import numpy as np
-    n, keep = len(diff), [0]
-    for k in range(1, n):
-        near = [diff[q] for q in range(max(1, k - 3), min(n, k + 4)) if q != k]
-        m = float(np.median(near)) if near else 0.0
-        if k != n - 1 and m > .15 and diff[k] < .25 * m:
+    near = [diff[q] for q in range(max(1, k - r), min(len(diff), k + r + 1)) if q != k]
+    near = [d for d in near if d < 20] or near
+    return float(np.percentile(near, 80)) if near else 0.0
+
+
+def unique_frames(small, diff):
+    """Source frames that show a new picture. AI and converted footage repeats 20-30% of its frames, some of it holds
+    every picture for 2-3 frames (8-12 real pictures a second); keeping the repeats would keep the stutter. A slow real
+    movement adds up against the last picture kept, so it is not taken for a repeat."""
+    import numpy as np
+    keep = [0]
+    for k in range(1, len(diff)):
+        m = level(diff, k)
+        if m > .06 and diff[k] < .25 * m and float(np.abs(small[k] - small[keep[-1]]).mean()) < .35 * m:
             continue
         keep.append(k)
-    t = np.array(keep, float)
-    p = np.concatenate([2 * t[0] - t[4:0:-1], t, 2 * t[-1] - t[-2:-6:-1]]) if len(t) > 5 else t
-    if len(t) > 5:
-        w = np.array([1, 2, 3, 4, 5, 4, 3, 2, 1], float)
-        t = np.convolve(p, w / w.sum(), "same")[4:4 + len(keep)]
-        t[0], t[-1] = keep[0], keep[-1]
-        t = np.maximum.accumulate(t)
-    return keep, t
+    return keep
+
+
+def shots(keep, jump):
+    """[(first, last)] positions in `keep`, split at the cuts inside the clip. jump[q]: thumbnail difference of picture q
+    to the one before it. A fast camera move differs as much as a cut, but so do its neighbours."""
+    out, a = [], 0
+    for q in range(1, len(keep)):
+        near = sorted(jump[w] for w in range(max(1, q - 3), min(len(keep), q + 4)) if w != q)
+        if jump[q] > FAR and jump[q] > 2.5 * (near[len(near) // 2] if near else 0):
+            out.append((a, q - 1)); a = q
+    return out + [(a, len(keep) - 1)]
+
+
+def even_times(keep, parts, n, step):
+    """When each picture is shown (in source frames). Inside a shot the pictures are spread evenly, within about a frame
+    of their real time, and the last one is reached just as the shot ends: it does not freeze there."""
+    import numpy as np
+    T = np.array(keep, float)
+    for a, b in parts:
+        t = T[a:b + 1].copy(); end = (keep[b + 1] if b + 1 < len(keep) else n) - step
+        if len(t) > 5:
+            w = np.array([1, 2, 3, 4, 5, 4, 3, 2, 1], float)
+            p = np.concatenate([2 * t[0] - t[4:0:-1], t, 2 * t[-1] - t[-2:-6:-1]])
+            q = np.convolve(p, w / w.sum(), "same")[4:4 + len(t)]
+            t = np.clip(q, t - 1.5, t + 1.5); t[0] = keep[a]
+        if len(t) > 1 and end > t[0]:
+            t = t[0] + (t - t[0]) * (end - t[0]) / max(t[-1] - t[0], 1e-6)
+        T[a:b + 1] = np.maximum.accumulate(t)
+    return T
 
 
 class Rife:
@@ -115,25 +153,27 @@ def smooth_clip(rife, src, t0, t1, nf, fps, out):
         raise RuntimeError(f"only {len(F)} source frames")
     small = [cv2.GaussianBlur(cv2.cvtColor(cv2.resize(f, (270, 270), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY), (3, 3), 0).astype(np.float32) for f in F]
     diff = [0.0] + [float(np.abs(small[k] - small[k - 1]).mean()) for k in range(1, len(F))]
-    keep, T = unique_times(diff)
+    keep = unique_frames(small, diff); step = (t1 - t0) * sfps / nf
     th = [cv2.resize(small[k], (64, 64), interpolation=cv2.INTER_AREA) for k in keep]
+    jump = [0.0] + [float(np.abs(th[q] - th[q - 1]).mean()) for q in range(1, len(keep))]
+    parts = shots(keep, jump); T = even_times(keep, parts, len(F), step); last = {b for _a, b in parts}
     enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-", "-an",
                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p", "-r", str(fps), out + ".part.mp4"], stdin=subprocess.PIPE)
-    made = held = 0; at = (-1, None, None); step = (t1 - t0) * sfps / nf
+    made = held = 0; at = (-1, None, None)
     for n in range(nf):
-        x = min(n * step, float(T[-1])); j = int(np.searchsorted(T, x, "right")) - 1; j = min(max(j, 0), len(keep) - 1)
-        if j + 1 >= len(keep):
+        x = n * step; j = int(np.searchsorted(T, x, "right")) - 1; j = min(max(j, 0), len(keep) - 1)
+        if j in last:                                                    # the shot's last picture, until the cut
             y = F[keep[j]]
         else:
             r = float((x - T[j]) / max(T[j + 1] - T[j], 1e-6))
             if r < .03 or r > .97:
                 y = F[keep[j + (r > .5)]]
-            elif float(np.abs(th[j + 1] - th[j]).mean()) > FAR:          # a cut, or a jump no frame can be made for
+            elif jump[j + 1] > FAR:                                       # a jump no frame can be made for
                 y = F[keep[j + (r > .5)]]; held += 1
             else:
                 if at[0] != j:
                     at = (j, rife.load(F[keep[j]]), rife.load(F[keep[j + 1]]))
-                y = rife.between(at[1], at[2], r, h, w); made += 1
+                y = rife.between(at[1], at[2], STILL + (1 - 2 * STILL) * r, h, w); made += 1
         enc.stdin.write(np.ascontiguousarray(y).tobytes())
     enc.stdin.close()
     if enc.wait():

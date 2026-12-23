@@ -1922,7 +1922,7 @@ def smooth_dir(work):
 
 def smooth_key(cfg, s, nf, fps):
     """The same name smoothslow.key makes (this file travels to the machine alone)."""
-    return hashlib.md5(f"{os.path.getsize(cfg['src_video'])}|{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{fps}|v1"
+    return hashlib.md5(f"{os.path.getsize(cfg['src_video'])}|{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{fps}|v2"
                        .encode()).hexdigest()[:16]
 
 

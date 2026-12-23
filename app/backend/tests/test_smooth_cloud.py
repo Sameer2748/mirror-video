@@ -173,3 +173,10 @@ def test_second_start_label():
         q = _by(decisions=100 * h, manifest=100 * h + 500, sheet=100 * h + 1100, render=101 * h, check=102 * h); q.pop(miss)
         assert not f(q["sheet"], q)
     assert not f(dict(ok["sheet"], message="No space left on device"), ok)
+
+
+def test_the_editor_keeps_showing_the_first_version_until_the_next_render(tmp_path, r2):
+    s, sent, st = r2; q = seg(3000, 5000); ep = episode(tmp_path, q); t = smooth.tool()
+    s[f"p/shows/AAA/ep1/input/smooth/{t.key(q, 125, 25, 900, 'v1')}.mp4"] = b"x" * 2000
+    assert [x["state"] for x in smooth.spans(DB(), SHOW, ep, dict(segments=[q]))] == ["ready"]
+    assert smooth.start(DB(), SHOW, ep)["sent"] == 1                                             # a render makes the better one
