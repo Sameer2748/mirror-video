@@ -1916,6 +1916,15 @@ def seg_sig(s, nf, crop_h, W, H, FPS, hide_z=None):
     return sig + f"|{s['video']}" if s.get("video") else sig
 
 
+def smooth_file(work, s, nf, fps):
+    """The clip smoothslow.py made for exactly this source window and length, or None."""
+    if s.get("black") or s.get("video") or not os.path.isdir(os.path.join(work, "smooth")):
+        return None
+    k = hashlib.md5(f"{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{fps}|v1".encode()).hexdigest()[:16]
+    p = os.path.join(work, "smooth", k + ".mp4")
+    return p if os.path.isfile(p) and os.path.getsize(p) > 1000 else None
+
+
 def segment_mp4_ready(path, sig=None):
     """A leftover .ok from another rented machine is not enough: the mp4 itself has to be here."""
     if not os.path.isfile(path) or os.path.getsize(path) < 64:
@@ -2023,6 +2032,9 @@ def cmd_render(a):
         sig = seg_sig(s, nf, crop_h, W, H, FPS, hz_sig)
         if a.subs == "zoom" and len(pieces) > 1:
             sig += "|" + ",".join(f"{z:.3f}@{a0:.2f}" for a0, _b, z in pieces)
+        smooth = smooth_file(a.work, s, nf, FPS) if len(pieces) == 1 else None
+        if smooth:
+            sig += "|smooth"
         if time.time() > t_end:
             return
         if segment_mp4_ready(out, sig):
@@ -2038,6 +2050,8 @@ def cmd_render(a):
             return
         k = (nf / FPS) / max((s["us_end_ms"] - s["us_start_ms"]) / 1000, 0.04)
         src = s.get("video") or cfg["src_video"]
+        if smooth:                                 # already at its final length: same framing, no stretching
+            src, k, pieces = smooth, 1.0, [(0.0, nf / FPS, pieces[0][2])]
         nfs = _piece_nfs(pieces, nf)
         parts = []
         ok = True
@@ -2082,6 +2096,8 @@ def cmd_render(a):
         sig = seg_sig(s, nf, crop_h, W, H, FPS, hz_sig)
         if a.subs == "zoom" and len(pieces) > 1:
             sig += "|" + ",".join(f"{z:.3f}@{a0:.2f}" for a0, _b, z in pieces)
+        if len(pieces) == 1 and smooth_file(a.work, s, nf, FPS):
+            sig += "|smooth"
         return segment_mp4_ready(out, sig)
     done = sum(is_done(i) for i in range(len(segs)))
     print(f"rendered {done}/{len(segs)} segments")
@@ -2780,7 +2796,7 @@ def transition_source_window(side, hb, ha, pad=0.08):
     return t0, t1
 
 
-def clip_switches(cfg, segs, min_jump):
+def clip_switches(cfg, segs, min_jump, work=None, fps=0):
     """Clip switches of the clean master: our stitching only, not the source's own cuts.
 
     Each side keeps its own source span so a dissolve cannot pull the unused shot between two takes
@@ -2790,11 +2806,18 @@ def clip_switches(cfg, segs, min_jump):
     if op > 0 and abs(segs[0]["us_start_ms"] / 1000 - op) * 1000 > min_jump:
         opening = {"us_start_ms": 0, "us_end_ms": op * 1000, "it_start_ms": 0, "it_end_ms": op * 1000}
         out.append({"t": op, "out": _switch_side(opening, op), "inn": _switch_side(segs[0], segs[0]["us_start_ms"] / 1000)})
+    def side(seg, end):
+        """A smoothed clip is mixed from its own smooth frames, so it does not start to stutter in the mix."""
+        sd = _switch_side(seg, seg["us_end_ms" if end else "us_start_ms"] / 1000)
+        nf = round(seg["it_end_ms"] * fps / 1000) - round(seg["it_start_ms"] * fps / 1000) if work and fps else 0
+        p = smooth_file(work, seg, nf, fps) if nf > 0 else None
+        if p:
+            sd.update(video=p, u=nf / fps if end else 0.0, u0=0.0, u1=nf / fps, sp=1.0,
+                      src_window=[seg["us_start_ms"] / 1000, seg["us_end_ms"] / 1000])
+        return sd
     for x, y in zip(segs, segs[1:]):
         if abs(y["us_start_ms"] - x["us_end_ms"]) > min_jump:
-            out.append({"t": op + x["it_end_ms"] / 1000,
-                        "out": _switch_side(x, x["us_end_ms"] / 1000),
-                        "inn": _switch_side(y, y["us_start_ms"] / 1000)})
+            out.append({"t": op + x["it_end_ms"] / 1000, "out": side(x, True), "inn": side(y, False)})
     es = cfg.get("ending_src_s")
     end_s = cfg.get("ending_s", 0) or 0
     if end_s > 0 and es is not None and abs(es * 1000 - segs[-1]["us_end_ms"]) > min_jump:
@@ -2844,7 +2867,7 @@ def cmd_transitions(a):
     if hide_z:
         print("transitions: source subs zoom follows each mix window; mix only the two timeline clips")
     segs = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]["segments"]
-    sw = clip_switches(cfg, segs, a.min_jump)
+    sw = clip_switches(cfg, segs, a.min_jump, a.work, round(FPS))
     styles = [s.strip() for s in a.styles.split(",") if s.strip()]
     for s in styles:
         if s not in TRANSITION_HALF: raise SystemExit(f"unknown transition {s!r}; choose from {sorted(TRANSITION_HALF)}")
@@ -2880,11 +2903,11 @@ def cmd_transitions(a):
             raise RuntimeError(f"ffprobe has no frame rate for {path!r} (got {raw!r})")
         return int(rate[0]) / int(rate[1]) if len(rate) == 2 and rate[1] else float(rate[0])
     pad_vf = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
-    def grab(path, t0, t1, zoom):
+    def grab(path, t0, t1, zoom, window=None):
         """Frames of this take only, already the same size (and zoom) as the cut."""
         t0 = max(float(t0), 0.0)
         t1 = max(float(t1), t0 + 1 / max(FPS, 1))
-        z = zoom_for_range(measured, t0, t1) if (zoom and measured) else (hide_z if zoom else 1.0)
+        z = zoom_for_range(measured, *(window or (t0, t1))) if (zoom and measured) else (hide_z if zoom else 1.0)
         hf = hide_frame({}, z, W, H) if zoom else None
         vf = hf if hf else pad_vf
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", "-i", path, "-vf", vf,
@@ -2922,8 +2945,8 @@ def cmd_transitions(a):
                 a0, a1 = transition_source_window(oa, q["hb"], q["ha"])
                 b0, b1 = transition_source_window(ob, q["hb"], q["ha"])
                 cache[id(q)] = (
-                    grab(oa.get("video") or src_video, a0, a1, zoom=True),
-                    grab(ob.get("video") or src_video, b0, b1, zoom=True),
+                    grab(oa.get("video") or src_video, a0, a1, zoom=True, window=oa.get("src_window")),
+                    grab(ob.get("video") or src_video, b0, b1, zoom=True, window=ob.get("src_window")),
                 )
             return cache[id(q)]
         need = f1 - f0
