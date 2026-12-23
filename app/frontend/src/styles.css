@@ -629,6 +629,8 @@ select.trans-mode { font-size: 12px; padding: 5px 8px; max-width: 250px; }
 .clip.broll { background: #1d2a26; border-color: rgba(94, 234, 212, .55); }
 .clip.broll .thumbs { opacity: .45; }
 .broll-tag { font-size: 8.5px; font-weight: 800; letter-spacing: .04em; color: #062a23; background: var(--accent2); padding: 0 4px; border-radius: 3px; margin-right: 4px; }
+.smooth-tag { position: absolute; left: 48px; bottom: 4px; font: 700 8.5px var(--mono); color: #cfd6e4; background: rgba(0, 0, 0, .6); padding: 0 4px; border-radius: 3px; white-space: nowrap; }
+.smooth-tag.ready { color: #062a23; background: var(--accent2); }
 .zoom-tag { position: absolute; right: 4px; bottom: 4px; font: 700 8.5px var(--mono); color: var(--accent2); background: rgba(0, 0, 0, .6); padding: 0 4px; border-radius: 3px; }
 .lane-auto { background: rgba(255, 255, 255, .015); }
 .auto-piece { position: absolute; top: 3px; bottom: 3px; border-radius: 4px; background: var(--panel3); border: 1px solid var(--line2);

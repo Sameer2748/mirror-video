@@ -225,6 +225,7 @@ export default function ShowPage() {
       )}
       <TransitionMode show={show} onSaved={setShow} />
       <SourceSubsMode show={show} onSaved={setShow} />
+      <SmoothMode show={show} onSaved={setShow} />
       <NamesSheet show={show} />
       <FlagLimits show={show} onSaved={setShow} />
       <div className="footer-actions"><button className="ghost danger" onClick={remove}>Remove show</button></div>
@@ -337,6 +338,23 @@ export function SourceSubsMode({ show, onSaved }: { show: Show; onSaved: (s: Sho
         <span><b>Source videos have burned-in subtitles</b><br /><span className="muted small-text">Every episode of this show, including a bulk sheet, is measured at Render. The picture zooms from the top just enough that those captions fall off the bottom. A taller caption on one episode zooms more than a short one on another. The framing does not jump inside an episode.</span></span></label>
       <label className="radio-row"><input type="radio" checked={!on} onChange={() => set(false)} />
         <span><b>Leave the source picture as it is</b><br /><span className="muted small-text">Render does not zoom. An editor can still turn Source subs: auto zoom on for one episode.</span></span></label>
+    </div>
+  );
+}
+
+// Slowed clips: new in-between frames (made once per clip, shown in the editor, used by every render).
+export function SmoothMode({ show, onSaved }: { show: Show; onSaved: (s: Show) => void }) {
+  const [err, setErr] = useState<string | null>(null);
+  const on = !!(show.profile || {}).smooth_slow;
+  const set = (v: boolean) => api.patch<Show>(`/api/shows/${show.id}`, { profile: { smooth_slow: v } }).then(onSaved).catch((e) => setErr(e.message));
+  return (
+    <div className="card" style={{ marginTop: 22 }}>
+      <h3 style={{ marginTop: 0 }}>Slowed clips</h3>
+      <ErrorBox error={err} />
+      <label className="radio-row"><input type="radio" checked={on} onChange={() => set(true)} />
+        <span><b>Smooth them</b><br /><span className="muted small-text">Matched clips slower than ×0.80 and up to 10 seconds long get new in-between frames, so they do not stutter. Speed and length stay the same. The editor shows the smoothed clips and every render uses them; a clip you change is smoothed again at Render.</span></span></label>
+      <label className="radio-row"><input type="radio" checked={!on} onChange={() => set(false)} />
+        <span><b>Leave them as they are</b><br /><span className="muted small-text">A slowed clip repeats frames to fill its time.</span></span></label>
     </div>
   );
 }

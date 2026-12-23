@@ -6,18 +6,22 @@ frames is made new, at the same length and the same speed: matching, groups, edi
 Which clips (owner, 2026-12-23): slower than 0.8x, at most 10 s long, matched to the source. Not: a longer clip (a
 place where the story did not match), a dub line without a match, B-roll, an imported clip, a black gap.
 
-Writes W/smooth/<key>.mp4 and W/smooth/smooth.json. `dubstitch render` uses a file only when its key (source window,
-frames, fps) is the clip's own, so a clip changed in the editor afterwards plays as before.
-Usage: smoothslow.py --work W --rife <folder with model/ and train_log/> [--list]
+`dubstitch render` uses a file only when its key (source video, window, frames, fps) is the clip's own, so a clip changed
+in the editor afterwards plays as before.
+Usage: smoothslow.py --job todo.json --video V --rife rife.tar.gz     (the GPU job of dubstudio/smooth.py: each clip is
+                                                                       uploaded as soon as it is made)
+       smoothslow.py --work W --rife <folder with model/ and train_log/> [--list]     (this machine; W/pieces/smooth)
 """
-import argparse, hashlib, json, os, subprocess, sys, time
+import argparse, hashlib, json, os, subprocess, sys, tarfile, tempfile, time, urllib.request
 
 BELOW, MAX_S, MIN_FRAMES = 0.8, 10.0, 6
 CUT, FAR = 28.0, 22.0        # mean grey difference of 64x64 thumbnails: a cut / too far apart to make a frame between
 
 
-def key(seg, nf, fps):
-    return hashlib.md5(f"{seg['us_start_ms']:.3f}|{seg['us_end_ms']:.3f}|{nf}|{fps}|v1".encode()).hexdigest()[:16]
+def key(seg, nf, fps, src_bytes):
+    """The file name of a smoothed clip: which source video (its size tells a cleaned copy from the original), which
+    window, how many frames. `dubstitch.smooth_file` makes the same name."""
+    return hashlib.md5(f"{src_bytes}|{seg['us_start_ms']:.3f}|{seg['us_end_ms']:.3f}|{nf}|{fps}|v1".encode()).hexdigest()[:16]
 
 
 def frames_of(seg, fps):
@@ -138,11 +142,48 @@ def smooth_clip(rife, src, t0, t1, nf, fps, out):
     return dict(source_frames=len(F), repeats=len(F) - len(keep), frames=nf, made=made, held=held)
 
 
+def upload(url, path, tries=4):
+    for n in range(tries):
+        try:
+            with open(path, "rb") as f:
+                urllib.request.urlopen(urllib.request.Request(url, data=f.read(), method="PUT",
+                                                              headers={"Content-Type": "video/mp4"}), timeout=300).read()
+            return
+        except Exception:
+            if n == tries - 1:
+                raise
+            time.sleep(2 * 2 ** n)
+
+
+def run_job(path, video, rife_tar):
+    clips = json.load(open(path, encoding="utf-8"))["clips"]; d = tempfile.mkdtemp(); ok = 0; t = time.time()
+    with tarfile.open(rife_tar) as z:
+        z.extractall(os.path.join(d, "rife"))
+    rife = Rife(os.path.join(d, "rife")); print("device", rife.dev, flush=True)
+    for c in clips:
+        t1 = time.time(); out = os.path.join(d, c["key"] + ".mp4")
+        try:
+            r = smooth_clip(rife, video, c["t0"], c["t1"], c["nf"], c["fps"], out); upload(c["put"], out); ok += 1
+            print(f"clip {c['key']} smoothed", r, f"{time.time() - t1:.1f} s", flush=True)
+        except Exception as ex:                                  # the render plays this clip as before
+            print(f"clip {c['key']} not smoothed: {str(ex)[:300]}", flush=True)
+            try:                                                 # a few bytes instead of a clip: a render does not wait for it
+                open(out, "wb").write(b"failed"); upload(c["put"], out)
+            except Exception:
+                pass
+        if os.path.exists(out):
+            os.remove(out)
+    print(f"{ok}/{len(clips)} clips smoothed in {time.time() - t:.0f} s", flush=True)
+    return 0 if ok or not clips else 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--work", required=True); p.add_argument("--rife", default=""); p.add_argument("--below", type=float, default=BELOW)
+    p.add_argument("--work"); p.add_argument("--job"); p.add_argument("--video"); p.add_argument("--rife", default=""); p.add_argument("--below", type=float, default=BELOW)
     p.add_argument("--max-clip", type=float, default=MAX_S); p.add_argument("--list", action="store_true", help="only say which clips")
     a = p.parse_args(); W = a.work
+    if a.job:
+        sys.exit(run_job(a.job, a.video, a.rife))
     cfg = json.load(open(os.path.join(W, "config.json"), encoding="utf-8")); fps = int(cfg.get("out_fps") or 25)
     segs = json.load(open(os.path.join(W, "manifest_groups.json"), encoding="utf-8"))["segments"]
     rp = os.path.join(W, "rows.json"); rows = json.load(open(rp, encoding="utf-8")) if os.path.isfile(rp) else []
@@ -152,11 +193,11 @@ def main():
         print(f"clip {i}: {sp:.2f}x, {d:.2f} s -> {'left as it is: ' + why if why else 'smooth'}", flush=True)
     if a.list:
         return
-    D = os.path.join(W, "smooth"); os.makedirs(D, exist_ok=True); t = time.time(); rife = None; done = []
+    D = os.path.join(W, "pieces", "smooth"); size = os.path.getsize(cfg["src_video"]); os.makedirs(D, exist_ok=True); t = time.time(); rife = None; done = []
     for i, sp, d, why in todo:
         if why:
             continue
-        s = segs[i]; nf = frames_of(s, fps); name = key(s, nf, fps) + ".mp4"; out = os.path.join(D, name); t1 = time.time()
+        s = segs[i]; nf = frames_of(s, fps); name = key(s, nf, fps, size) + ".mp4"; out = os.path.join(D, name); t1 = time.time()
         rec = dict(clip=i, speed=sp, seconds=d, file=name)
         if not os.path.isfile(out):
             try:

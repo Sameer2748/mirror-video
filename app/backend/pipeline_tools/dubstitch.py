@@ -1916,13 +1916,57 @@ def seg_sig(s, nf, crop_h, W, H, FPS, hide_z=None):
     return sig + f"|{s['video']}" if s.get("video") else sig
 
 
-def smooth_file(work, s, nf, fps):
-    """The clip smoothslow.py made for exactly this source window and length, or None."""
-    if s.get("black") or s.get("video") or not os.path.isdir(os.path.join(work, "smooth")):
+def smooth_dir(work):
+    return os.path.join(work, "pieces", "smooth")            # "pieces/" never travels back from a rented machine
+
+
+def smooth_key(cfg, s, nf, fps):
+    """The same name smoothslow.key makes (this file travels to the machine alone)."""
+    return hashlib.md5(f"{os.path.getsize(cfg['src_video'])}|{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{fps}|v1"
+                       .encode()).hexdigest()[:16]
+
+
+def smooth_file(cfg, work, s, nf, fps):
+    """The smoothed clip made for exactly this source video, window and length, or None."""
+    if s.get("black") or s.get("video") or not os.path.isdir(smooth_dir(work)):
         return None
-    k = hashlib.md5(f"{s['us_start_ms']:.3f}|{s['us_end_ms']:.3f}|{nf}|{fps}|v1".encode()).hexdigest()[:16]
-    p = os.path.join(work, "smooth", k + ".mp4")
+    p = os.path.join(smooth_dir(work), smooth_key(cfg, s, nf, fps) + ".mp4")
     return p if os.path.isfile(p) and os.path.getsize(p) > 1000 else None
+
+
+def fetch_smooth(cfg, work, segs, fps, url, wait_s):
+    """Bring the smoothed clips of this edit list. Waits for the ones the GPU is still making, never longer than
+    `wait_s`; a clip that does not come is rendered the plain way."""
+    import urllib.request
+    want = set()
+    for s in segs:
+        nf = round(s["it_end_ms"] * fps / 1000) - round((s.get("it_start_ms") or 0) * fps / 1000)
+        if nf > 0 and not s.get("black") and not s.get("video") and (s["us_end_ms"] - s["us_start_ms"]) / (nf * 1000 / fps) < 0.81:
+            want.add(smooth_key(cfg, s, nf, fps))
+    d = smooth_dir(work); os.makedirs(d, exist_ok=True)
+    t0 = time.time(); links, seen, left = {}, False, set()
+    while want:
+        try:
+            ix = json.load(urllib.request.urlopen(url, timeout=30))
+            links = {k: v for k, v in (ix.get("clips") or {}).items() if k in want}
+            seen = bool(links) or not ix.get("known") or bool(want & set(ix["known"]))
+        except Exception as e:
+            print(f"smooth clips: no list yet ({str(e)[:80]})", flush=True)
+        left = set()
+        for k, u in links.items():
+            p = os.path.join(d, k + ".mp4")
+            if os.path.isfile(p):
+                continue
+            try:
+                urllib.request.urlretrieve(u, p + ".part"); os.replace(p + ".part", p)
+            except Exception:
+                left.add(k)
+        gone = time.time() - t0
+        if (seen and not left) or (not seen and gone > 90) or gone > wait_s:
+            break
+        time.sleep(8)
+    print(f"smooth clips: {len(links) - len(left)} of {len(links)} here after {time.time() - t0:.0f} s"
+          + (f"; {len(left)} play the plain way" if left else ""), flush=True)
 
 
 def segment_mp4_ready(path, sig=None):
@@ -1978,6 +2022,11 @@ def cmd_render(a):
             print("source subs: no burned-in caption block found, picture stays as it is")
             hide_z = None
     d = os.path.join(a.work, "segs" + tag); os.makedirs(d, exist_ok=True)
+    if getattr(a, "smooth_index", None):
+        try:
+            fetch_smooth(cfg, a.work, segs, FPS, a.smooth_index, a.smooth_wait)
+        except Exception as e:
+            print(f"smooth clips: rendering without them ({str(e)[:120]})", flush=True)
     t_end = time.time() + a.max_seconds
     this_src = os.path.abspath(cfg["src_video"])
 
@@ -2032,7 +2081,7 @@ def cmd_render(a):
         sig = seg_sig(s, nf, crop_h, W, H, FPS, hz_sig)
         if a.subs == "zoom" and len(pieces) > 1:
             sig += "|" + ",".join(f"{z:.3f}@{a0:.2f}" for a0, _b, z in pieces)
-        smooth = smooth_file(a.work, s, nf, FPS) if len(pieces) == 1 else None
+        smooth = smooth_file(cfg, a.work, s, nf, FPS)
         if smooth:
             sig += "|smooth"
         if time.time() > t_end:
@@ -2051,7 +2100,8 @@ def cmd_render(a):
         k = (nf / FPS) / max((s["us_end_ms"] - s["us_start_ms"]) / 1000, 0.04)
         src = s.get("video") or cfg["src_video"]
         if smooth:                                 # already at its final length: same framing, no stretching
-            src, k, pieces = smooth, 1.0, [(0.0, nf / FPS, pieces[0][2])]
+            u0 = s["us_start_ms"] / 1000
+            src, pieces, k = smooth, [((x - u0) * k, (y - u0) * k, z) for x, y, z in pieces], 1.0
         nfs = _piece_nfs(pieces, nf)
         parts = []
         ok = True
@@ -2096,7 +2146,7 @@ def cmd_render(a):
         sig = seg_sig(s, nf, crop_h, W, H, FPS, hz_sig)
         if a.subs == "zoom" and len(pieces) > 1:
             sig += "|" + ",".join(f"{z:.3f}@{a0:.2f}" for a0, _b, z in pieces)
-        if len(pieces) == 1 and smooth_file(a.work, s, nf, FPS):
+        if smooth_file(cfg, a.work, s, nf, FPS):
             sig += "|smooth"
         return segment_mp4_ready(out, sig)
     done = sum(is_done(i) for i in range(len(segs)))
@@ -2810,7 +2860,7 @@ def clip_switches(cfg, segs, min_jump, work=None, fps=0):
         """A smoothed clip is mixed from its own smooth frames, so it does not start to stutter in the mix."""
         sd = _switch_side(seg, seg["us_end_ms" if end else "us_start_ms"] / 1000)
         nf = round(seg["it_end_ms"] * fps / 1000) - round(seg["it_start_ms"] * fps / 1000) if work and fps else 0
-        p = smooth_file(work, seg, nf, fps) if nf > 0 else None
+        p = smooth_file(cfg, work, seg, nf, fps) if nf > 0 else None
         if p:
             sd.update(video=p, u=nf / fps if end else 0.0, u0=0.0, u1=nf / fps, sp=1.0,
                       src_window=[seg["us_start_ms"] / 1000, seg["us_end_ms"] / 1000])
@@ -4652,6 +4702,8 @@ def main():
     x.add_argument("--out", help="the rendered video WITHOUT subtitles (default: <work>/video_nosubs.mp4)")
     x.add_argument("--subs", choices=["keep", "crop", "zoom"], default="keep"); x.add_argument("--workers", type=int, default=4)
     x.add_argument("--max-seconds", type=int, default=100000)
+    x.add_argument("--smooth-index", help="signed link to the list of smoothed slow clips (dubstudio/smooth.py)")
+    x.add_argument("--smooth-wait", type=int, default=480, help="longest wait for smoothed clips that are still being made")
     x = sp.add_parser("verify"); x.add_argument("--work", required=True); x.add_argument("--workers", type=int, default=4)
     x = sp.add_parser("subs"); x.add_argument("--work", required=True); x.add_argument("--out", required=True, help="the subtitled final video")
     x.add_argument("--srt", help="SRT to burn (default: the dub SRT; e.g. the English one from `translate`)")

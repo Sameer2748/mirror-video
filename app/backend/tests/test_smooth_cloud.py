@@ -1,0 +1,122 @@
+"""Smoothed clips are made once, kept with the episode, and a show without the switch behaves exactly as before."""
+import io
+import json
+
+import pytest
+
+from dubstudio import cloud, runner, smooth, storage
+
+SHOW, OFF = dict(code="AAA", profile=dict(smooth_slow=True)), dict(code="AAA", profile={})
+
+
+class DB:
+    def one(self, *a):
+        return dict(r2_key="src.mp4", path="/x/src.mp4")
+
+
+@pytest.fixture
+def r2(monkeypatch):
+    s = {"src.mp4": b"v" * 900, "p/shared/" + smooth.RIFE: b"model"}; sent = []; st = {}
+    monkeypatch.setattr(storage, "configured", lambda: True)
+    monkeypatch.setattr(storage, "settings", lambda: dict(prefix="p"))
+    monkeypatch.setattr(storage, "head", lambda k: dict(size=len(s[k])) if k in s else None)
+    monkeypatch.setattr(storage, "get_bytes", lambda k: s[k])
+    monkeypatch.setattr(storage, "put_bytes", lambda k, b, *a: s.__setitem__(k, b))
+    monkeypatch.setattr(storage, "presign", lambda k, *a, **kw: "https://r2/" + k)
+    monkeypatch.setattr(storage, "listing", lambda pre, limit=200: dict(objects=[
+        dict(key=k, size=len(v)) for k, v in s.items() if k.startswith("p/" + pre)]))
+    monkeypatch.setattr(cloud, "available", lambda kind="cpu": True)
+    monkeypatch.setattr(cloud, "submit", lambda job, kind="cpu": sent.append(job) or st.__setitem__(f"j{len(sent)}", "IN_PROGRESS") or f"j{len(sent)}")
+    monkeypatch.setattr(cloud, "status", lambda i, kind="cpu": dict(status=st[i]))
+    for d in (smooth._asked, smooth._listed, smooth._sizes):
+        d.clear()
+    return s, sent, st
+
+
+def seg(us, it, start=0, s0=1000, **k):
+    return dict(kind="clip", us_start_ms=s0, us_end_ms=s0 + us, it_start_ms=start, it_end_ms=start + it, **k)
+
+
+def episode(tmp_path, *segs):
+    (tmp_path / "manifest_groups.json").write_text(json.dumps(dict(segments=list(segs))))
+    (tmp_path / "config.json").write_text("{}"); (tmp_path / "rows.json").write_text("[]")
+    return dict(id=5, number=1, work_dir=str(tmp_path))
+
+
+def todo(s, job):
+    return [c["key"] for c in json.loads(s[job["files"]["{F2}"].split("https://r2/")[1]])["clips"]]
+
+
+def finish(s, st, job, keys):
+    for k in keys:
+        s[f"p/shows/AAA/ep1/input/smooth/{k}.mp4"] = b"x" * 2000
+    st[job] = "COMPLETED"; smooth._asked.clear(); smooth._listed.clear()
+
+
+def test_off_does_nothing(tmp_path, r2):
+    s, sent, _ = r2; before = dict(s); ep = episode(tmp_path, seg(3000, 5000))
+    assert smooth.start(DB(), OFF, ep) is None and smooth.render_args(DB(), OFF, ep) == [] and smooth.spans(DB(), OFF, ep, {}) == []
+    assert not smooth.on(None) and not sent and s == before
+
+
+def test_made_once_and_only_the_edited_clip_again(tmp_path, r2):
+    s, sent, st = r2; a, b = seg(3000, 5000), seg(3000, 5000, start=5000, s0=20000)
+    ep = episode(tmp_path, a, b, seg(6000, 12000, start=10000, s0=30000), seg(2000, 2000, start=22000, s0=50000))
+    assert smooth.start(DB(), SHOW, ep)["wanted"] == 2 and len(sent) == 1
+    smooth.start(DB(), SHOW, ep); assert len(sent) == 1                       # still being made: not paid twice
+    first = todo(s, sent[0]); finish(s, st, "j1", first)
+    man = json.loads((tmp_path / "manifest_groups.json").read_text())
+    assert [x["state"] for x in smooth.spans(DB(), SHOW, ep, man)] == ["ready", "ready", "skipped"]
+    b2 = dict(b, us_end_ms=22800); ep = episode(tmp_path, a, b2)              # the editor trims one clip
+    assert [x["state"] for x in smooth.spans(DB(), SHOW, ep, dict(segments=[a, b2]))] == ["ready", "at render"]
+    args = smooth.render_args(DB(), SHOW, ep)
+    assert args[0] == "--smooth-index" and len(sent) == 2 and len(todo(s, sent[1])) == 1
+    ix = json.loads(s["p/shows/AAA/ep1/input/smooth/index.json"])
+    assert len(ix["clips"]) == 2 and first[0] in ix["clips"]
+    finish(s, st, "j2", todo(s, sent[1])); ep = episode(tmp_path, a, b)       # undo: the old one fits again
+    smooth.render_args(DB(), SHOW, ep); assert len(sent) == 2
+
+
+def test_two_jobs_keep_their_own_lists(tmp_path, r2):
+    s, sent, _ = r2; a, b = seg(3000, 5000), seg(3000, 5000, start=5000, s0=20000)
+    smooth.start(DB(), SHOW, episode(tmp_path, a)); smooth.start(DB(), SHOW, episode(tmp_path, a, b))
+    assert len(sent) == 2 and len(todo(s, sent[0])) == 1 and set(todo(s, sent[0])).isdisjoint(todo(s, sent[1]))
+    smooth.start(DB(), SHOW, episode(tmp_path, a, b)); assert len(sent) == 2
+
+
+def test_an_old_edit_list_is_not_sent(tmp_path, r2):
+    _, sent, _ = r2
+    assert smooth.render_args(DB(), SHOW, episode(tmp_path, seg(3000, 5000)), final=False)[0] == "--smooth-index" and not sent
+
+
+def test_a_clip_that_fails_twice_is_left_alone(tmp_path, r2):
+    _, sent, st = r2; ep = episode(tmp_path, seg(3000, 5000))
+    for n in range(4):
+        smooth.start(DB(), SHOW, ep)
+        for k in st:
+            st[k] = "FAILED"
+        smooth._asked.clear()
+    assert len(sent) == 2
+
+
+def test_trouble_never_reaches_the_render(tmp_path, r2, monkeypatch):
+    ep = episode(tmp_path, seg(3000, 5000))
+
+    def down(*a, **k):
+        raise RuntimeError("RunPod HTTP 401")
+    monkeypatch.setattr(cloud, "submit", down)
+    assert smooth.start(DB(), SHOW, ep) is None and smooth.render_args(DB(), SHOW, ep)[0] == "--smooth-index"
+    monkeypatch.setattr(storage, "listing", down); smooth._listed.clear()
+    assert smooth.spans(DB(), SHOW, ep, dict(segments=[seg(3000, 5000)])) == []
+
+
+@pytest.mark.parametrize("show,extra", [(OFF, False), (SHOW, True)])
+def test_the_render_command(tmp_path, r2, monkeypatch, show, extra):
+    ep = episode(tmp_path, seg(3000, 5000)); R = runner.Runner.__new__(runner.Runner); R.db = DB()
+    monkeypatch.setattr(R, "episode_context", lambda i: (show, ep, {}), raising=False)
+    monkeypatch.setattr(R, "_tail_from", lambda *a: "render", raising=False)
+    cmd = ["{py}", "dubstitch.py", "render", "--work", str(tmp_path), "--subs", "keep"]
+    by = dict(review=dict(id=1, step="review", status="done", params={}), render=dict(id=2, step="render", status="waiting", params=dict(cmd=cmd)))
+    got = dict(R._tail_commands(dict(by["render"], episode_id=5), by, str(tmp_path))[0])["render"]
+    plain = R._expand(cmd)
+    assert got[:len(plain)] == plain and (len(got) > len(plain)) == extra

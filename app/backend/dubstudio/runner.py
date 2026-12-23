@@ -7,7 +7,7 @@ from .db import now
 from .events import bus
 from .pipeline import steps as pipeline_steps, decisions as dec
 from .pipeline import story_beat as story_beat
-from . import cloud, deliver, envfile, scan, storage, timeline, visit_log
+from . import cloud, deliver, envfile, scan, smooth, storage, timeline, visit_log
 
 DONE = {"done", "skipped"}
 ACTIVE = {"running"}
@@ -4375,6 +4375,9 @@ class Runner:
             packed = self._expand(cmd)
             if envfile.skip_en_subs():
                 packed = self._cmd_without_en_subs(step, packed)
+            if step == "render" and smooth.on(show):
+                # before the review stop is passed the edit list on this disk can be an older one: only the link goes along
+                packed = packed + smooth.render_args(self.db, show, ep, final=(by.get("review") or {}).get("status") in DONE)
             named.append((step, packed))
             to_mark.append(sj)
         # The automatic cut (no B-roll, fast lines still fast) is rendered first, then the scene edit
@@ -5280,11 +5283,25 @@ class Runner:
         c["groups_review"] = out                          # `check` looks for the review sheet here
         json.dump(c, open(cp, "w"), indent=1)
 
+    def _smooth_soon(self, j):
+        """The edit list is ready: have its slow clips smoothed while the editor is opened (shows with the switch on)."""
+        def go():
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                if smooth.on(show):
+                    if not (Path(ep["work_dir"]) / "manifest_groups.json").is_file():
+                        storage.fetch_work_files(show, ep, force=True)
+                    smooth.start(self.db, show, ep)              # the list on disk: the pipeline's, or the editor's last one
+            except Exception as ex:
+                print("smooth:", ex)
+        threading.Thread(target=go, daemon=True).start()
+
     def _fn_review_gate(self, j):
         """Waits until Render is pressed, or auto-renders a first draft when there is no black gap."""
         work = j["params"]["ctx"]["W"]
         msg = "ready for review: open the editor, check the clips, then press Render"
         auto_tried = False
+        self._smooth_soon(j)
         while not self.stop.is_set():
             if j["id"] in self.cancelled:
                 self._set(j, status="cancelled", finished=now(), message="cancelled"); return
