@@ -9,7 +9,7 @@ from .config import cfg, ROOT
 from .db import DB, now
 from .events import bus
 from .runner import Runner, drop_previous_render
-from . import auth, busy as busy_mod, envfile, epslot, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, storage, subzoom, timeline as tlm
+from . import auth, busy as busy_mod, envfile, epslot, gen, imports, linksheet, presets, scan, deliver, names as nm, settings as stg, smooth, storage, subzoom, timeline as tlm
 from .pipeline import steps as pipeline_steps
 from .pipeline import decisions as dec
 from .cleanup import api as cleanup_api
@@ -1980,7 +1980,7 @@ def get_timeline(eid: int, pipeline: bool = False):
         **_subs(eid, ctx), "markers": _markers(eid), "proxy": _proxy_view(show, ep),
         "labels": (show["profile"].get("labels") or "DUB,SRC").split(","),
         "sub_style": show["profile"].get("sub_style", "box"), "sub_styles": show["profile"].get("sub_styles") or {},
-        "hide_source_subs": bool(show["profile"].get("hide_source_subs")),
+        "hide_source_subs": bool(show["profile"].get("hide_source_subs")), "smooth_slow": smooth.on(show),
         "episode_hide_source_subs": _episode_hides_source_subs(work),
         "source_sub_zoom": _cached_source_sub_zoom(show, ep, work),
         "transitions": _transitions_info(show), "cuts": tlm.cuts(tl),
@@ -2006,6 +2006,18 @@ def check_timeline(eid: int, body: dict = Body(...)):
     work = _get("episodes", eid)["work_dir"]
     _, fl, counts, probs = _check(eid, body, work)
     return {"flags": fl, "counts": counts, "problems": probs}
+
+
+@app.post("/api/episodes/{eid}/timeline/smooth")
+def smooth_timeline(eid: int, body: dict = Body(...)):
+    """Which clips of this timeline are smoothed: the finished ones with a link, so the editor plays what Render uses.
+    Only reads. The clips are made after the edit list is ready and again when Render is pressed (smooth.py)."""
+    ep = _get("episodes", eid); show = _get("shows", ep["show_id"]); work = ep["work_dir"]
+    if not smooth.on(show):
+        return {"clips": []}
+    tl = {"clips": body["clips"], "v2": body.get("v2") or [], "tracks": body.get("tracks") or {}, "total_ms": body["total_ms"]}
+    tlm.fit_episode(tl, _src_duration_ms(eid), {x["id"]: x["duration_ms"] for x in imports.items(work)})
+    return {"clips": smooth.spans(db(), show, ep, tlm.to_manifest(tl, work, 0))}
 
 
 @app.put("/api/episodes/{eid}/timeline")

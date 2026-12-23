@@ -1,13 +1,13 @@
 """Job runner: runs each episode's step graph in background threads, with resource slots, live progress,
 cancel / retry, and resume after a restart (the pipeline tools continue where they stopped)."""
-import json, os, re, shutil, signal, subprocess, sys, threading, time, traceback
+import hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback
 from pathlib import Path
 from .config import cfg
 from .db import now
 from .events import bus
 from .pipeline import steps as pipeline_steps, decisions as dec
 from .pipeline import story_beat as story_beat
-from . import cloud, deliver, envfile, scan, storage, timeline, visit_log
+from . import cloud, deliver, envfile, scan, smooth, storage, timeline, visit_log
 
 DONE = {"done", "skipped"}
 ACTIVE = {"running"}
@@ -2655,6 +2655,7 @@ class Runner:
             self._done_if_stored(sj, show, ep, check_out)
         if text.strip() == "STEP wait_review":
             self._pull_edit_list(show, ep)
+            self._smooth_soon(j)
             # The sheet step already finished. Leave the RunPod watch on this row, but do not
             # keep it "running" — that held the slot and the visit bar while a person reviews.
             self._set(j, status="needs_input",
@@ -3547,7 +3548,7 @@ class Runner:
             return self._run_cmd_cloud(j, cmd or prm["cmd"])
         if not force_local and cloud.enabled_for(j["step"]):  # CLOUD_STEPS: run it on a rented machine instead
             return self._run_cmd_cloud(j, cmd or prm["cmd"])
-        cmd = self._expand(cmd or prm["cmd"])
+        cmd = self._expand(cmd or prm["cmd"]) + self._smooth_args(j)
         if cfg.step_max_seconds and any(x in cmd for x in ("render", "transitions", "subs", "words")) or \
                 cfg.step_max_seconds and any(x.endswith(("mksrt.py", "lipgpu.py", "lipmesh.py")) for x in cmd):
             cmd += ["--max-seconds", str(cfg.step_max_seconds)]
@@ -3638,7 +3639,7 @@ class Runner:
                 self._set(j, message=cloud.step_wait_message("this step", info))
 
             self._set(j, message="sending the files to a rented machine")
-            res = cloud.run_command(self.db, show, ep, j["step"], self._expand(cmd), cfg,
+            res = cloud.run_command(self.db, show, ep, j["step"], self._expand(cmd) + self._smooth_args(j), cfg,
                                     log=log, on_progress=prog,
                                     timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
                                     release_log=j["log_path"], defer_wait=True)
@@ -4375,6 +4376,9 @@ class Runner:
             packed = self._expand(cmd)
             if envfile.skip_en_subs():
                 packed = self._cmd_without_en_subs(step, packed)
+            if step == "render" and smooth.on(show):
+                # before the review stop is passed the edit list on this disk can be an older one: only the link goes along
+                packed = packed + smooth.render_args(self.db, show, ep, final=(by.get("review") or {}).get("status") in DONE)
             named.append((step, packed))
             to_mark.append(sj)
         # The automatic cut (no B-roll, fast lines still fast) is rendered first, then the scene edit
@@ -5280,11 +5284,47 @@ class Runner:
         c["groups_review"] = out                          # `check` looks for the review sheet here
         json.dump(c, open(cp, "w"), indent=1)
 
+    def _smooth_args(self, j):
+        """A render that runs on its own (not in a visit) gets the smoothed clips too. [] for every other step and show."""
+        if j.get("step") != "render":
+            return []
+        try:
+            show, ep, _ = self.episode_context(j["episode_id"])
+            return smooth.render_args(self.db, show, ep)
+        except Exception as ex:
+            print("smooth:", ex)
+            return []
+
+    def _smooth_soon(self, j):
+        """The edit list is ready: have its slow clips smoothed while the editor is opened. Called on every poll of the
+        review stop; it only does something when the list on this disk is one it has not seen yet."""
+        p = Path(((j.get("params") or {}).get("ctx") or {}).get("W") or "/none") / "manifest_groups.json"
+        try:
+            sig = hashlib.md5(p.read_bytes()).hexdigest()
+        except OSError:
+            sig = None
+        seen = self.__dict__.setdefault("_smoothed_lists", {})
+        if seen.get(j["episode_id"], "") == sig:
+            return
+        seen[j["episode_id"]] = sig
+
+        def go():
+            try:
+                show, ep, _ = self.episode_context(j["episode_id"])
+                if smooth.on(show):
+                    if not (Path(ep["work_dir"]) / "manifest_groups.json").is_file():
+                        storage.fetch_work_files(show, ep, force=True)
+                    smooth.start(self.db, show, ep)              # the list on disk: the pipeline's, or the editor's last one
+            except Exception as ex:
+                print("smooth:", ex)
+        threading.Thread(target=go, daemon=True).start()
+
     def _fn_review_gate(self, j):
         """Waits until Render is pressed, or auto-renders a first draft when there is no black gap."""
         work = j["params"]["ctx"]["W"]
         msg = "ready for review: open the editor, check the clips, then press Render"
         auto_tried = False
+        self._smooth_soon(j)
         while not self.stop.is_set():
             if j["id"] in self.cancelled:
                 self._set(j, status="cancelled", finished=now(), message="cancelled"); return

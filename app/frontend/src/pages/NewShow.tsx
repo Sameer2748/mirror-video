@@ -14,6 +14,8 @@ const FIELDS: { key: string; label: string; type: "text" | "number" | "bool" | "
     hint: "Transparent style = white text on a dark see-through box (size, height from the bottom, and shade can be set per language in the editor). White box = a solid white bar of fixed height covering the bottom. White box (follows source caption) = the same white bar, but 2 or 3 lines tall to match the burned-in caption on that shot." },
   { key: "hide_source_subs", label: "Source videos have burned-in subtitles", type: "bool",
     hint: "Render measures each episode and zooms from the top until those captions fall off the bottom. A taller caption zooms more; the framing does not jump inside an episode. Left off, the picture stays as it is, and an editor can still turn the zoom on for one episode." },
+  { key: "smooth_slow", label: "Smooth slowed clips", type: "bool",
+    hint: "Matched clips slower than 0.80x and up to 10 seconds long get new in-between frames, so they do not stutter. Their speed and length stay the same." },
   { key: "output_dir", label: "Output folder", type: "text", hint: "inside the show folder; {N} = episode number" },
 ];
 

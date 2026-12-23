@@ -64,10 +64,13 @@ type Data = {
   timeline: Timeline; flags: Record<string, Flag[]>; counts: { red: number; yellow: number }; problems: string[];
   versions: Version[]; src_sentences: Sentence[]; dub_starts: number[]; lip_rows: number[]; subs: Subs; subs_edited: Record<Lang, boolean>;
   markers: Marker[]; proxy: Proxy; labels: string[]; sub_style: string; sub_styles: Partial<Record<Lang, SubStyle>>;
-  transitions: TransInfo; hide_source_subs?: boolean; episode_hide_source_subs?: boolean;
+  transitions: TransInfo; hide_source_subs?: boolean; episode_hide_source_subs?: boolean; smooth_slow?: boolean;
   source_sub_zoom?: { found: boolean; zoom: number; band_top: number | null; height: number } | null;
   src_duration_ms: number | null; state: Record<string, string>; show: { id: number; code: string }; episode: { id: number; number: number; status: string };
 };
+// a slowed clip with new in-between frames (backend smooth.py): the file plays at normal speed over t0-t1
+type SmoothSpan = { t0: number; t1: number; s0: number; s1: number; speed: number; state: "ready" | "making" | "at render" | "skipped"; why?: string | null; url?: string | null };
+const SMOOTH_TIP: Record<string, string> = { ready: "Smoothed: new in-between frames, same speed. This is the picture Render uses", making: "Being smoothed now", "at render": "Will be smoothed when you press Render" };
 type Snap = { clips: Clip[]; approved: string[]; subs: Subs; v2: Clip[] };
 type Tool = "select" | "razor" | "slip";
 
@@ -516,6 +519,22 @@ export default function Editor() {
     return () => { clearTimeout(t1); clearTimeout(t2); };
   }, [clips, approved, v2, tracks]); // eslint-disable-line
 
+  // ---- smoothed slow clips: which clips have one now (asked again after an edit, and while the GPU makes some) ----
+  const [smooth, setSmooth] = useState<SmoothSpan[]>([]);
+  const smoothMaking = smooth.some((s) => s.state === "making");
+  const smoothUrls = useRef<Record<string, string>>({});         // one link per clip for the whole visit: a new link would load it again
+  useEffect(() => {
+    if (!data?.smooth_slow) { setSmooth([]); return; }
+    let alive = true;
+    const ask = () => api.post<{ clips: SmoothSpan[] }>(`/api/episodes/${eid}/timeline/smooth`, { clips, v2, tracks, total_ms: total }).then((r) => {
+      if (!alive) return;
+      setSmooth(r.clips.map((s) => { if (!s.url) return s; const k = s.url.split("?")[0]; return { ...s, url: (smoothUrls.current[k] ||= s.url) }; }));
+    }).catch(() => {});
+    const t = window.setTimeout(ask, 600);
+    const iv = smoothMaking ? window.setInterval(ask, 15000) : undefined;
+    return () => { alive = false; clearTimeout(t); clearInterval(iv); };
+  }, [data?.smooth_slow, clips, v2, tracks, eid, total, smoothMaking]); // eslint-disable-line
+
   const flat = useMemo(() => flatten(tracks.v1?.hidden ? [] : clips, tracks.v2?.hidden ? [] : v2, total), [clips, v2, total, tracks]);
   const byId = useMemo(() => new Map([...clips, ...v2].map((c) => [c.id, c] as [string, Clip])), [clips, v2]);
   // a cut = a visible piece that starts its clip where the picture jumps in the source (a transition can go there)
@@ -598,7 +617,42 @@ export default function Editor() {
   const placePlayhead = (t: number) => {
     if (playheadEl.current) playheadEl.current.style.transform = `translateX(${(t / 1000) * zoomRef.current}px)`;
   };
-  const showFrame = useCallback((t: number, play: boolean) => {
+  // the smoothed copy of the clip on screen lies over the normal player, which keeps running underneath: a copy that is
+  // not loaded yet, or no longer fits an edited clip, simply is not shown
+  const smoVs = [useRef<HTMLVideoElement>(null), useRef<HTMLVideoElement>(null)];
+  const smoothRef = useRef<SmoothSpan[]>([]); smoothRef.current = smooth;
+  const showSmooth = (t: number, play: boolean) => {
+    const P = smoVs.map((r) => r.current); if (!P[0] || !P[1]) return;
+    const ready = smoothRef.current.filter((s) => s.url && t < s.t1);
+    const c = flatRef.current.length ? flatRef.current[findClip(flatRef.current, t)] : undefined;
+    const at = (o: { t0: number; t1: number; s0: number; s1: number }) => o.s0 + ((t - o.t0) * (o.s1 - o.s0)) / Math.max(o.t1 - o.t0, 1);
+    const now = ready.find((s) => t >= s.t0 && c && !c.gap && !c.media && t >= c.t0 && t < c.t1 && Math.abs(at(s) - at(c as any)) < 3);
+    const next = ready.filter((s) => s !== now && s.t0 > t && s.t0 - t < 30000).sort((a, b) => a.t0 - b.t0)[0];
+    for (const s of [now, next]) {                     // the clip on screen and the one after it each have a player
+      if (!s || P.some((v) => v!.dataset.u === s.url)) continue;
+      const v = P.find((q) => ![now?.url, next?.url].includes(q!.dataset.u || "")); if (!v) continue;
+      v.dataset.u = s.url!; v.src = s.url!;
+    }
+    for (const v of P as HTMLVideoElement[]) {
+      if (!now || v.dataset.u !== now.url || v.readyState < 2) { v.classList.add("hidden"); if (!v.paused) v.pause(); continue; }
+      const want = clamp((t - now.t0) / 1000 + (play ? leadOf(v) : 0), 0, Math.max(0, (now.t1 - now.t0) / 1000 - 1 / 30));
+      const err = v.currentTime - want;
+      if (play) {
+        if (v.paused && !v.ended) v.play().catch(() => {});
+        if (Math.abs(err) > 0.3 && !v.seeking) v.currentTime = want;
+        const rate = Math.abs(err) > 0.015 ? clamp(1 - clamp(err * 2, -0.25, 0.25), 0.5, 1.5) : 1;
+        if (Math.abs(v.playbackRate - rate) > 0.001) v.playbackRate = rate;
+      } else { if (!v.paused) v.pause(); if (Math.abs(err) > 0.02) v.currentTime = want; }
+      if (v.seeking && Math.abs(err) > 0.1) { v.classList.add("hidden"); continue; }
+      const under = vids[act.current].current;         // same framing and transition look as the picture below
+      if (under) { v.style.cssText = under.style.cssText; }
+      v.classList.remove("hidden");
+    }
+  };
+  const showFrame = useCallback((t: number, play: boolean) => { showPlain(t, play); showSmooth(t, play); }, [eid]); // eslint-disable-line
+  // paused: an edit, an undo or a clip that just got ready changes the picture at once, not at the next seek
+  useEffect(() => { if (audio.current?.paused) showSmooth(tRef.current, false); }, [smooth, flat]); // eslint-disable-line
+  const showPlain = useCallback((t: number, play: boolean) => {
     const ps = flatRef.current; if (!ps.length) return;
     const i = findClip(ps, t); const c = ps[i];
     let a = act.current; const A = vids[a].current, B = vids[1 - a].current; if (!A || !B) return;
@@ -780,7 +834,7 @@ export default function Editor() {
         if (!A.paused) A.pause();
         showFrame(end, false);
         vids.forEach((v) => v.current?.pause());
-        impV.current?.pause();
+        impV.current?.pause(); smoVs.forEach((v) => v.current?.pause());
         setPlaying(false);
       }
     };
@@ -795,7 +849,7 @@ export default function Editor() {
 
   const togglePlay = () => {
     const A = audio.current; if (!A) return;
-    if (playing) { holding.current = false; setHeld(false); A.pause(); vids.forEach((v) => v.current?.pause()); impV.current?.pause(); setPlaying(false); showFrame(tRef.current, false); }
+    if (playing) { holding.current = false; setHeld(false); A.pause(); vids.forEach((v) => v.current?.pause()); impV.current?.pause(); smoVs.forEach((v) => v.current?.pause()); setPlaying(false); showFrame(tRef.current, false); }
     else { A.currentTime = tRef.current / 1000; A.play().then(() => setPlaying(true)).catch((e) => say(`Cannot play: ${e.message}`, true)); }
   };
   useEffect(() => { if (data) setTimeout(() => showFrame(tRef.current, false), 300); }, [data]); // eslint-disable-line
@@ -1460,6 +1514,9 @@ export default function Editor() {
                 }} />
                 <video ref={vids[1]} className="hidden" src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[1] = ""; if (act.current === 1) showFrame(tRef.current, playing); }} />
                 <video ref={impV} className="hidden" preload="auto" muted playsInline onLoadedData={() => showFrame(tRef.current, !!audio.current && !audio.current.paused)} />
+                {data.smooth_slow && smoVs.map((r, k) => <video key={`smooth${k}`} ref={r} className="hidden" preload="auto" muted playsInline
+                  onLoadedData={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }}
+                  onSeeked={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }} />)}
                 <div className="mon-fx" ref={fxRef} />
               </div>
               {sub && (() => {
@@ -1471,7 +1528,7 @@ export default function Editor() {
             </div>
             <audio ref={audio} src={`/api/episodes/${eid}/media/dub_preview`} preload="auto" />
             {cur && <span className="mon-badge">{label(cur)} ← {S} {fmt(srcAt(cur, tShow))}</span>}
-            {cur && <span className="mon-badge right">×{speedOf(cur).toFixed(2)}</span>}
+            {cur && <span className="mon-badge right">×{speedOf(cur).toFixed(2)}{smooth.some((s) => s.state === "ready" && tShow >= s.t0 && tShow < s.t1) ? " · smooth" : ""}</span>}
             {held && <span className="mon-hold">picture catching up — the voice waits…</span>}
           </div>
           <div className="mon-bar">
@@ -1558,7 +1615,7 @@ export default function Editor() {
         onImportPath={async (path) => { try { const x = await api.post<Imp>(`/api/episodes/${eid}/imports/path`, { path }); say(`${x.name} imported`); loadBin(); } catch (e: any) { say(e.message, true); } }}
         onShowSource={() => { setSrcMedia(null); if (!srcOpen) toggleSrc(); }} onTrack={(lang) => setTrackDlg(lang)} labels={data.labels} />}
       <TimelineView eid={eid!} thumbRev={proxy.rev || 0} holes={data.timeline.holes || []} clips={clips} flags={flags} approved={approved} total={total} zoom={zoom} setZoom={setZoom} fitZoom={fitZoom}
-        tool={tool} sel={sel} setSel={(id) => { setSel(id); setSelCue(null); }} seek={seek} subs={subs} labels={data.labels} lipSet={lipSet}
+        tool={tool} sel={sel} setSel={(id) => { setSel(id); setSelCue(null); }} seek={seek} subs={subs} labels={data.labels} lipSet={lipSet} smooth={smooth}
         scroller={scroller} scrollerW={scrollerW} playheadEl={playheadEl} t={tShow} srcDur={srcDur}
         markers={markers} snapOn={snapOn} setSnapOn={setSnapOn} snapPts={snapPts} srcStarts={data.src_sentences.map((x) => x.start_ms)} tRef={tRef}
         selCue={selCue} onCuePick={(lang, k) => { setSelCue({ lang, k }); setSel(null); }} onCueAdd={cueAdd}
@@ -1842,7 +1899,7 @@ const H = { ruler: 24, marks: 16, flags: 14, v2: 46, v1: 64, auto: 30, src: 44, 
 
 function TimelineView(p: {
   eid: string; thumbRev: number; clips: Clip[]; flags: Record<string, Flag[]>; approved: string[]; total: number; zoom: number; setZoom: (z: number) => void; fitZoom: () => void;
-  tool: Tool; sel: string | null; setSel: (id: string | null) => void; seek: (t: number) => void; subs: { dub: Cue[]; en: Cue[] }; labels: string[]; lipSet: Set<number>;
+  tool: Tool; sel: string | null; setSel: (id: string | null) => void; seek: (t: number) => void; subs: { dub: Cue[]; en: Cue[] }; labels: string[]; lipSet: Set<number>; smooth: SmoothSpan[];
   scroller: React.RefObject<HTMLDivElement>; scrollerW: React.MutableRefObject<number>; playheadEl: React.RefObject<HTMLDivElement>; t: number; srcDur: number;
   onRoll: (i: number, t: number, done: boolean) => void; onSlip: (track: 1 | 2, i: number, d: number, done: boolean, base: Clip) => void; onRazor: (t: number) => void;
   onSwap: (i: number, j: number) => void; onSnapshot: () => Snap; pushUndo: (s: Snap) => void;
@@ -2073,17 +2130,19 @@ function TimelineView(p: {
   function clipBlock(c: Clip, i: number, track: 1 | 2) {
     const x = c.t0 * pxms, w = Math.max(2, (c.t1 - c.t0) * pxms - 1);
     const fl = p.flags[c.id]; const sev = worst(fl); const sp = speedOf(c);
+    const sm = p.smooth.find((s) => s.t0 < c.t1 - 1 && s.t1 > c.t0 + 1 && Math.abs(srcAt(c, Math.max(s.t0, c.t0)) - (s.s0 + (Math.max(s.t0, c.t0) - s.t0) * s.speed)) < 40);
     return (
       <div key={c.id} className={`clip ${c.broll ? "broll" : ""} ${track === 2 ? "on-v2" : ""} ${sev} ${c.locked ? "locked" : ""} ${p.sel === c.id ? "sel" : ""} ${drop === c.id ? "drop" : ""} ${dragId === c.id ? "dragging" : ""}`}
         style={{ left: x, width: w }} onPointerDown={(e) => clipDown(e, i, track)}
         onDragOver={(e) => { if (e.dataTransfer.types.includes("text/x-src-sentence")) { e.preventDefault(); setDrop(c.id); } }}
         onDragLeave={() => setDrop(null)}
         onDrop={(e) => { const v = e.dataTransfer.getData("text/x-src-sentence"); setDrop(null); if (v) { e.preventDefault(); e.stopPropagation(); if (track === 1) p.onDropSentence(i, v); else { p.setSel(c.id); p.onDropV2(c.t0, v); } } }}
-        title={`${track === 2 ? "V2 · " : ""}${c.broll ? "B-roll · " : ""}${c.zoom ? "repeat (zoomed in) · " : ""}${label(c)}  ${fmt(c.t0)}–${fmt(c.t1)}\n${c.dub_text}\n← ${fmt(c.s0)} ${c.src_text}\n×${sp.toFixed(2)}${c.note ? "\nWhy: " + c.note.replace(/^scene edit: /, "") : ""}${fl?.length ? "\n" + fl.map((f) => "• " + f.msg).join("\n") : ""}\nDrag an edge to trim it (⌥ = move the cut)`}>
+        title={`${track === 2 ? "V2 · " : ""}${c.broll ? "B-roll · " : ""}${c.zoom ? "repeat (zoomed in) · " : ""}${label(c)}  ${fmt(c.t0)}–${fmt(c.t1)}\n${c.dub_text}\n← ${fmt(c.s0)} ${c.src_text}\n×${sp.toFixed(2)}${c.note ? "\nWhy: " + c.note.replace(/^scene edit: /, "") : ""}${sm ? "\n" + (sm.state === "skipped" ? `Slowed, not smoothed: ${sm.why}` : SMOOTH_TIP[sm.state]) : ""}${fl?.length ? "\n" + fl.map((f) => "• " + f.msg).join("\n") : ""}\nDrag an edge to trim it (⌥ = move the cut)`}>
         <div className="thumbs">{thumbsFor(c, w, track === 2 ? H.v2 : H.v1)}</div>
         {w > 34 && <div className="cl">{c.locked ? "🔒 " : ""}{c.broll ? <span className="broll-tag">B-roll</span> : null}{label(c)}</div>}
         {w > 70 && c.zoom ? <span className="zoom-tag" title={`A repeat of footage used before, shown zoomed in ×${c.zoom}`}>repeat</span> : null}
-        {w > 46 && <span className="cs" style={{ color: sp < 0.67 || sp > 1.5 ? "var(--yellow)" : undefined }}>×{sp.toFixed(2)}</span>}
+        {w > 46 && <span className="cs" style={{ color: sm?.state === "ready" ? "var(--accent2)" : sp < 0.67 || sp > 1.5 ? "var(--yellow)" : undefined }}>×{sp.toFixed(2)}</span>}
+        {sm && sm.state !== "skipped" && w > 90 ? <span className={`smooth-tag ${sm.state === "ready" ? "ready" : ""}`} title={SMOOTH_TIP[sm.state]}>{sm.state === "ready" ? "Smooth" : sm.state === "making" ? "Smoothing…" : "Smooth at render"}</span> : null}
         {w > 80 && clipRows(c).some((r) => p.lipSet.has(r)) && <span className="lipi">👄</span>}
         {p.tool === "select" && <span className="edge l" onPointerDown={(e) => trimDown(e, track, i, "l")} />}
         {(p.cutIds.has(c.id) || c.tin) && (() => {
