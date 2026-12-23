@@ -112,7 +112,8 @@ def _credit_cluster(words):
     for i, n in enumerate(N):
         if not CREDIT_ANCHORS.search(n) or i in drop:
             continue
-        near = lambda k: 0 <= k < len(words) and abs(words[k][0] - words[i][0]) <= 1.5 and N[k] in CREDIT_WORDS
+        # up to 4 s: its first word can sit well before the rest (ROTB FR ep29: "Sous" 1.6 s before "'Amara")
+        near = lambda k: 0 <= k < len(words) and abs(words[k][0] - words[i][0]) <= 4 and N[k] in CREDIT_WORDS
         lo = hi = i
         while near(lo - 1) and not re.search(r"[.!?…»\"]$", words[lo - 1][2].strip()):
             lo -= 1

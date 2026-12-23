@@ -22,6 +22,11 @@ def test_rotb_ep1_as_whisper_gave_it():
     assert left(ws) == "sera exécutée."
 
 
+def test_rotb_ep29_first_word_far_ahead():
+    ws = [(621.08, 621.62, "commença."), (621.62, 621.82, "Sous")] + words("'Amara -titres .org communauté d la par réalisés", 623.26, same=True)
+    assert left(ws) == "commença."
+
+
 @pytest.mark.parametrize("credit", [
     "Sous-titres réalisés par la communauté d'Amara.org", "Sous -titres réalisés para la communauté d 'Amara .org",
     "Sous-titrage Société Radio-Canada", "Sous-titrage ST' 501", "❤️ par SousTitreur.com", "Subtítulos realizados por la comunidad de Amara.org",
