@@ -1320,6 +1320,10 @@ class Runner:
             if row.get("status") != "failed":
                 continue
             msg = (row.get("message") or "").strip()
+            if check_done and self._second_start_fail(row, by):
+                self._set(row, status="skipped", progress=1,
+                          message="the machine started this episode twice; the finished video uses the first edit list")
+                continue
             if not msg.startswith("FAIL "):
                 continue
             rest = msg[5:].strip()
@@ -1331,6 +1335,18 @@ class Runner:
             if skip:
                 self._set(row, status="skipped", progress=1, finished=now(),
                           message="leftover FAIL on the one-CPU sheet row; later steps finished")
+
+    @staticmethod
+    def _second_start_fail(row, by):
+        """The mapping sheet failed only because the rented machine began the episode again: the same visit had made the
+        edit list minutes before (WOBMESP 620, 624, KOTUBLACK 188), and everything after it finished. A sheet that fails
+        against old decisions (WOBMESP 316: a day-old match) is a real problem and stays failed."""
+        if row.get("step") != "sheet" or "decisions incomplete or inconsistent" not in (row.get("message") or ""):
+            return False
+        t = lambda n, k="finished": float((by.get(n) or {}).get(k) or 0)
+        bad = float(row.get("finished") or 0)
+        return bool(bad and (by.get("manifest") or {}).get("status") == "done" and bad - 3 * 3600 < t("decisions") <= t("manifest") < bad
+                    and t("check") > t("render") > bad)
 
     def _step_already_finished(self, j):
         """True when restarting this running row would redo work the next step is waiting on."""

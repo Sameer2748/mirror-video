@@ -626,7 +626,7 @@ export default function Editor() {
     const ready = smoothRef.current.filter((s) => s.url && t < s.t1);
     const c = flatRef.current.length ? flatRef.current[findClip(flatRef.current, t)] : undefined;
     const at = (o: { t0: number; t1: number; s0: number; s1: number }) => o.s0 + ((t - o.t0) * (o.s1 - o.s0)) / Math.max(o.t1 - o.t0, 1);
-    const now = ready.find((s) => t >= s.t0 && c && !c.gap && !c.media && t >= c.t0 && t < c.t1 && Math.abs(at(s) - at(c as any)) < 3);
+    const now = ready.find((s) => t >= s.t0 && c && !c.gap && !c.media && t >= c.t0 && t < c.t1 && Math.abs(at(s) - at(c as any)) < 25);          // less than one frame
     const next = ready.filter((s) => s !== now && s.t0 > t && s.t0 - t < 30000).sort((a, b) => a.t0 - b.t0)[0];
     for (const s of [now, next]) {                     // the clip on screen and the one after it each have a player
       if (!s || P.some((v) => v!.dataset.u === s.url)) continue;

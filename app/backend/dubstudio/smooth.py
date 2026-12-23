@@ -10,7 +10,7 @@ Nothing here may stop an episode: every failure leaves the clip as it renders to
 import hashlib, importlib.util, io, json, tarfile, threading, time
 from pathlib import Path
 
-from . import cloud, envfile, storage
+from . import cloud, envfile, storage, timeline
 
 KIND = "smooth"
 RIFE = "rife-4.25.tar.gz"                 # model/ + train_log/ (MIT), uploaded once to <prefix>/shared/
@@ -69,18 +69,56 @@ def source(db, ep):
     return (k, hit[1]) if hit[1] else (None, 0)
 
 
+def takes(manifest):
+    """[[segment index, ...]]: the pieces that play on as ONE clip. The pipeline's list holds a clip in several pieces
+    and the editor shows them joined (timeline.merge_render_takes), so the rules count the joined clip in both places.
+    A list the editor wrote is already what its user sees."""
+    segs = manifest["segments"]; out = []
+    for i, s in enumerate(segs):
+        c = dict(s, t0=s.get("it_start_ms") or 0, t1=s["it_end_ms"], s0=s["us_start_ms"], s1=s["us_end_ms"], media=s.get("video"))
+        if out and not manifest.get("dub_studio") and timeline.same_picture_take(out[-1][1], c):
+            out[-1][0].append(i); out[-1][1].update(t1=c["t1"], s1=c["s1"])
+        else:
+            out.append(([i], c))
+    return [ix for ix, _ in out]
+
+
 def plan(work, manifest, src_bytes):
-    """-> [{i, t0, t1, s0, s1, speed, seconds, why, key, nf}] for every clip under 0.8x in this edit list."""
+    """-> [{i, t0, t1, s0, s1, speed, seconds, why, key, nf}] for every clip under 0.8x in this edit list (a clip in
+    several pieces: one entry per piece, each with its own file)."""
     t = tool(); w = Path(work)
     fps = int(_json(w / "config.json", {}).get("out_fps") or 25)
     rows = _json(w / "rows.json", [])
     rows = rows if isinstance(rows, list) else rows.get("rows") or []
     segs, out = manifest["segments"], []
-    for i, speed, secs, why in t.choose(segs, rows, fps):
-        s = segs[i]; nf = t.frames_of(s, fps)
-        out.append(dict(i=i, t0=s.get("it_start_ms") or 0, t1=s["it_end_ms"], s0=s["us_start_ms"], s1=s["us_end_ms"],
-                        speed=speed, seconds=secs, why=why, nf=nf, fps=fps, key=t.key(s, nf, fps, src_bytes)))
+    for ix in takes(manifest):
+        whole = dict(segs[ix[0]], it_end_ms=segs[ix[-1]]["it_end_ms"], us_end_ms=segs[ix[-1]]["us_end_ms"],
+                     note=" ".join(str(segs[i].get("note") or "") for i in ix))
+        for _i, speed, secs, why in t.choose([whole], rows, fps):
+            for i in ix:
+                s = segs[i]; nf = t.frames_of(s, fps)
+                small = (s["us_end_ms"] - s["us_start_ms"]) / 1000 * fps < t.MIN_FRAMES
+                out.append(dict(i=i, t0=s.get("it_start_ms") or 0, t1=s["it_end_ms"], s0=s["us_start_ms"], s1=s["us_end_ms"],
+                                speed=speed, seconds=secs, why=why or ("too few source frames" if small else None), nf=nf,
+                                fps=fps, key=t.key(s, nf, fps, src_bytes)))
     return out
+
+
+def _pieces(p, others, have, tol=25.0):
+    """The finished files that together show exactly this clip: the first render made it in pieces, the editor has it as
+    one. [] when they do not cover it (it was edited, or a piece is missing)."""
+    sp = (p["s1"] - p["s0"]) / max(p["t1"] - p["t0"], 1); got = []; at = p["t0"]
+    for q in sorted(others, key=lambda q: q["t0"]):
+        if q["t0"] < p["t0"] - 1 or q["t1"] > p["t1"] + 1 or q["why"] and q["why"] != "too few source frames":
+            continue
+        if abs(q["t0"] - at) > 1 or any(abs(p["s0"] + (q[a] - p["t0"]) * sp - q[b]) > tol for a, b in (("t0", "s0"), ("t1", "s1"))):
+            return []
+        if not q["why"]:
+            if q["key"] not in have:
+                return []
+            got.append(q)
+        at = q["t1"]
+    return got if got and abs(at - p["t1"]) <= 1 else []
 
 
 def made(show, ep, fresh=False):
@@ -129,7 +167,17 @@ def spans(db, show, ep, manifest):
         have = made(show, ep) if todo else set()
         busy = _busy(_get_json(_key(show, ep, JOB))) if any(not p["why"] and p["key"] not in have for p in todo) else set()
         out = []
+        first = None
         for p in todo:
+            if not p["why"] and p["key"] not in have:
+                if first is None:
+                    first = plan(ep["work_dir"], timeline.pipeline_manifest(ep["work_dir"]) or dict(segments=[]), size)
+                got = _pieces(p, first, have)
+                for q in got:
+                    out.append(dict(t0=q["t0"], t1=q["t1"], s0=q["s0"], s1=q["s1"], speed=q["speed"], state="ready", why=None,
+                                    url=storage.presign(_key(show, ep, q["key"] + ".mp4"), 6 * 3600)))
+                if got:
+                    continue
             st = "skipped" if p["why"] else "ready" if p["key"] in have else "making" if p["key"] in busy else "at render"
             out.append(dict(t0=p["t0"], t1=p["t1"], s0=p["s0"], s1=p["s1"], speed=p["speed"], state=st, why=p["why"],
                             url=storage.presign(_key(show, ep, p["key"] + ".mp4"), 6 * 3600) if st == "ready" else None))
