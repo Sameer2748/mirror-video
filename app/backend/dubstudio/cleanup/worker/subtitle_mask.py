@@ -37,7 +37,7 @@ from concurrent.futures import ProcessPoolExecutor
 import cv2
 import numpy as np
 
-VERSION = "subtitle-mask-2.3"
+VERSION = "subtitle-mask-2.4"
 TOP_LIMIT = 0.25          # nothing above this share of the frame height is read or masked (was 0.5, the midpoint)
 WORK_WIDTH = 720          # OCR runs on the part of the frame below TOP_LIMIT, scaled to this width
 DET_SIDE = 736            # RapidOCR detector size cap (long side); its default upscales and is 3x slower
@@ -147,6 +147,59 @@ def _edge_card(gray, coords, mid):
     if min(dx[left], dx[right]) < 4 or max(dx[left], dx[right]) < 13 or right - left < .12 * w or right - left > .96 * w:
         return None
     return [left + 1, top + 1, right + 1, bottom + 1]
+
+
+# A see-through dark box (white text on 25-60% black, our own subtitle style too) makes the picture behind it darker by ONE
+# factor along its whole edge; a natural edge does not. In a dark scene that step is a few grey levels, far below what
+# _edge_card needs, and only the letters were masked: the box stayed visible as a faint darker field (Tra 24 ep, 2026-12-23).
+DIM_LOW, DIM_HIGH = 0.35, 0.90     # brightness inside / outside
+DIM_LIGHT = 10.0                   # a column darker than this says nothing about the factor
+DIM_EVERY = 6                      # measured on every 6th frame and whenever the text is read
+DIM_AGREE = 0.60                   # share of the usable columns that must show the same factor (+-0.08)
+
+
+def _dim_edge(strip, lo, hi, inner):
+    """Strongest one-factor step between rows lo..hi of `strip`. inner: +1 the box is below the edge, -1 above.
+    -> (row, factor, agreement) or None. The row is the first row inside the box (inner=1) / the first below it (-1)."""
+    best = None
+    for e in range(max(5, lo), min(strip.shape[0] - 5, hi) + 1):
+        up, down = np.median(strip[e - 4:e - 1], axis=0), np.median(strip[e + 1:e + 4], axis=0)
+        inn, out = (down, up) if inner > 0 else (up, down)
+        ok = out > DIM_LIGHT
+        if ok.sum() < max(24, .2 * ok.size):
+            continue
+        q = inn[ok] / out[ok]
+        med = float(np.median(q))
+        if not DIM_LOW < med < DIM_HIGH:
+            continue
+        agree = float((np.abs(q - med) < .08).mean())
+        if agree >= DIM_AGREE and (best is None or agree - med > best[3]):
+            best = (e, med, agree, agree - med)
+    return best[:3] if best else None
+
+
+def dim_box(gray, text_box, mid):
+    """See-through box around the caption -> {"ratio", "sides": [l, t, r, b] (None = not measurable here)} or None."""
+    h, w = gray.shape
+    x0, y0, x1, y1 = (int(v) for v in text_box)
+    if x1 - x0 < .06 * w or y1 - y0 < 8:
+        return None
+    g = gray.astype(np.float32)
+    ry, rx = max(16, round(.045 * h)), max(24, round(.06 * w))
+    span = g[:, max(0, x0):min(w, x1)]
+    found = {1: _dim_edge(span, max(mid, y0 - ry), y0 - 2, 1), 3: _dim_edge(span, y1 + 1, min(h, y1 + ry), -1)}
+    if not found[1] and not found[3]:
+        return None
+    rows = g[y0:min(h, y1)].T
+    found[0], found[2] = _dim_edge(rows, x0 - rx, x0 - 2, 1), _dim_edge(rows, x1 + 1, x1 + rx, -1)
+    q = [f[1] for f in found.values() if f]
+    if len(q) < 2:
+        return None
+    med = float(np.median(q))
+    sides = [found[k][0] if found[k] and abs(found[k][1] - med) <= .08 else None for k in range(4)]
+    if sum(v is not None for v in sides) < 2:
+        return None
+    return {"ratio": round(med, 3), "sides": sides}
 
 
 def _box(a):
@@ -281,6 +334,8 @@ def analyse_range(job):
             last_rec_at = i
         last_layout = lay
         rects, meta = frame_mask(frame, last_rec if polys else [], polys)
+        if meta.get("text_box") and rects and (last_rec_at == i or i % DIM_EVERY == 0):
+            meta["dim"] = dim_box(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), meta["text_box"], mid)      # None: looked, not seen
         out.append({"frame": i, "cut": cut, "det": len(polys), "rects": rects, **meta})
     cap.release()
     return out
@@ -344,6 +399,74 @@ def card_fill(records, *, width, height):
         r["reason"], r["style"] = "card_from_episode", "card"
         changed += 1
     return changed
+
+DIM_EPISODE = 0.5         # share of the captions with a measured see-through box that makes it the video's caption style
+DIM_NEAR = 0.06           # ... with the same factor
+
+
+def dim_fill(records, *, width, height):
+    """When this video's captions stand in a see-through box, mask the whole box on every caption frame. -> frames changed
+
+    The box is measured where the picture is light enough; its margins around the text are the same everywhere, so
+    captions in dark scenes take them from the others."""
+    groups, last = [], None
+    for r in records:
+        t = r.get("text_box") if r.get("rects") else None
+        if not t:
+            last = None
+            continue
+        same = (last and r["frame"] == last[-1]["frame"] + 1 and r.get("text") == last[-1].get("text")
+                and max(abs(a - b) for a, b in zip(t, last[-1]["text_box"])) <= .02 * width)
+        if same:
+            last.append(r)
+        else:
+            last = [r]; groups.append(last)
+    seen = []
+    for g in groups:
+        looked = [r["dim"] for r in g if "dim" in r]
+        hits = [d for d in looked if d]
+        if looked:
+            seen.append((g, hits if len(hits) >= .5 * len(looked) else []))
+    hit = [(g, d) for g, d in seen if d]
+    if len(hit) < max(2, DIM_EPISODE * len(seen)):
+        return 0
+    factor = float(np.median([np.median([d["ratio"] for d in ds]) for _g, ds in hit]))
+    good = [(g, ds) for g, ds in hit if abs(np.median([d["ratio"] for d in ds]) - factor) <= DIM_NEAR]
+    if len(good) < .7 * len(hit):
+        return 0
+
+    def text_of(g):
+        b = np.array([r["text_box"] for r in g], float)
+        return [float(np.median(b[:, k])) for k in range(4)]
+    margins = [[], [], [], []]
+    for g, ds in good:
+        t = text_of(g)
+        for k in range(4):
+            v = [d["sides"][k] for d in ds if d["sides"][k] is not None and abs(d["ratio"] - factor) <= DIM_NEAR]
+            if v:
+                margins[k].append(abs(float(np.median(v)) - t[k]))
+    if min(len(margins[1]), len(margins[3])) < 2 or not (margins[0] or margins[2]):
+        return 0
+    m = [float(np.median(v)) if v else None for v in margins]
+    m[0], m[2] = m[0] if m[0] is not None else m[2], m[2] if m[2] is not None else m[0]
+    if any(np.median(np.abs(np.array(v) - np.median(v))) > .012 * height for v in margins if len(v) > 2):
+        return 0                                             # not one box design: leave it to the other rules
+    pad, mid, changed = max(6, round(min(height, width) * .01)), top_row(height), 0
+    for g in groups:
+        b = np.array([r["text_box"] for r in g], float)
+        t = [b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()]
+        box = [t[0] - m[0], t[1] - m[1], t[2] + m[2], t[3] + m[3]]
+        for k in range(4):                                   # its own edge where it was measured
+            v = [d["sides"][k] for d in (r.get("dim") for r in g) if d and d["sides"][k] is not None and abs(d["ratio"] - factor) <= DIM_NEAR]
+            if v and abs(float(np.median(v)) - box[k]) <= .03 * width:
+                box[k] = min(box[k], float(np.median(v))) if k < 2 else max(box[k], float(np.median(v)))
+        rect = [max(0, int(box[0]) - pad), max(mid, int(box[1]) - pad), min(width, int(math.ceil(box[2])) + pad), min(height, int(math.ceil(box[3])) + pad)]
+        for r in g:
+            r["rects"] = [_union([rect, *(q for q in r["rects"] if q[1] >= rect[1] - 2 * pad)])]
+            r["reason"], r["style"] = "dim_box", "card"
+            changed += 1
+    return changed
+
 
 def _grow(rects, px, w, h, mid):
     return [[max(0, x0 - px), max(mid, y0 - px), min(w, x1 + px), min(h, y1 + px)] for x0, y0, x1, y1 in rects]
@@ -718,6 +841,7 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     for r in records:
         r["t"] = round(r["frame"] / pr["fps"], 4)
     card_fill(records, width=pr["width"], height=pr["height"])
+    dim = dim_fill(records, width=pr["width"], height=pr["height"])
     classify(records, width=pr["width"], height=pr["height"])
     confirm_holds(video, records, width=pr["width"], height=pr["height"])
     carried = carry_lines(video, records, width=pr["width"], height=pr["height"])
@@ -726,7 +850,8 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     write_mask_video(records, mask_path, width=pr["width"], height=pr["height"], fps=f"{pr['fps_num']}/{pr['fps_den']}")
     counts = Counter(r["status"] for r in records)
     summary = {"frames": len(records), "statuses": dict(counts), "seconds": round(time.time() - t0, 1),
-               "workers": len(jobs), "needs_review": counts.get("review", 0), "carried_frames": carried}
+               "workers": len(jobs), "needs_review": counts.get("review", 0), "carried_frames": carried,
+               "see_through_box_frames": dim}
     doc = {"version": VERSION, "source": os.path.basename(video), "probe": pr, "summary": summary,
            "settings": {"top_limit": TOP_LIMIT, "work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
                         "hold_edge": HOLD_EDGE, "loosen_frac": LOOSEN_FRAC, "cut_diff": CUT_DIFF},
