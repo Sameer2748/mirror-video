@@ -100,11 +100,11 @@ def plan(work, manifest, src_bytes):
                 small = (s["us_end_ms"] - s["us_start_ms"]) / 1000 * fps < t.MIN_FRAMES
                 out.append(dict(i=i, t0=s.get("it_start_ms") or 0, t1=s["it_end_ms"], s0=s["us_start_ms"], s1=s["us_end_ms"],
                                 speed=speed, seconds=secs, why=why or ("too few source frames" if small else None), nf=nf,
-                                fps=fps, key=t.key(s, nf, fps, src_bytes)))
+                                fps=fps, key=t.key(s, nf, fps, src_bytes), old=t.key(s, nf, fps, src_bytes, "v1")))
     return out
 
 
-def _pieces(p, others, have, tol=25.0):
+def _pieces(p, others, file, tol=25.0):
     """The finished files that together show exactly this clip: the first render made it in pieces, the editor has it as
     one. [] when they do not cover it (it was edited, or a piece is missing)."""
     sp = (p["s1"] - p["s0"]) / max(p["t1"] - p["t0"], 1); got = []; at = p["t0"]
@@ -114,7 +114,7 @@ def _pieces(p, others, have, tol=25.0):
         if abs(q["t0"] - at) > 1 or any(abs(p["s0"] + (q[a] - p["t0"]) * sp - q[b]) > tol for a, b in (("t0", "s0"), ("t1", "s1"))):
             return []
         if not q["why"]:
-            if q["key"] not in have:
+            if not file(q):
                 return []
             got.append(q)
         at = q["t1"]
@@ -165,22 +165,24 @@ def spans(db, show, ep, manifest):
             return []
         todo = plan(ep["work_dir"], manifest, size)
         have = made(show, ep) if todo else set()
-        busy = _busy(_get_json(_key(show, ep, JOB))) if any(not p["why"] and p["key"] not in have for p in todo) else set()
+        def file(p):                                         # the first version's file until a render makes the better one
+            return p["key"] if p["key"] in have else p["old"] if p["old"] in have else None
+        busy = _busy(_get_json(_key(show, ep, JOB))) if any(not p["why"] and not file(p) for p in todo) else set()
         out = []
         first = None
         for p in todo:
-            if not p["why"] and p["key"] not in have:
+            if not p["why"] and not file(p):
                 if first is None:
                     first = plan(ep["work_dir"], timeline.pipeline_manifest(ep["work_dir"]) or dict(segments=[]), size)
-                got = _pieces(p, first, have)
+                got = _pieces(p, first, file)
                 for q in got:
                     out.append(dict(t0=q["t0"], t1=q["t1"], s0=q["s0"], s1=q["s1"], speed=q["speed"], state="ready", why=None,
-                                    url=storage.presign(_key(show, ep, q["key"] + ".mp4"), 6 * 3600)))
+                                    url=storage.presign(_key(show, ep, file(q) + ".mp4"), 6 * 3600)))
                 if got:
                     continue
-            st = "skipped" if p["why"] else "ready" if p["key"] in have else "making" if p["key"] in busy else "at render"
+            st = "skipped" if p["why"] else "ready" if file(p) else "making" if p["key"] in busy else "at render"
             out.append(dict(t0=p["t0"], t1=p["t1"], s0=p["s0"], s1=p["s1"], speed=p["speed"], state=st, why=p["why"],
-                            url=storage.presign(_key(show, ep, p["key"] + ".mp4"), 6 * 3600) if st == "ready" else None))
+                            url=storage.presign(_key(show, ep, file(p) + ".mp4"), 6 * 3600) if st == "ready" else None))
         return out
     except Exception as ex:
         print("smooth: the editor shows the clips without it:", ex)
