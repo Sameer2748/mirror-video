@@ -87,8 +87,43 @@ def heard_words(a):
 
 # Whisper's well-known invented lines (credits it learned from subtitled TV), heard in silence or music at the end.
 # TOLR ep24 (Italian): "Sottotitoli e revisione QTSS a cura di" after the last line.
-HALLUCINATIONS = [r"sottotitoli\b.{0,60}?(a cura di|amara\.org)(\s+\S+)?", r"sottotitolato da\b.{0,40}",
-                  r"untertitel(ung)?\b.{0,60}?(zdf|amara\.org|ard|funk)\S*", r"subtitles by\b.{0,40}", r"amara\.org"]
+# ROTB FR ep1: "Sous-titres realises par la communaute d'Amara.org", burned into the last seconds of the video.
+_TITLES = r"(?:sous[\s'’-]*titr(?:es|age)|sottotitoli|untertitel(?:ung)?|subt[ií]tulos|legendas|subtitles)"
+HALLUCINATIONS = [r"sottotitoli\b.{0,60}?(a cura di|amara\s*\.\s*org)(\s+\S+)?", r"sottotitolato da\b.{0,40}",
+                  r"untertitel(ung)?\b.{0,60}?(zdf|amara\s*\.\s*org|ard|funk)\S*(\s+für\s+funk\S*)?(\s+20\d\d\b\S*)?", r"subtitles by\b.{0,40}",
+                  _TITLES + r"\b.{0,60}?amara\s*\.\s*org(\S*)",
+                  r"sous[\s'’-]*titrage\s+(st\b\W*\s*501|(de la )?soci[ée]t[ée]\s+radio[\s-]*canada)\S*",
+                  r"(par\s+)?sous[\s-]*titreur\s*\.\s*com", r"amara\s*\.\s*org"]
+# Every word of those Amara credits, in our languages. Whisper gives them all the same time and the word list is
+# sorted, so they arrive in alphabetical order ("Sous 'Amara -titres .org communaute d la par realises") and no
+# phrase matches. Around "Amara" + "org" these words are the credit, whatever their order.
+CREDIT_WORDS = {_w for _w in """sous titres titre titrage soustitres soustitrage réalisés réalisé realises par la communauté communaute
+    d de damara lamara amara org amaraorg damaraorg sottotitoli creati dalla comunità comunita di a cura untertitel untertitelung der
+    die von im auftrag community amaraorgcommunity orgcommunity subtítulos subtitulos realizados por comunidad legendas pela comunidade
+    subtitles by the st 501 société societe radio canada radiocanada revisione e qtss zdf funk für des 2017 2018 2019 2020 2021 2022 2023""".split()}
+# One of these with a second credit word beside it is a credit.
+CREDIT_ANCHORS = re.compile(r"amara|^qtss$|^zdf$|^501$|titrage$")
+
+
+def _credit_cluster(words):
+    """Indexes of an Amara credit whose words came in any order. Stops at the end of a real sentence."""
+    N = [re.sub(r"[^\w]", "", w[2].lower()) for w in words]
+    drop = set()
+    for i, n in enumerate(N):
+        if not CREDIT_ANCHORS.search(n) or i in drop:
+            continue
+        near = lambda k: 0 <= k < len(words) and abs(words[k][0] - words[i][0]) <= 1.5 and N[k] in CREDIT_WORDS
+        lo = hi = i
+        while near(lo - 1) and not re.search(r"[.!?…»\"]$", words[lo - 1][2].strip()):
+            lo -= 1
+        while near(hi + 1):
+            hi += 1
+        got = " ".join(N[lo:hi + 1])
+        # A character called Amara stays: the credit also has "org" or a "subtitles" word beside it.
+        if "org" in got or (hi - lo >= 1 and re.search(
+                r"\bsous\b|titres|titrage|sottotitoli|untertitel|subt[ií]tulos|legendas|subtitles|qtss.*cura|cura.*qtss|auftrag", got)):
+            drop.update(range(lo, hi + 1))
+    return drop
 
 
 def drop_hallucinations(words):
@@ -96,7 +131,10 @@ def drop_hallucinations(words):
     for i, w in enumerate(words):
         if text: text += " "
         pos.append((len(text), i)); text += w[2]
-    drop = set()
+    drop = _credit_cluster(words)
+    end = re.search(r"(?:^|\s)((subt[ií]tulos|sous[\s-]*titres|sottotitoli|untertitel|(thank you|thanks) for watching)\W*)$", text, re.I)
+    if end:                                                 # alone, as the very last words
+        drop.update(i for p, i in pos if p >= end.start(1))
     for pat in HALLUCINATIONS:
         for m in re.finditer(pat, text, re.I):
             drop.update(i for p, i in pos if m.start() <= p < m.end())
