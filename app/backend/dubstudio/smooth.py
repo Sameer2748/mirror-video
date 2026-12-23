@@ -1,6 +1,6 @@
 """Smoothed slow clips: made once on the rented GPU, kept with the episode, used by the editor AND by every render.
 
-Off unless the show's profile has `smooth_slow`. A clip slower than 0.8x (pipeline_tools/smoothslow.py says which) gets
+On for every show (owner, 2026-12-23) unless its profile has `smooth_slow` false. A clip slower than 0.8x (pipeline_tools/smoothslow.py says which) gets
 in-between frames at the same length and speed. Its file is named by exactly what it shows (source video, source window,
 frame count), so an edited clip simply has no file and plays as before until the next render makes one, and an undo finds
 the old file again. Files live under the episode's `input/smooth/`: Process again does not remove them.
@@ -34,7 +34,7 @@ def tool():
 
 
 def on(show):
-    return bool(((show or {}).get("profile") or {}).get("smooth_slow")) and storage.configured()
+    return bool(show) and (show.get("profile") or {}).get("smooth_slow", True) is not False and storage.configured()
 
 
 def _json(path, default):

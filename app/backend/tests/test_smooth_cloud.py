@@ -6,7 +6,7 @@ import pytest
 
 from dubstudio import cloud, runner, smooth, storage
 
-SHOW, OFF = dict(code="AAA", profile=dict(smooth_slow=True)), dict(code="AAA", profile={})
+SHOW, OFF = dict(code="AAA", profile={}), dict(code="AAA", profile=dict(smooth_slow=False))      # on for every show
 
 
 class DB:
@@ -120,3 +120,22 @@ def test_the_render_command(tmp_path, r2, monkeypatch, show, extra):
     got = dict(R._tail_commands(dict(by["render"], episode_id=5), by, str(tmp_path))[0])["render"]
     plain = R._expand(cmd)
     assert got[:len(plain)] == plain and (len(got) > len(plain)) == extra
+
+
+def test_the_review_stop_starts_again_only_for_a_new_list(tmp_path, r2, monkeypatch):
+    import threading
+    import time
+    ep = episode(tmp_path, seg(3000, 5000)); R = runner.Runner.__new__(runner.Runner); R.db = DB(); lists = []
+    monkeypatch.setattr(R, "episode_context", lambda i: (SHOW, ep, {}), raising=False)
+    monkeypatch.setattr(smooth, "start", lambda db, show, e, **k: lists.append((tmp_path / "manifest_groups.json").read_text()))
+    j = dict(episode_id=5, params=dict(ctx=dict(W=str(tmp_path))))
+
+    def poll():
+        R._smooth_soon(j)
+        for _ in range(100):
+            if threading.active_count() == 1:
+                break
+            time.sleep(.01)
+    poll(); poll(); assert len(lists) == 1
+    episode(tmp_path, seg(3000, 5000), seg(3000, 5000, start=5000, s0=20000))              # the rented machine's final list arrived
+    poll(); poll(); assert len(lists) == 2 and lists[0] != lists[1]

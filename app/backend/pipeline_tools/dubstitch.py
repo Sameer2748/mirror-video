@@ -1941,7 +1941,7 @@ def fetch_smooth(cfg, work, segs, fps, url, wait_s):
     want = set()
     for s in segs:
         nf = round(s["it_end_ms"] * fps / 1000) - round((s.get("it_start_ms") or 0) * fps / 1000)
-        if nf > 0 and not s.get("black") and not s.get("video") and (s["us_end_ms"] - s["us_start_ms"]) / (nf * 1000 / fps) < 0.81:
+        if nf > 0 and not s.get("black") and not s.get("video") and (s["us_end_ms"] - s["us_start_ms"]) / (nf * 1000 / fps) < 0.95:   # wide: whole frames round a short clip up
             want.add(smooth_key(cfg, s, nf, fps))
     d = smooth_dir(work); os.makedirs(d, exist_ok=True)
     t0 = time.time(); links, seen, left = {}, False, set()

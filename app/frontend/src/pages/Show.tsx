@@ -345,7 +345,7 @@ export function SourceSubsMode({ show, onSaved }: { show: Show; onSaved: (s: Sho
 // Slowed clips: new in-between frames (made once per clip, shown in the editor, used by every render).
 export function SmoothMode({ show, onSaved }: { show: Show; onSaved: (s: Show) => void }) {
   const [err, setErr] = useState<string | null>(null);
-  const on = !!(show.profile || {}).smooth_slow;
+  const on = (show.profile || {}).smooth_slow !== false;      // on unless a show turned it off
   const set = (v: boolean) => api.patch<Show>(`/api/shows/${show.id}`, { profile: { smooth_slow: v } }).then(onSaved).catch((e) => setErr(e.message));
   return (
     <div className="card" style={{ marginTop: 22 }}>

@@ -1,6 +1,6 @@
 """Job runner: runs each episode's step graph in background threads, with resource slots, live progress,
 cancel / retry, and resume after a restart (the pipeline tools continue where they stopped)."""
-import json, os, re, shutil, signal, subprocess, sys, threading, time, traceback
+import hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback
 from pathlib import Path
 from .config import cfg
 from .db import now
@@ -2655,6 +2655,7 @@ class Runner:
             self._done_if_stored(sj, show, ep, check_out)
         if text.strip() == "STEP wait_review":
             self._pull_edit_list(show, ep)
+            self._smooth_soon(j)
             # The sheet step already finished. Leave the RunPod watch on this row, but do not
             # keep it "running" — that held the slot and the visit bar while a person reviews.
             self._set(j, status="needs_input",
@@ -5295,7 +5296,18 @@ class Runner:
             return []
 
     def _smooth_soon(self, j):
-        """The edit list is ready: have its slow clips smoothed while the editor is opened (shows with the switch on)."""
+        """The edit list is ready: have its slow clips smoothed while the editor is opened. Called on every poll of the
+        review stop; it only does something when the list on this disk is one it has not seen yet."""
+        p = Path(((j.get("params") or {}).get("ctx") or {}).get("W") or "/none") / "manifest_groups.json"
+        try:
+            sig = hashlib.md5(p.read_bytes()).hexdigest()
+        except OSError:
+            sig = None
+        seen = self.__dict__.setdefault("_smoothed_lists", {})
+        if seen.get(j["episode_id"], "") == sig:
+            return
+        seen[j["episode_id"]] = sig
+
         def go():
             try:
                 show, ep, _ = self.episode_context(j["episode_id"])
