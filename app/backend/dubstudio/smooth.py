@@ -221,7 +221,8 @@ def _start(db, show, ep, manifest, log):
     have = made(show, ep, fresh=True)
     state = _get_json(_key(show, ep, JOB)); tries = state.get("tries") or {}
     running = _running(state); busy = {k for job in running for k in job.get("keys") or []}
-    todo = [k for k in want if k not in have and k not in busy and int(tries.get(k) or 0) < TRIES]
+    todo = sorted((k for k in want if k not in have and k not in busy and int(tries.get(k) or 0) < TRIES),
+                  key=lambda k: want[k]["nf"])                   # the long ones last: they need the most memory
     if todo and cloud.available("gpu"):
         rife = _shared(RIFE, lambda: None)
         code = (Path(__file__).resolve().parents[1] / "pipeline_tools" / "smoothslow.py").read_bytes()

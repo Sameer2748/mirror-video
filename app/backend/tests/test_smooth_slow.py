@@ -32,9 +32,9 @@ def test_only_below_08():
     assert why(clip(5000, 5000)) == "not slow"
 
 
-def test_not_the_long_ones():
-    assert why(clip(5000, 10000)) is None
-    assert "longer than 10" in why(clip(6000, 12000))
+def test_the_long_ones_too():
+    assert why(clip(6000, 12000)) is None and why(clip(2200, 11600)) is None                     # AWKDEUS 1: its first 11.6 s at 0.19x
+    assert "longer than 40" in why(clip(30000, 45000))                                           # memory
 
 
 def test_not_filler():

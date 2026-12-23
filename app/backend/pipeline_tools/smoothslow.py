@@ -3,8 +3,8 @@
 A slowed clip is filled today by showing frames twice, which looks jerky. Here every output frame between two source
 frames is made new, at the same length and the same speed: matching, groups, edits and the audio do not change.
 
-Which clips (owner, 2026-12-23): slower than 0.8x, at most 10 s long, matched to the source. Not: a longer clip (a
-place where the story did not match), a dub line without a match, B-roll, an imported clip, a black gap.
+Which clips (owner, 2026-12-23): slower than 0.8x and matched to the source, also the ones over 10 s (since the same
+evening; 40 s is only what fits in memory). Not: a dub line without a match, B-roll, an imported clip, a black gap.
 
 `dubstitch render` uses a file only when its key (source video, window, frames, fps) is the clip's own, so a clip changed
 in the editor afterwards plays as before.
@@ -14,7 +14,7 @@ Usage: smoothslow.py --job todo.json --video V --rife rife.tar.gz     (the GPU j
 """
 import argparse, hashlib, json, os, subprocess, sys, tarfile, tempfile, time, urllib.request
 
-BELOW, MAX_S, MIN_FRAMES = 0.8, 10.0, 6
+BELOW, MAX_S, MIN_FRAMES = 0.8, 40.0, 6
 FAR = 22.0        # mean grey difference of 64x64 thumbnails: too far apart to make a frame between
 # RIFE 4.25 stands still for the first and the last tenth between two frames and moves evenly in between (measured on
 # optical flow, 2026-12-23: asked for 0.1 it gives 0.00, 0.3 -> 0.25, 0.5 -> 0.48, 0.9 -> 1.00). Asked with this

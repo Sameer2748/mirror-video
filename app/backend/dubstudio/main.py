@@ -1896,6 +1896,7 @@ def _put_timeline_draft(eid, tl, work=None):
     body = {k: tl.get(k) for k in ("base", "total_ms", "clips", "approved", "saved")}
     body["v2"] = tl.get("v2") or []
     body["tracks"] = tl.get("tracks") or {}
+    body["opening"] = tl.get("opening")
     body["version"] = tl.get("version") or 0
     if db().one("SELECT episode_id FROM timeline_drafts WHERE episode_id=?", (eid,)):
         db().ex("UPDATE timeline_drafts SET body=?, saved=?, version=? WHERE episode_id=?",
@@ -1956,7 +1957,8 @@ def _markers(eid):
 
 def _check(eid, body, work):
     tl = {"clips": body["clips"], "v2": body.get("v2") or [], "tracks": body.get("tracks") or {},
-          "approved": body.get("approved") or [], "total_ms": body["total_ms"], "holes": tlm.holes(work)}
+          "approved": body.get("approved") or [], "total_ms": body["total_ms"], "holes": tlm.holes(work),
+          "opening": tlm.clean_opening(body.get("opening"), _src_duration_ms(eid))}
     show = _get("shows", _get("episodes", eid)["show_id"])
     media_ms = {x["id"]: x["duration_ms"] for x in imports.items(work)}
     tlm.fit_episode(tl, _src_duration_ms(eid), media_ms)
@@ -1981,6 +1983,7 @@ def get_timeline(eid: int, pipeline: bool = False):
         "labels": (show["profile"].get("labels") or "DUB,SRC").split(","),
         "sub_style": show["profile"].get("sub_style", "box"), "sub_styles": show["profile"].get("sub_styles") or {},
         "hide_source_subs": bool(show["profile"].get("hide_source_subs")), "smooth_slow": smooth.on(show),
+        "opening": None if envfile.skip_bookends() else tlm.opening_info(work, tl),
         "episode_hide_source_subs": _episode_hides_source_subs(work),
         "source_sub_zoom": _cached_source_sub_zoom(show, ep, work),
         "transitions": _transitions_info(show), "cuts": tlm.cuts(tl),
@@ -2041,7 +2044,7 @@ def save_timeline(eid: int, body: dict = Body(...)):
 def _new_version(eid, tl, made_by, note=None):
     last = db().one("SELECT MAX(version) AS v FROM timeline_versions WHERE episode_id=?", (eid,))["v"] or 0
     body = {k: tl.get(k) for k in ("base", "total_ms", "clips", "approved")}
-    body["v2"] = tl.get("v2") or []; body["tracks"] = tl.get("tracks") or {}
+    body["v2"] = tl.get("v2") or []; body["tracks"] = tl.get("tracks") or {}; body["opening"] = tl.get("opening")
     db().insert("timeline_versions", episode_id=eid, version=last + 1, parent=tl.get("version"), made_by=made_by,
                 note=note, body=body, created=now())
     db().update("episodes", eid, current_version=last + 1, updated=now())

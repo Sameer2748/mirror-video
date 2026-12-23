@@ -42,7 +42,7 @@ type Cue = { t0: number; t1: number; text: string };
 type Sentence = { idx: number; text: string; start_ms: number; end_ms: number };
 type Tracks = { v1?: { hidden?: boolean; locked?: boolean }; v2?: { hidden?: boolean; locked?: boolean }; src?: { hidden?: boolean } };
 type SrcSeg = { s0: number; s1: number; text: string; idx: number | null };
-type Timeline = { base: string; total_ms: number; clips: Clip[]; v2?: Clip[]; tracks?: Tracks; approved: string[]; version: number; draft?: boolean; holes?: Hole[] };
+type Timeline = { base: string; total_ms: number; clips: Clip[]; v2?: Clip[]; tracks?: Tracks; approved: string[]; version: number; draft?: boolean; holes?: Hole[]; opening?: Omit<Opening, "by"> | null };
 // what plays: V2 over V1 (else a gap = black); same rule as the backend's timeline.flatten
 type Piece = { t0: number; t1: number; s0: number; s1: number; id: string; track: 1 | 2; gap?: false; media?: string } | { t0: number; t1: number; gap: true; id?: undefined; s0?: undefined; s1?: undefined; track?: undefined; media?: undefined };
 function flatten(v1: Clip[], v2: Clip[], total: number): Piece[] {
@@ -64,14 +64,18 @@ type Data = {
   timeline: Timeline; flags: Record<string, Flag[]>; counts: { red: number; yellow: number }; problems: string[];
   versions: Version[]; src_sentences: Sentence[]; dub_starts: number[]; lip_rows: number[]; subs: Subs; subs_edited: Record<Lang, boolean>;
   markers: Marker[]; proxy: Proxy; labels: string[]; sub_style: string; sub_styles: Partial<Record<Lang, SubStyle>>;
-  transitions: TransInfo; hide_source_subs?: boolean; episode_hide_source_subs?: boolean; smooth_slow?: boolean;
+  transitions: TransInfo; hide_source_subs?: boolean; episode_hide_source_subs?: boolean; smooth_slow?: boolean; opening?: Opening | null;
   source_sub_zoom?: { found: boolean; zoom: number; band_top: number | null; height: number } | null;
   src_duration_ms: number | null; state: Record<string, string>; show: { id: number; code: string }; episode: { id: number; number: number; status: string };
 };
 // a slowed clip with new in-between frames (backend smooth.py): the file plays at normal speed over t0-t1
 type SmoothSpan = { t0: number; t1: number; s0: number; s1: number; speed: number; state: "ready" | "making" | "at render" | "skipped"; why?: string | null; url?: string | null };
 const SMOOTH_TIP: Record<string, string> = { ready: "Smoothed: new in-between frames, same speed. This is the picture Render uses", making: "Being smoothed now", "at render": "Will be smoothed when you press Render" };
-type Snap = { clips: Clip[]; approved: string[]; subs: Subs; v2: Clip[] };
+// source footage that plays before the dub starts (Render adds it; backend timeline.opening_info). by: "editor" = set here,
+// "render" = what the last render put in, "estimate" = no render yet, Render decides
+type Opening = { on: boolean; s0: number; s1: number; by: "editor" | "render" | "estimate" };
+const openingBody = (o: Opening | null, all = false) => (o && (o.by === "editor" || (all && o.by === "render")) ? { on: o.on, s0: o.s0, s1: o.s1 } : null);
+type Snap = { clips: Clip[]; approved: string[]; subs: Subs; v2: Clip[]; opening?: Opening | null };
 type Tool = "select" | "razor" | "slip";
 
 const FRAME = 1000 / 29.97;
@@ -352,13 +356,15 @@ export default function Editor() {
   const toggleBin = () => setBinOpen((x) => savePref("ds.binOpen", !x));
   const total = data?.timeline.total_ms || 1;
 
+  const [opening, setOpening] = useState<Opening | null>(null);
+
   // ---- load ----
   const load = useCallback(async (v?: number) => {
     try {
       const d = await api.get<Data>(`/api/episodes/${eid}/timeline`);
       let tl = d.timeline;
       if (v) tl = await api.get<Timeline>(`/api/episodes/${eid}/timeline/versions/${v}`);
-      setData(d); setClips(tl.clips); setV2(tl.v2 || []); setTracks(tl.tracks || {}); setApproved(tl.approved || []); setFlags(d.flags); setCounts(d.counts);
+      setData(d); setClips(tl.clips); setV2(tl.v2 || []); setTracks(tl.tracks || {}); setApproved(tl.approved || []); setOpening(d.opening && v && tl.opening ? { ...tl.opening, by: "editor" } : d.opening || null); setFlags(d.flags); setCounts(d.counts);
       setSubs(d.subs); savedSubs.current = d.subs; setSubsEdited(d.subs_edited); setMarkers(d.markers); setProxy(d.proxy);
       setProblems(d.problems); setHideProblems(false); setVersion(tl.version || 0); setSaveState(tl.draft ? "draft" : "saved");
       hist.current = { undo: [], redo: [] };
@@ -408,7 +414,7 @@ export default function Editor() {
   }, [data, eid]); // eslint-disable-line
 
   // ---- edits with undo ----
-  const snap = (): Snap => ({ clips, approved, subs, v2 });
+  const snap = (): Snap => ({ clips, approved, subs, v2, opening });
   const pushUndo = (s: Snap) => { hist.current.undo.push(s); hist.current.redo = []; if (hist.current.undo.length > 300) hist.current.undo.shift(); };
   const rowLocked = (track: 1 | 2) => {
     const l = track === 1 ? tracks.v1?.locked : tracks.v2?.locked;
@@ -429,9 +435,10 @@ export default function Editor() {
     say(what === "hidden" ? `${name} ${!cur.hidden ? "hidden" : "shown"}${key !== "src" ? (!cur.hidden ? " — it neither plays nor renders" : " — it plays and renders again") : ""}`
                           : `${name} ${!cur.locked ? "locked: nothing on it can change" : "unlocked"}`);
   };
+  const editOpening = (o: Omit<Opening, "by">) => { pushUndo(snap()); setOpening({ ...o, by: "editor" }); dirtyN.current++; setSaveState("editing"); };
   const commitV2 = (next: Clip[]) => commit(clips, undefined, next);
   const commitSubs = (lang: Lang, cues: Cue[]) => { pushUndo({ clips, approved, subs, v2 }); setSubs({ ...subs, [lang]: cues }); };
-  const restore = (s: Snap) => { setClips(s.clips); setApproved(s.approved); setSubs(s.subs); setV2(s.v2 || []); dirtyN.current++; setSaveState("editing"); };
+  const restore = (s: Snap) => { setClips(s.clips); setApproved(s.approved); setSubs(s.subs); setV2(s.v2 || []); if (s.opening !== undefined) setOpening(s.opening); dirtyN.current++; setSaveState("editing"); };
   const undo = () => { const s = hist.current.undo.pop(); if (!s) return; hist.current.redo.push(snap()); restore(s); };
   const redo = () => { const s = hist.current.redo.pop(); if (!s) return; hist.current.undo.push(snap()); restore(s); };
 
@@ -508,7 +515,7 @@ export default function Editor() {
   // ---- flags (server rules) + autosave draft, debounced ----
   useEffect(() => {
     if (!data || !dirtyN.current) return;
-    const body = { clips, v2, tracks, approved, total_ms: total };
+    const body = { clips, v2, tracks, approved, total_ms: total, opening: openingBody(opening) };
     const t1 = window.setTimeout(() => {
       api.post<{ flags: Record<string, Flag[]>; counts: any; problems: string[] }>(`/api/episodes/${eid}/timeline/check`, body)
         .then((r) => { setFlags(r.flags); setCounts(r.counts); setProblems(r.problems); }).catch(() => {});
@@ -517,7 +524,7 @@ export default function Editor() {
       api.put(`/api/episodes/${eid}/timeline`, { ...body, draft: true, version }).then(() => setSaveState("draft")).catch(() => {});
     }, 1500);
     return () => { clearTimeout(t1); clearTimeout(t2); };
-  }, [clips, approved, v2, tracks]); // eslint-disable-line
+  }, [clips, approved, v2, tracks, opening]); // eslint-disable-line
 
   // ---- smoothed slow clips: which clips have one now (asked again after an edit, and while the GPU makes some) ----
   const [smooth, setSmooth] = useState<SmoothSpan[]>([]);
@@ -790,8 +797,38 @@ export default function Editor() {
   const seek = useCallback((t: number) => {
     t = clamp(t, 0, total - 1); tRef.current = t; setTShow(t); placePlayhead(t);
     if (audio.current) audio.current.currentTime = t / 1000;
+    stopOpening();
     showFrame(t, playing);
   }, [total, playing, showFrame]);
+
+  // ---- the opening: Play from the start plays it first, with the source's own sound, then the episode (as in the finished video) ----
+  const openV = useRef<HTMLVideoElement>(null);
+  const openRun = useRef(0);                                  // > 0 while it plays
+  const [opPlay, setOpPlay] = useState(false);
+  const stopOpening = () => {
+    if (!openRun.current) return;
+    cancelAnimationFrame(openRun.current); openRun.current = 0; setOpPlay(false);
+    const V = openV.current; if (V) { V.pause(); V.classList.add("hidden"); V.removeAttribute("src"); V.load(); }   // lets go of its connection: the voice needs it
+  };
+  const playOpening = (then?: () => void) => {
+    const V = openV.current, o = opening; if (!V || !o?.on) { then?.(); return; }
+    stopOpening(); const a = o.s0 / 1000, b = o.s1 / 1000; let shown = false, last = -1, moved = performance.now();
+    const tick = () => {
+      if (!openRun.current) return;
+      const t = V.currentTime;
+      if (t !== last) { last = t; moved = performance.now(); }
+      if (performance.now() - moved > 5000) {                 // its picture does not load: never keep the episode waiting
+        stopOpening(); say("The opening did not load here; it is still in the render", true); then?.(); return;
+      }
+      if (!shown && !V.seeking && V.readyState >= 2 && Math.abs(t - a) < 0.3) { shown = true; V.classList.remove("hidden"); }
+      V.volume = clamp((b - t) / 0.25, 0, 1);                 // Render fades its sound out over 0.25 s
+      if (t >= b - 0.015 && !V.seeking) { stopOpening(); then?.(); return; }
+      openRun.current = requestAnimationFrame(tick);
+    };
+    paintMotion(V, undefined, 1, hideZoom); V.src = videoUrl; V.currentTime = a; setOpPlay(true); openRun.current = requestAnimationFrame(tick);
+    V.play().catch((e) => { stopOpening(); if (e.name !== "AbortError") say(`Cannot play the opening: ${e.message}`, true); });
+  };
+  useEffect(() => () => { cancelAnimationFrame(openRun.current); openRun.current = 0; }, []);
 
   // the play loop. The dub audio is the clock; picture + subtitles follow it. Screen redraws (requestAnimationFrame)
   // stop or slow down when the window is not in front or the Mac is busy (a lip scan, Whisper, a render), so a timer
@@ -849,6 +886,11 @@ export default function Editor() {
 
   const togglePlay = () => {
     const A = audio.current; if (!A) return;
+    if (opPlay) { stopOpening(); return; }
+    if (!playing && opening?.on && tRef.current < 60) {
+      playOpening(() => { A.currentTime = tRef.current / 1000; A.play().then(() => setPlaying(true)).catch((e) => say(`Cannot play: ${e.message}`, true)); });
+      return;
+    }
     if (playing) { holding.current = false; setHeld(false); A.pause(); vids.forEach((v) => v.current?.pause()); impV.current?.pause(); smoVs.forEach((v) => v.current?.pause()); setPlaying(false); showFrame(tRef.current, false); }
     else { A.currentTime = tRef.current / 1000; A.play().then(() => setPlaying(true)).catch((e) => say(`Cannot play: ${e.message}`, true)); }
   };
@@ -1192,7 +1234,7 @@ export default function Editor() {
   async function saveVersion() {
     if (problems.length) { say(problems[0], true); return; }
     setSaveState("saving");
-    try { const r = await api.put<{ version: number }>(`/api/episodes/${eid}/timeline`, { clips, v2, tracks, approved, total_ms: total, note: "saved in the editor" });
+    try { const r = await api.put<{ version: number }>(`/api/episodes/${eid}/timeline`, { clips, v2, tracks, approved, total_ms: total, opening: openingBody(opening), note: "saved in the editor" });
       setVersion(r.version); setSaveState("saved"); say(`Saved as version ${r.version}`);
       const d = await api.get<Data>(`/api/episodes/${eid}/timeline`); setData(d);
     } catch (e: any) { setSaveState("editing"); say(e.message, true); }
@@ -1211,7 +1253,7 @@ export default function Editor() {
     if (!counts.red && !confirm(`Render the episode from this timeline?\n\n${tnote}\n\nThe pipeline renders the clips (only changed ones are redone), checks sync, adds the opening, ending${counts.yellow ? "" : ""}, transitions and both subtitle videos, then runs the final check.${counts.yellow ? `\n\n${counts.yellow} yellow flags are open (allowed).` : ""}`)) return;
     setBusy(true);
     try {
-      const r = await api.post<{ version: number; steps: string[] }>(`/api/episodes/${eid}/timeline/render`, { clips, v2, tracks, approved, total_ms: total, force });
+      const r = await api.post<{ version: number; steps: string[] }>(`/api/episodes/${eid}/timeline/render`, { clips, v2, tracks, approved, total_ms: total, opening: openingBody(opening, true), force });
       say(`Rendering version ${r.version}…`); setTimeout(() => nav(`/episodes/${eid}/processing`), 700);
     } catch (e: any) { say(e.message, true); } finally { setBusy(false); }
   }
@@ -1440,7 +1482,7 @@ export default function Editor() {
                 <span className="ft">v0</span> the pipeline's edit list (as processed)
               </div>
               {data.versions.map((v) => (
-                <div key={v.version} className="sent-item" onClick={() => confirm(`Open version ${v.version}? Your current changes can be undone with ⌘Z.`) && (() => { const prev = snap(); api.get<Timeline>(`/api/episodes/${eid}/timeline/versions/${v.version}`).then((tl) => { hist.current.undo.push(prev); setClips(tl.clips); setV2(tl.v2 || []); setApproved(tl.approved || []); setVersion(v.version); dirtyN.current++; setSaveState("editing"); say(`Version ${v.version} opened`); }); })()}>
+                <div key={v.version} className="sent-item" onClick={() => confirm(`Open version ${v.version}? Your current changes can be undone with ⌘Z.`) && (() => { const prev = snap(); api.get<Timeline>(`/api/episodes/${eid}/timeline/versions/${v.version}`).then((tl) => { hist.current.undo.push(prev); setClips(tl.clips); setV2(tl.v2 || []); setApproved(tl.approved || []); if (tl.opening) setOpening({ ...tl.opening, by: "editor" }); setVersion(v.version); dirtyN.current++; setSaveState("editing"); say(`Version ${v.version} opened`); }); })()}>
                   <span className="ft">v{v.version}</span> {v.made_by === "render" ? "rendered" : v.note || v.made_by} <span className="muted small-text">· {new Date(v.created * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
                 </div>
               ))}
@@ -1514,6 +1556,7 @@ export default function Editor() {
                 }} />
                 <video ref={vids[1]} className="hidden" src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[1] = ""; if (act.current === 1) showFrame(tRef.current, playing); }} />
                 <video ref={impV} className="hidden" preload="auto" muted playsInline onLoadedData={() => showFrame(tRef.current, !!audio.current && !audio.current.paused)} />
+                {opening && <video ref={openV} className="hidden open-v" preload="auto" playsInline />}
                 {data.smooth_slow && smoVs.map((r, k) => <video key={`smooth${k}`} ref={r} className="hidden" preload="auto" muted playsInline
                   onLoadedData={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }}
                   onSeeked={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }} />)}
@@ -1527,13 +1570,13 @@ export default function Editor() {
               })()}
             </div>
             <audio ref={audio} src={`/api/episodes/${eid}/media/dub_preview`} preload="auto" />
-            {cur && <span className="mon-badge">{label(cur)} ← {S} {fmt(srcAt(cur, tShow))}</span>}
+            {opPlay && opening ? <span className="mon-badge">Opening ← {S} {fmt(opening.s0)}</span> : cur && <span className="mon-badge">{label(cur)} ← {S} {fmt(srcAt(cur, tShow))}</span>}
             {cur && <span className="mon-badge right">×{speedOf(cur).toFixed(2)}{smooth.some((s) => s.state === "ready" && tShow >= s.t0 && tShow < s.t1) ? " · smooth" : ""}</span>}
             {held && <span className="mon-hold">picture catching up — the voice waits…</span>}
           </div>
           <div className="mon-bar">
             <button className="icon-btn" onClick={() => seek(tRef.current - 5000)} title="Back 5 s">⏪</button>
-            <button className="icon-btn play" onClick={togglePlay} title="Play / pause (Space)">{playing ? "❚❚" : "▶"}</button>
+            <button className="icon-btn play" onClick={togglePlay} title="Play / pause (Space)">{playing || opPlay ? "❚❚" : "▶"}</button>
             <button className="icon-btn" onClick={() => seek(tRef.current + 5000)} title="Forward 5 s">⏩</button>
             <span className="big">{fmt(tShow, 2)}</span><span className="muted wide-only">/ {fmt(total, 1)}</span>
             <span className="grow" />
@@ -1616,6 +1659,7 @@ export default function Editor() {
         onShowSource={() => { setSrcMedia(null); if (!srcOpen) toggleSrc(); }} onTrack={(lang) => setTrackDlg(lang)} labels={data.labels} />}
       <TimelineView eid={eid!} thumbRev={proxy.rev || 0} holes={data.timeline.holes || []} clips={clips} flags={flags} approved={approved} total={total} zoom={zoom} setZoom={setZoom} fitZoom={fitZoom}
         tool={tool} sel={sel} setSel={(id) => { setSel(id); setSelCue(null); }} seek={seek} subs={subs} labels={data.labels} lipSet={lipSet} smooth={smooth}
+        opening={opening} onOpening={editOpening} onPlayOpening={() => { if (playing) togglePlay(); if (opPlay) stopOpening(); else playOpening(); }} opPlay={opPlay}
         scroller={scroller} scrollerW={scrollerW} playheadEl={playheadEl} t={tShow} srcDur={srcDur}
         markers={markers} snapOn={snapOn} setSnapOn={setSnapOn} snapPts={snapPts} srcStarts={data.src_sentences.map((x) => x.start_ms)} tRef={tRef}
         selCue={selCue} onCuePick={(lang, k) => { setSelCue({ lang, k }); setSel(null); }} onCueAdd={cueAdd}
@@ -1900,6 +1944,7 @@ const H = { ruler: 24, marks: 16, flags: 14, v2: 46, v1: 64, auto: 30, src: 44, 
 function TimelineView(p: {
   eid: string; thumbRev: number; clips: Clip[]; flags: Record<string, Flag[]>; approved: string[]; total: number; zoom: number; setZoom: (z: number) => void; fitZoom: () => void;
   tool: Tool; sel: string | null; setSel: (id: string | null) => void; seek: (t: number) => void; subs: { dub: Cue[]; en: Cue[] }; labels: string[]; lipSet: Set<number>; smooth: SmoothSpan[];
+  opening: Opening | null; onOpening: (o: Omit<Opening, "by">) => void; onPlayOpening: () => void; opPlay: boolean;
   scroller: React.RefObject<HTMLDivElement>; scrollerW: React.MutableRefObject<number>; playheadEl: React.RefObject<HTMLDivElement>; t: number; srcDur: number;
   onRoll: (i: number, t: number, done: boolean) => void; onSlip: (track: 1 | 2, i: number, d: number, done: boolean, base: Clip) => void; onRazor: (t: number) => void;
   onSwap: (i: number, j: number) => void; onSnapshot: () => Snap; pushUndo: (s: Snap) => void;
@@ -2186,7 +2231,7 @@ function TimelineView(p: {
         <button className="small ghost" onClick={() => p.setZoom(Math.min(zoom * 1.4, 600))}>+</button>
         <button className="small" onClick={p.fitZoom} title="Whole episode (\\)">Fit</button>
       </div>
-      <div className="tl-body">
+      <div className={`tl-body ${p.opening ? "with-open" : ""}`}>
         <div className="tl-heads" style={{ height: top.s2 + H.s + 18 }}>
           <div className="tl-head" style={{ height: H.ruler }} />
           <div className="tl-head" style={{ height: H.marks }} title="QC notes (M adds one at the playhead)">QC</div>
@@ -2199,6 +2244,8 @@ function TimelineView(p: {
           <div className="tl-head" style={{ height: H.s }}>S1 {p.labels[0]}<button className="cue-add" title="Track: style, import an SRT" onClick={() => p.onTrack("dub")}>⚙</button><button className="cue-add" style={{ marginLeft: 3 }} title="Add a cue at the playhead" onClick={() => p.onCueAdd("dub")}>+</button></div>
           <div className="tl-head" style={{ height: H.s }}>S2 EN<button className="cue-add" title="Track: style, import an SRT" onClick={() => p.onTrack("en")}>⚙</button><button className="cue-add" style={{ marginLeft: 3 }} title="Add a cue at the playhead" onClick={() => p.onCueAdd("en")}>+</button></div>
         </div>
+        {p.opening && <OpeningBlock o={p.opening} set={p.onOpening} play={p.onPlayOpening} playing={p.opPlay} pic={<ClipThumb key={`${p.thumbRev}-${p.opening.s0}`} eid={p.eid} ms={Math.round((p.opening.s0 + p.opening.s1) / 2)} h={80} rev={p.thumbRev} />} srcDur={p.srcDur} S={p.labels[1]}
+          first={clips[0]?.s0 ?? 0} top={top.v1} h={H.v1} height={top.s2 + H.s + 18} />}
         <div className="tl-scroll" ref={p.scroller} style={{ height: top.s2 + H.s + 18 }} onWheel={(e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); p.setZoom(clamp(zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 2, 600)); } }}>
           <div className="tl-inner" style={{ width: W }} onPointerDown={(e) => { if (e.button === 0 && p.tool !== "razor") { p.seek(msAt(e.clientX)); } }}>
             <div className="tl-ruler" onPointerDown={(e) => { e.stopPropagation(); const sk = [p.tRef.current]; p.seek(snapT(msAt(e.clientX), sk)); const mv = (ev: PointerEvent) => p.seek(snapT(msAt(ev.clientX), sk)); const up = () => { setSnapLine(null); window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up); }; window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up); }}>
@@ -2282,6 +2329,43 @@ function TimelineView(p: {
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------------- the opening: source footage in front of the dub's first line ----------------
+function OpeningBlock({ o, set, play, playing, pic, srcDur, S, first, top, h, height }: {
+  o: Opening; set: (o: Omit<Opening, "by">) => void; play: () => void; playing: boolean; pic: React.ReactNode; srcDur: number; S: string; first: number; top: number; h: number; height: number;
+}) {
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [a, setA] = useState(""); const [b, setB] = useState("");
+  useEffect(() => { setA((o.s0 / 1000).toFixed(2)); setB((o.s1 / 1000).toFixed(2)); }, [o.s0, o.s1]);
+  useEffect(() => { if (!menu) return; const f = () => setMenu(null); document.addEventListener("pointerdown", f); return () => document.removeEventListener("pointerdown", f); }, [menu]);
+  const put = (s0: number, s1: number) => { s0 = clamp(s0, 0, srcDur); s1 = clamp(s1, 0, srcDur); if (s1 - s0 >= 80) set({ on: true, s0: Math.round(s0), s1: Math.round(s1) }); else { setA((o.s0 / 1000).toFixed(2)); setB((o.s1 / 1000).toFixed(2)); } };
+  const typed = () => { const x = parseFloat(a) * 1000, y = parseFloat(b) * 1000; if (isFinite(x) && isFinite(y) && (Math.abs(x - o.s0) > 1 || Math.abs(y - o.s1) > 1)) put(x, y); };
+  const from = o.by === "editor" ? "set in the editor" : o.by === "render" ? "as in the last render" : "about this long: Render decides, unless you set it here";
+  return (
+    <div className="tl-open" style={{ height }}>
+      <div className={`open-block ${o.on ? "" : "off"} ${playing ? "playing" : ""}`} style={{ top, height: h }}
+        title={o.on ? `Opening: ${S} ${fmt(o.s0)}–${fmt(o.s1)}, played before the dub starts, with its own sound (${from}).\nClick to change it or leave it out` : "No opening: the video starts with the dub. Click to add one"}
+        onPointerDown={(e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); setMenu(menu ? null : { x: r.right + 8, y: Math.max(8, Math.min(r.top - 40, window.innerHeight - 260)) }); }}>
+        {o.on && <div className="thumbs">{pic}</div>}
+        <span className="open-name">{o.on ? "Opening" : "No opening"}</span>
+        <span className="open-len">{o.on ? `${o.by === "estimate" ? "≈ " : ""}${((o.s1 - o.s0) / 1000).toFixed(2)} s` : "＋ add"}</span>
+      </div>
+      {menu && <div className="trans-menu open-menu" style={{ position: "fixed", left: menu.x, top: menu.y }} onPointerDown={(e) => e.stopPropagation()}>
+        <div className="tm-head">Opening, before the dub starts</div>
+        <div className="tm-note" style={{ padding: "0 8px 6px" }}>{o.on ? `Now: ${S} ${fmt(o.s0)}–${fmt(o.s1)}, ${from}` : "None: the video starts with the dub"}</div>
+        {o.on ? <>
+          <button onClick={play}>{playing ? "❚❚ Stop" : "▶ Play it"}</button>
+          <div className="open-times" onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}>
+            <label>Start (s)<input value={a} onChange={(e) => setA(e.target.value)} onBlur={typed} /></label>
+            <label>End (s)<input value={b} onChange={(e) => setB(e.target.value)} onBlur={typed} /></label>
+          </div>
+          <div className="open-times"><button className="small" onClick={() => put(o.s0 + 200, o.s1)}>Cut 0.2 s off the start</button><button className="small" onClick={() => put(o.s0, o.s1 - 200)}>Cut 0.2 s off the end</button></div>
+          <button className="danger" onClick={() => { set({ on: false, s0: 0, s1: 0 }); setMenu(null); }}>Leave the opening out</button>
+        </> : <button onClick={() => put(0, first >= 300 ? Math.min(first, 1000) : 1000)}>＋ Add one from the start of the {S} video</button>}
+      </div>}
     </div>
   );
 }

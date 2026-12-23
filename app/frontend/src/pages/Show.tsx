@@ -352,7 +352,7 @@ export function SmoothMode({ show, onSaved }: { show: Show; onSaved: (s: Show) =
       <h3 style={{ marginTop: 0 }}>Slowed clips</h3>
       <ErrorBox error={err} />
       <label className="radio-row"><input type="radio" checked={on} onChange={() => set(true)} />
-        <span><b>Smooth them</b><br /><span className="muted small-text">Matched clips slower than ×0.80 and up to 10 seconds long get new in-between frames, so they do not stutter. Speed and length stay the same. The editor shows the smoothed clips and every render uses them; a clip you change is smoothed again at Render.</span></span></label>
+        <span><b>Smooth them</b><br /><span className="muted small-text">Matched clips slower than ×0.80 get new in-between frames, so they do not stutter. Speed and length stay the same. The editor shows the smoothed clips and every render uses them; a clip you change is smoothed again at Render.</span></span></label>
       <label className="radio-row"><input type="radio" checked={!on} onChange={() => set(false)} />
         <span><b>Leave them as they are</b><br /><span className="muted small-text">A slowed clip repeats frames to fill its time.</span></span></label>
     </div>

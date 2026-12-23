@@ -707,6 +707,40 @@ def validate(tl, src_duration_ms=None, media_ms=None):
     return probs
 
 
+def clean_opening(o, src_ms=None):
+    """The editor's opening: {on, s0, s1} in source ms, or None = the automatic one."""
+    if not isinstance(o, dict) or "on" not in o:
+        return None
+    if not o["on"]:
+        return {"on": False, "s0": 0, "s1": 0}
+    try:
+        s0, s1 = max(0.0, float(o["s0"])), float(o["s1"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if src_ms:
+        s1 = min(s1, float(src_ms))
+    return {"on": True, "s0": round(s0), "s1": round(s1)} if s1 - s0 >= 80 else {"on": False, "s0": 0, "s1": 0}
+
+
+def opening_info(work, tl):
+    """What plays before the dub starts, for the editor: {on, s0, s1, by}. by: "editor" = chosen there; "render" = what
+    the last render put in; "estimate" = no render yet, the render decides (`dubstitch bookends`, which also looks for
+    burned-in captions in the picture)."""
+    mine = clean_opening(tl.get("opening"))
+    if mine:
+        return dict(mine, by="editor")
+    w = Path(work); cfg = _load(w / "config.json") or {}
+    if cfg.get("opening_s") is not None and cfg.get("clean_final"):
+        a = float(cfg.get("opening_src_s") or 0) * 1000; n = float(cfg["opening_s"] or 0) * 1000
+        return dict(on=n > 0, s0=round(a) if n else 0, s1=round(a + n) if n else 0, by="render")
+    pic = [c for c in tl.get("clips") or [] if not c.get("black") and not c.get("media")]
+    srcs = (_load(w / "sentences_src.json") or {}).get("sentences") or []
+    end = min([c["s0"] for c in pic] + [srcs[0]["start_ms"]] if pic and srcs else [0])
+    mouth = sum(max(0.0, min(b, end / 1000) - max(a, 0.0)) for a, b in (_load(w / "lipsync.json") or {}).get("intervals") or [])
+    on = end >= 500 and mouth <= 0.2
+    return dict(on=on, s0=0, s1=round(end) if on else 0, by="estimate")
+
+
 def to_manifest(tl, work, version):
     """The editor's timeline in the pipeline's edit-list format (manifest_groups.json)."""
     base = pipeline_manifest(work) or {}
@@ -735,7 +769,8 @@ def to_manifest(tl, work, version):
             from . import imports
             segs[-1]["video"] = imports.path_of(work, c["media"])
     return dict(total_ms=tl["total_ms"], segments=segs, bleed_report=[], groups=base.get("groups", []),
-                dub_studio=dict(version=version, written=time.time()))
+                dub_studio=dict(version=version, written=time.time(),
+                                **({"opening": o} if (o := clean_opening(tl.get("opening"))) else {})))
 
 
 def write_manifest(work, tl, version):

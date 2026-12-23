@@ -443,6 +443,19 @@ button.snap-on { background: var(--violet-bg); color: var(--text); border-color:
 .clip .cut-fx:hover { background: var(--violet-bg); color: #fff; }
 .trans-menu { position: absolute; z-index: 20; min-width: 200px; background: var(--panel3, var(--panel3)); border: 1px solid var(--line2); border-radius: 10px;
   box-shadow: var(--shadow); padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.tl-body.with-open { grid-template-columns: 74px 92px minmax(0, 1fr); }
+.tl-open { position: relative; border-right: 2px solid var(--line2); background: rgba(0, 0, 0, .18); }
+.open-block { position: absolute; left: 4px; right: 3px; border-radius: 6px; overflow: hidden; border: 1px solid var(--accent2); background: var(--panel2, #222); cursor: pointer; }
+.open-block.off { border-style: dashed; border-color: var(--line2); display: flex; align-items: center; justify-content: center; }
+.open-block.playing { box-shadow: 0 0 0 2px var(--accent2); }
+.open-block .thumbs { opacity: .8; }
+.open-name, .open-len { position: absolute; left: 4px; font: 700 10px var(--mono); background: rgba(0, 0, 0, .65); padding: 1px 4px; border-radius: 3px; white-space: nowrap; }
+.open-name { top: 4px; } .open-len { bottom: 4px; }
+.open-block.off .open-name, .open-block.off .open-len { color: var(--muted); }
+.open-menu { z-index: 60; width: 280px; }
+.open-times { display: flex; gap: 8px; padding: 4px 8px; } .open-times label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); flex: 1; } .open-times input { width: 100%; }
+.trans-menu .open-times button { border: 1px solid var(--line2); flex: 1; justify-content: center; font-size: 11px; }
+.prog-picture .open-v { z-index: 1; }
 .trans-menu .tm-head { font-size: 10.5px; color: var(--faint); padding: 4px 8px 6px; text-transform: uppercase; letter-spacing: .08em; }
 .trans-menu button { text-align: left; background: transparent; border: 0; padding: 6px 8px; border-radius: 6px; font-size: 12.5px; display: flex; justify-content: space-between; gap: 10px; }
 .trans-menu button:hover { background: var(--hover); } .trans-menu button.on { background: var(--violet-bg); }

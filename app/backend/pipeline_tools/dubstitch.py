@@ -2592,7 +2592,7 @@ def cmd_bookends(a):
     for p in (cfg.get("subs_outputs") or {}):
         if os.path.abspath(main) == os.path.abspath(p):
             raise SystemExit(f"{main} is a subtitled output; bookends takes the clean render (video_out)")
-    segs = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]["segments"]
+    man = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]; segs = man["segments"]
     segs = [s for s in segs if not s.get("video")] or segs     # imported clips say nothing about the source's opening/ending
     src = cfg["src_video"]; W, H, _src_fps = probe_video(src); FPS = out_fps(cfg); src_ms = probe_duration_ms(src)
     cues = shift_cues(parse_srt(cfg["src_srt"]), cfg.get("src_offset_ms", 0))
@@ -2627,6 +2627,15 @@ def cmd_bookends(a):
         m = sum(max(0.0, min(y, o1) - max(x, 0.0)) for x, y in (load(a.work, "lipsync.json").get("intervals") or []))
         if m > 0.2:
             print(f"opening left out: source 0.00-{o1:.2f}s shows a person speaking (moving mouth {m:.2f}s)"); n_in = 0
+    in0 = 0
+    ed = (man.get("dub_studio") or {}).get("opening")          # what the editor shows before the dub (dubstudio/timeline.py)
+    if ed:
+        if ed.get("on"):
+            in0 = max(0, round(float(ed["s0"]) * FPS / 1000))
+            n_in = max(0, min(round(float(ed["s1"]) * FPS / 1000), int(src_ms * FPS / 1000)) - in0)
+        else:
+            n_in = 0
+        print("the opening is the editor's: " + (f"source {in0 / FPS:.2f}-{(in0 + n_in) / FPS:.2f}s" if n_in else "none"))
     fade = source_fade_ms(a.work, src)
     if fade is not None and n_out:
         keep = max(0, int((fade - 100) * FPS / 1000) - o_f)          # the ending never shows the fade or the black
@@ -2636,14 +2645,14 @@ def cmd_bookends(a):
                   + ("" if n_out else " (too little real picture left: no ending)"))
     if getattr(a, "no_ending", False):
         n_out = 0; print("--no-ending: the video ends with the dub audio (no source ending after it)")
-    print(f"opening: source 0.00-{n_in / FPS:.2f}s  (first matched clip at {first_clip / 1000:.2f}s, first source subtitle at "
+    print(f"opening: source {in0 / FPS:.2f}-{(in0 + n_in) / FPS:.2f}s  (first matched clip at {first_clip / 1000:.2f}s, first source subtitle at "
           f"{cues[0].start_ms / 1000 if cues else 0:.2f}s)")
     print(f"ending:  source {o_f / FPS:.2f}-{(o_f + n_out) / FPS:.2f}s  (last matched clip ends {last_clip / 1000:.2f}s, last source "
           f"subtitle ends {cues[-1].end_ms / 1000 if cues else 0:.2f}s, source is {src_ms / 1000:.2f}s)")
     if not n_in and not n_out:
         print("nothing to add: the clean master is the render itself"); shutil.copyfile(main, out)
         cfg.update(clean_final=out, opening_s=0, ending_s=0, ending_src_s=None, clean_nofx=out)
-        cfg.pop("glow", None); cfg.pop("bookended", None)
+        cfg.pop("glow", None); cfg.pop("bookended", None); cfg.pop("opening_src_s", None)
         save(a.work, "config.json", cfg); return
     ar = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels",
                          "-of", "csv=p=0", main], capture_output=True, text=True).stdout.strip().split(",")
@@ -2677,7 +2686,7 @@ def cmd_bookends(a):
     parts = []
     if n_in:
         op = os.path.join(d, "opening.mp4")
-        if cut(0, n_in, op, "out"):
+        if cut(in0, n_in, op, "out"):
             parts.append(op)
         else:
             print(f"opening left out: source 0.00-{n_in / FPS:.2f}s is not readable (truncated file / invalid NAL)", flush=True)
@@ -2693,7 +2702,7 @@ def cmd_bookends(a):
     if not n_in and not n_out:
         print("nothing to add: the clean master is the render itself"); shutil.copyfile(main, out)
         cfg.update(clean_final=out, opening_s=0, ending_s=0, ending_src_s=None, clean_nofx=out)
-        cfg.pop("glow", None); cfg.pop("bookended", None)
+        cfg.pop("glow", None); cfg.pop("bookended", None); cfg.pop("opening_src_s", None)
         save(a.work, "config.json", cfg); return
     lst = os.path.join(d, "parts.txt"); open(lst, "w").write("".join(f"file '{os.path.abspath(p)}'\n" for p in parts))
     tmp = os.path.join(os.path.dirname(out), ".bookends_tmp.mp4")
@@ -2711,7 +2720,7 @@ def cmd_bookends(a):
               "clean master is the render", flush=True)
         shutil.copyfile(main, out)
         cfg.update(clean_final=out, opening_s=0, ending_s=0, ending_src_s=None, clean_nofx=out)
-        cfg.pop("glow", None); cfg.pop("bookended", None)
+        cfg.pop("glow", None); cfg.pop("bookended", None); cfg.pop("opening_src_s", None)
         save(a.work, "config.json", cfg)
         print(f"saved {out}: {main_ms / 1000:.3f}s (no opening/ending)")
         return
@@ -2723,7 +2732,7 @@ def cmd_bookends(a):
     x, y = pcm(tmp, n_in / FPS + 0.5), pcm(cfg["dub_audio"], 0.5); m = min(len(x), len(y))
     lag, peak, _ = best_lag(y[:m], x[:m], 800) if m > 8000 else (0, 0, 0)
     os.replace(tmp, out)
-    cfg["opening_s"] = round(n_in / FPS, 3); cfg["ending_s"] = round(n_out / FPS, 3); cfg["clean_final"] = out
+    cfg["opening_s"] = round(n_in / FPS, 3); cfg["opening_src_s"] = round(in0 / FPS, 3); cfg["ending_s"] = round(n_out / FPS, 3); cfg["clean_final"] = out
     cfg["ending_src_s"] = round(o_f / FPS, 3); cfg["clean_nofx"] = out; cfg.pop("glow", None)
     cfg.pop("bookended", None)
     save(a.work, "config.json", cfg)
@@ -2853,9 +2862,10 @@ def clip_switches(cfg, segs, min_jump, work=None, fps=0):
     (that flash is not on the editor timeline)."""
     op = cfg.get("opening_s", 0) or 0
     segs = sorted((s for s in segs if not s.get("black")), key=lambda s: s["it_start_ms"]); out = []
-    if op > 0 and abs(segs[0]["us_start_ms"] / 1000 - op) * 1000 > min_jump:
-        opening = {"us_start_ms": 0, "us_end_ms": op * 1000, "it_start_ms": 0, "it_end_ms": op * 1000}
-        out.append({"t": op, "out": _switch_side(opening, op), "inn": _switch_side(segs[0], segs[0]["us_start_ms"] / 1000)})
+    o0 = cfg.get("opening_src_s") or 0
+    if op > 0 and abs(segs[0]["us_start_ms"] / 1000 - o0 - op) * 1000 > min_jump:
+        opening = {"us_start_ms": o0 * 1000, "us_end_ms": (o0 + op) * 1000, "it_start_ms": 0, "it_end_ms": op * 1000}
+        out.append({"t": op, "out": _switch_side(opening, o0 + op), "inn": _switch_side(segs[0], segs[0]["us_start_ms"] / 1000)})
     def side(seg, end):
         """A smoothed clip is mixed from its own smooth frames, so it does not start to stutter in the mix."""
         sd = _switch_side(seg, seg["us_end_ms" if end else "us_start_ms"] / 1000)
