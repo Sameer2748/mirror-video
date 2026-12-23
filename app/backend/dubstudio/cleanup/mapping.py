@@ -71,8 +71,9 @@ def _unsupported(clip):
     return reasons
 
 
-def clips_from_manifest(manifest, *, source_id, cleaned_id, opening_s=0.0, ending_s=0.0, src_dur_s=None):
-    """Native manifest_groups.json → Codex-shaped clip list. Opening pad is source 0..opening at 1×."""
+def clips_from_manifest(manifest, *, source_id, cleaned_id, opening_s=0.0, ending_s=0.0, src_dur_s=None,
+                        opening_src_s=0.0):
+    """Native manifest_groups.json → Codex-shaped clip list. Opening pad is source opening_src_s + opening_s at 1×."""
     segs = list((manifest or {}).get("segments") or [])
     clips = []
     opening_s = float(opening_s or 0)
@@ -83,8 +84,8 @@ def clips_from_manifest(manifest, *, source_id, cleaned_id, opening_s=0.0, endin
             "source_id": source_id,
             "source_video_id": source_id,
             "cleaned_video_id": cleaned_id,
-            "source_start_s": 0.0,
-            "source_end_s": opening_s,
+            "source_start_s": float(opening_src_s or 0),
+            "source_end_s": float(opening_src_s or 0) + opening_s,
             "output_start_s": 0.0,
             "output_end_s": opening_s,
             "speed": 1.0,

@@ -61,7 +61,7 @@ def test_off_does_nothing(tmp_path, r2):
 
 def test_made_once_and_only_the_edited_clip_again(tmp_path, r2):
     s, sent, st = r2; a, b = seg(3000, 5000), seg(3000, 5000, start=5000, s0=20000)
-    ep = episode(tmp_path, a, b, seg(6000, 12000, start=10000, s0=30000), seg(2000, 2000, start=22000, s0=50000))
+    ep = episode(tmp_path, a, b, seg(30000, 50000, start=10000, s0=30000), seg(2000, 2000, start=60000, s0=90000))
     assert smooth.start(DB(), SHOW, ep)["wanted"] == 2 and len(sent) == 1
     smooth.start(DB(), SHOW, ep); assert len(sent) == 1                       # still being made: not paid twice
     first = todo(s, sent[0]); finish(s, st, "j1", first)
@@ -145,10 +145,10 @@ def test_a_clip_in_pieces_is_one_clip(tmp_path, r2):
     """The pipeline's list holds a clip in pieces, the editor shows it joined: same rule, and the pieces' files count."""
     s, sent, st = r2
     a, b = seg(2250, 3000), seg(4500, 6000, start=3000, s0=3250)                                  # one 9 s clip at 0.75x
-    c, d = seg(4500, 6000, start=9000, s0=20000), seg(4500, 6000, start=15000, s0=24500)          # one 12 s clip at 0.75x
+    c, d = seg(18000, 24000, start=9000, s0=20000), seg(18000, 24000, start=33000, s0=38000)      # one 48 s clip at 0.75x
     ep = episode(tmp_path, a, b, c, d)
     assert smooth.start(DB(), SHOW, ep)["wanted"] == 2
-    joined = [seg(6750, 9000), seg(9000, 12000, start=9000, s0=20000)]
+    joined = [seg(6750, 9000), seg(36000, 48000, start=9000, s0=20000)]
     states = lambda *q: [x["state"] for x in smooth.spans(DB(), SHOW, ep, dict(segments=list(q), dub_studio={}))]
     assert states(*joined) == ["making", "skipped"] or states(*joined) == ["at render", "skipped"]
     finish(s, st, "j1", todo(s, sent[0]))

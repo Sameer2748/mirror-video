@@ -71,7 +71,7 @@ def attach_cleanup_geometry(work, geo_path, *, width=None, height=None, fps=None
     return dest
 
 
-def load_plan(work, *, video_w, video_h, fps, srt_text, font_path, opening_s=0, ending_s=0, src_dur_s=None, offset_s=0):
+def load_plan(work, *, video_w, video_h, fps, srt_text, font_path, opening_s=0, ending_s=0, src_dur_s=None, offset_s=0, opening_src_s=0):
     work = Path(work)
     geo = load_geometry(work / "cleanup_geometry.json")
     require_geometry(geo, width=video_w, height=video_h)
@@ -83,7 +83,7 @@ def load_plan(work, *, video_w, video_h, fps, srt_text, font_path, opening_s=0, 
     cleaned_id = geo["cleaned_video_id"]
     clips = clips_from_manifest(
         manifest, source_id=source_id, cleaned_id=cleaned_id,
-        opening_s=opening_s, ending_s=ending_s, src_dur_s=src_dur_s,
+        opening_s=opening_s, ending_s=ending_s, src_dur_s=src_dur_s, opening_src_s=opening_src_s,
     )
     mapped = build_runs(clips, geo, fps)
     cues = parse_srt(srt_text)
@@ -176,7 +176,7 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
         src_dur_s = float(cfg["ending_src_s"]) + ending_s
     planned, cues, layouts = load_plan(
         work, video_w=w, video_h=h, fps=fps, srt_text=srt_text, font_path=font_path,
-        opening_s=opening_s, ending_s=ending_s,
+        opening_s=opening_s, ending_s=ending_s, opening_src_s=float(cfg.get("opening_src_s") or 0),
         src_dur_s=src_dur_s, offset_s=offset_s or 0,
     )
     runs = planned["runs"]

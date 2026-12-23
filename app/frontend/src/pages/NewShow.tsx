@@ -15,7 +15,7 @@ const FIELDS: { key: string; label: string; type: "text" | "number" | "bool" | "
   { key: "hide_source_subs", label: "Source videos have burned-in subtitles", type: "bool",
     hint: "Render measures each episode and zooms from the top until those captions fall off the bottom. A taller caption zooms more; the framing does not jump inside an episode. Left off, the picture stays as it is, and an editor can still turn the zoom on for one episode." },
   { key: "smooth_slow", label: "Smooth slowed clips", type: "bool",
-    hint: "Matched clips slower than 0.80x and up to 10 seconds long get new in-between frames, so they do not stutter. Their speed and length stay the same." },
+    hint: "Matched clips slower than 0.80x get new in-between frames, so they do not stutter. Their speed and length stay the same." },
   { key: "output_dir", label: "Output folder", type: "text", hint: "inside the show folder; {N} = episode number" },
 ];
 
