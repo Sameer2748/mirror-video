@@ -650,6 +650,8 @@ export default function Editor() {
     }
   };
   const showFrame = useCallback((t: number, play: boolean) => { showPlain(t, play); showSmooth(t, play); }, [eid]); // eslint-disable-line
+  // paused: an edit, an undo or a clip that just got ready changes the picture at once, not at the next seek
+  useEffect(() => { if (audio.current?.paused) showSmooth(tRef.current, false); }, [smooth, flat]); // eslint-disable-line
   const showPlain = useCallback((t: number, play: boolean) => {
     const ps = flatRef.current; if (!ps.length) return;
     const i = findClip(ps, t); const c = ps[i];
@@ -2139,7 +2141,7 @@ function TimelineView(p: {
         <div className="thumbs">{thumbsFor(c, w, track === 2 ? H.v2 : H.v1)}</div>
         {w > 34 && <div className="cl">{c.locked ? "🔒 " : ""}{c.broll ? <span className="broll-tag">B-roll</span> : null}{label(c)}</div>}
         {w > 70 && c.zoom ? <span className="zoom-tag" title={`A repeat of footage used before, shown zoomed in ×${c.zoom}`}>repeat</span> : null}
-        {w > 46 && <span className="cs" style={{ color: sp < 0.67 || sp > 1.5 ? "var(--yellow)" : undefined }}>×{sp.toFixed(2)}</span>}
+        {w > 46 && <span className="cs" style={{ color: sm?.state === "ready" ? "var(--accent2)" : sp < 0.67 || sp > 1.5 ? "var(--yellow)" : undefined }}>×{sp.toFixed(2)}</span>}
         {sm && sm.state !== "skipped" && w > 90 ? <span className={`smooth-tag ${sm.state === "ready" ? "ready" : ""}`} title={SMOOTH_TIP[sm.state]}>{sm.state === "ready" ? "Smooth" : sm.state === "making" ? "Smoothing…" : "Smooth at render"}</span> : null}
         {w > 80 && clipRows(c).some((r) => p.lipSet.has(r)) && <span className="lipi">👄</span>}
         {p.tool === "select" && <span className="edge l" onPointerDown={(e) => trimDown(e, track, i, "l")} />}

@@ -3547,7 +3547,7 @@ class Runner:
             return self._run_cmd_cloud(j, cmd or prm["cmd"])
         if not force_local and cloud.enabled_for(j["step"]):  # CLOUD_STEPS: run it on a rented machine instead
             return self._run_cmd_cloud(j, cmd or prm["cmd"])
-        cmd = self._expand(cmd or prm["cmd"])
+        cmd = self._expand(cmd or prm["cmd"]) + self._smooth_args(j)
         if cfg.step_max_seconds and any(x in cmd for x in ("render", "transitions", "subs", "words")) or \
                 cfg.step_max_seconds and any(x.endswith(("mksrt.py", "lipgpu.py", "lipmesh.py")) for x in cmd):
             cmd += ["--max-seconds", str(cfg.step_max_seconds)]
@@ -3638,7 +3638,7 @@ class Runner:
                 self._set(j, message=cloud.step_wait_message("this step", info))
 
             self._set(j, message="sending the files to a rented machine")
-            res = cloud.run_command(self.db, show, ep, j["step"], self._expand(cmd), cfg,
+            res = cloud.run_command(self.db, show, ep, j["step"], self._expand(cmd) + self._smooth_args(j), cfg,
                                     log=log, on_progress=prog,
                                     timeout=cfg.step_max_seconds or 7200, kind=cloud.kind_for(j["step"]),
                                     release_log=j["log_path"], defer_wait=True)
@@ -5282,6 +5282,17 @@ class Runner:
         cp = W / "config.json"; c = json.load(open(cp)) if cp.exists() else {}
         c["groups_review"] = out                          # `check` looks for the review sheet here
         json.dump(c, open(cp, "w"), indent=1)
+
+    def _smooth_args(self, j):
+        """A render that runs on its own (not in a visit) gets the smoothed clips too. [] for every other step and show."""
+        if j.get("step") != "render":
+            return []
+        try:
+            show, ep, _ = self.episode_context(j["episode_id"])
+            return smooth.render_args(self.db, show, ep)
+        except Exception as ex:
+            print("smooth:", ex)
+            return []
 
     def _smooth_soon(self, j):
         """The edit list is ready: have its slow clips smoothed while the editor is opened (shows with the switch on)."""
