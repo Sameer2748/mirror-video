@@ -1643,7 +1643,7 @@ class Runner:
         self.retry(chk["id"])
         return {"retried": "check"}
 
-    # ---------- link sheet: one download at a time, never a pipeline CPU ----------
+    # ---------- link sheet: a few downloads at a time, never a pipeline CPU ----------
     def _resume_link_imports(self):
         """A restart kills the download thread and leaves its row running, which then blocks every later row."""
         try:
@@ -1653,21 +1653,40 @@ class Runner:
         for row in stuck:
             self.db.update("link_imports", row["id"], status="waiting", started=None, message="resumed after a restart")
 
-    def _tick_link_imports(self):
-        """Bring sheet links down on a private slot.
+    LINK_SLOTS = 3
+    _link_lock = threading.Lock()               # the loop and a download that just ended both fill the free slots
 
-        The pipeline's cpu_slots are not touched. One download runs, the next waits, and only then does
-        the episode join the normal processing line. A newer sheet row for the same episode replaces an
-        older one that has not started."""
-        try:
-            self._free_stuck_link_import()
-            if self.db.one("SELECT id FROM link_imports WHERE status='running'"):
-                return
-            waiting = self.db.q("SELECT * FROM link_imports WHERE status='waiting' ORDER BY id")
-        except Exception:
-            return
+    def _tick_link_imports(self):
+        """Bring sheet links down on private slots.
+
+        The pipeline's cpu_slots are not touched. LINK_SLOTS downloads run at a time, the shows take turns, the others
+        wait, and only then does the episode join the normal processing line. A newer sheet row for the same episode
+        replaces an older one that has not started."""
+        with self._link_lock:
+            try:
+                self._free_stuck_link_import()
+                for _ in range(self.LINK_SLOTS):
+                    row = self._next_link_import()
+                    if not row:
+                        return
+                    self.db.update("link_imports", row["id"], status="running", started=now(), message="bringing the files down")
+                    th = threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True)
+                    self._link_import_threads[row["id"]] = th
+                    th.start()
+            except Exception:
+                traceback.print_exc()
+
+    def _next_link_import(self):
+        """The row that goes next, or None: no free slot, or nothing to do now.
+
+        One line for everybody left 12 episodes of TRA FR waiting for 5 hours behind 90 of another show (24 Dec 2026):
+        the show with the fewest downloads running goes first, then the one whose last download is the longest ago."""
+        running = self.db.q("SELECT id, show_id, episode_id FROM link_imports WHERE status='running'")
+        if len(running) >= self.LINK_SLOTS:
+            return None
+        waiting = self.db.q("SELECT * FROM link_imports WHERE status='waiting' ORDER BY id")
         if not waiting:
-            return
+            return None
         newest = {}
         for row in waiting:
             newest[row["episode_id"]] = row["id"]
@@ -1675,22 +1694,23 @@ class Runner:
             if row["id"] != newest.get(row["episode_id"]):
                 self.db.update("link_imports", row["id"], status="failed", finished=now(),
                                message="replaced by a newer sheet row")
+        busy = {r["episode_id"] for r in running}               # an episode added again while its files come down
         # `started` of a waiting row is "not before": a file at Google's download limit, tried again later.
-        mine = [r for r in waiting if r["id"] == newest.get(r["episode_id"])]
-        fresh = next((r for r in mine if not r.get("started")), None)
+        mine = [r for r in waiting if r["id"] == newest.get(r["episode_id"]) and r["episode_id"] not in busy]
+        last = {r["show_id"]: r["t"] or 0 for r in self.db.q(
+            "SELECT show_id, MAX(started) AS t FROM link_imports WHERE status IN ('running','done','failed') GROUP BY show_id")}
+        now_of = {}
+        for r in running:
+            now_of[r["show_id"]] = now_of.get(r["show_id"], 0) + 1
+        fresh = min((r for r in mine if not r.get("started")), default=None,
+                    key=lambda r: (now_of.get(r["show_id"], 0), last.get(r["show_id"], 0), r["id"]))
         held = min((r for r in mine if r.get("started") and r["started"] <= now()), key=lambda r: r["started"], default=None)
-        # One row starts per _tick, and a tick takes 30-45 s on a busy site. 80 blocked files (BTR DE motion), each due
-        # again every hour, used up every tick, and the shows behind them got one download an hour. While new rows wait, one blocked file per DRIVE_QUOTA_TURN_S.
-        turn = held and (not fresh or now() - self.__dict__.get("_quota_turn", 0) >= self.DRIVE_QUOTA_TURN_S)
-        row = held if turn else fresh
-        if not row:
-            return
-        if turn:
+        # 80 blocked files (BTR DE motion), each due again every hour, used up every turn, and the shows behind them got
+        # one download an hour. While new rows wait, one blocked file per DRIVE_QUOTA_TURN_S.
+        if held and (not fresh or now() - self.__dict__.get("_quota_turn", 0) >= self.DRIVE_QUOTA_TURN_S):
             self._quota_turn = now()
-        self.db.update("link_imports", row["id"], status="running", started=now(), message="bringing the files down")
-        th = threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True)
-        self._link_import_threads[row["id"]] = th
-        th.start()
+            return held
+        return fresh
 
     LINK_IMPORT_MAX_S = 45 * 60
     DRIVE_QUOTA_WAIT_S = 60 * 60
@@ -1698,23 +1718,21 @@ class Runner:
     DRIVE_QUOTA_GIVE_UP_S = 48 * 3600
 
     def _free_stuck_link_import(self):
-        """A download that died or ran too long must not hold the only download slot."""
-        row = self.db.one("SELECT * FROM link_imports WHERE status='running' ORDER BY id")
-        if not row:
-            return
-        th = self._link_import_threads.get(row["id"])
-        started = row.get("started") or 0
-        age = now() - started if started else 0
-        alive = th is not None and th.is_alive()
-        if alive and age < self.LINK_IMPORT_MAX_S:
-            return
-        self._link_import_threads.pop(row["id"], None)
-        if age >= self.LINK_IMPORT_MAX_S:
-            self.db.update("link_imports", row["id"], status="failed", finished=now(),
-                           message="download slot timed out")
-        else:
-            self.db.update("link_imports", row["id"], status="waiting", started=None,
-                           message="download stopped; waiting for the download slot")
+        """A download that died or ran too long must not hold a download slot."""
+        for row in self.db.q("SELECT * FROM link_imports WHERE status='running' ORDER BY id"):
+            th = self._link_import_threads.get(row["id"])
+            started = row.get("started") or 0
+            age = now() - started if started else 0
+            alive = th is not None and th.is_alive()
+            if alive and age < self.LINK_IMPORT_MAX_S:
+                continue
+            self._link_import_threads.pop(row["id"], None)
+            if age >= self.LINK_IMPORT_MAX_S:
+                self.db.update("link_imports", row["id"], status="failed", finished=now(),
+                               message="download slot timed out")
+            else:
+                self.db.update("link_imports", row["id"], status="waiting", started=None,
+                               message="download stopped; waiting for the download slot")
 
     def _run_link_import(self, iid):
         from . import linksheet
@@ -1781,6 +1799,9 @@ class Runner:
             self.db.update("link_imports", iid, status="failed", finished=now(), message=str(ex)[:300])
         finally:
             self._link_import_threads.pop(iid, None)
+        # A tick takes 30-90 s on a busy site and a download 20 s: the next one starts now, not at the next tick.
+        if getattr(self, "_leading", False) and not self.stop.is_set():
+            self._tick_link_imports()
         self.wake.set()
 
     # ---------- loop ----------

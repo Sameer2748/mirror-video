@@ -56,6 +56,7 @@ def _rows(env, n=2):
                              audio_url="https://x/a", script_url="https://x/s", status="waiting", message="", created=runner_mod.now()))
     r = Runner.__new__(Runner)
     r.db, r._link_import_threads = db, {}
+    r.LINK_SLOTS = 1                                               # these tests look at the order, one at a time
     r.wake = types.SimpleNamespace(set=lambda: None)
     return db, r, ids
 

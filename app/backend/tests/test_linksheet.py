@@ -351,6 +351,7 @@ def main():
 
     linksheet.fetch = slow_fetch
     runner = Runner(db)
+    runner.LINK_SLOTS = 1
     first = db.one("SELECT id FROM link_imports WHERE number=7")["id"]
     second = db.one("SELECT id FROM link_imports WHERE number=8")["id"]
     running_before = db.one("SELECT COUNT(*) AS n FROM jobs WHERE status='running'")["n"]
