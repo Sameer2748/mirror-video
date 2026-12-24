@@ -99,51 +99,42 @@ def load_plan(work, *, video_w, video_h, fps, srt_text, font_path, opening_s=0, 
 
 
 BOX_MAX_H = 0.45          # a box that has to grow over a capped repair never takes more than this share of the frame
-
-
 BOX_EDGE = 4          # the box goes this far over the edge of the repaired area
 
 
-def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
-    """50% black rounded box, sized per cue.
+def _place(size, lo, hi, limit, margin):
+    """Start of a box of `size` that holds lo..hi, centred on it, `margin` away from the picture's edge where that is possible."""
+    at = min(max((lo + hi - size) / 2, margin), limit - margin - size)
+    return round(max(0, min(limit - size, max(hi - size, min(lo, at)))))
 
-    width  = max(text width + 50, mapped cleanup width + 16)
-    height = text height + padding, or the visible mapped cleanup height + 16 when that is taller
-    Zoom normally brings the cleaned strip down to the text height, so height is the text's. When a shot
-    needs more than ZOOM_CAP, the picture is not zoomed further: the box covers exactly the rest of the repair, down to
-    the edge of the picture when the repair goes there (centred with the usual bottom margin it stood 40 px above the
-    repair and left 24 px of it open below, BTR FR 61)."""
-    tw, bh = layout["text_w"], layout["box_h"]
-    font = layout["font"]
-    lines, lh = layout["lines"], layout["line_h"]
-    transformed = [transformed_box(b, z, w, h) for b in boxes]
-    bw = min(int(w * 920 / 960), tw + 50)
-    fit = None
-    if transformed:
-        b = [min(x[0] for x in transformed), min(x[1] for x in transformed),
-             max(x[2] for x in transformed), max(x[3] for x in transformed)]
-        bw = min(int(w * 920 / 960), max(bw, math.ceil(max(0, b[2] - b[0]) + 16)))
-        region_h = math.ceil(max(0, b[3] - b[1]))
-        if region_h > bh:       # zoom could not bring the repair down to the text card: cover the rest
-            top, bottom = max(0, math.floor(b[1]) - BOX_EDGE), min(h, math.ceil(b[3]) + BOX_EDGE)
-            if h - bottom < 24:
-                bottom = h
-            if bottom - top <= int(h * BOX_MAX_H):
-                fit, bh = top, bottom - top - 1
-                if b[0] <= 24 and b[2] >= w - 24:            # repaired from side to side: no open strip left and right
-                    bw = w - 1
-            else:
-                bh = int(h * BOX_MAX_H)
-        cx = (b[0] + b[2]) / 2
-        cy = (b[1] + b[3]) / 2
+
+def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
+    """50% black rounded box around the subtitle, calculated for this subtitle (owner, 2026-12-24):
+
+    1. the zoom comes first;  2. `boxes` (the repaired area while this subtitle is on screen) are put through it and cut to
+    the picture: what is left of the repair;  3. the text needs text width + 50 by text height + padding;
+    4. width and height are each the greater of the two;  5. the text stands in the middle of that box."""
+    font, lines, lh = layout["font"], layout["lines"], layout["line_h"]
+    need_w, need_h = min(int(w * 920 / 960), layout["text_w"] + 50), layout["box_h"]
+    left = [b for b in (transformed_box(b, z, w, h) for b in boxes) if b[2] > b[0] and b[3] > b[1]]
+    if left:
+        rx0, ry0 = max(0, math.floor(min(b[0] for b in left)) - BOX_EDGE), max(0, math.floor(min(b[1] for b in left)) - BOX_EDGE)
+        rx1, ry1 = min(w, math.ceil(max(b[2] for b in left)) + BOX_EDGE), min(h, math.ceil(max(b[3] for b in left)) + BOX_EDGE)
+        ry0 = max(ry0, ry1 - int(h * BOX_MAX_H))
+        full_w, full_h = max(rx1 - rx0, need_w), max(ry1 - ry0, need_h)
+        x0, y0 = _place(full_w, rx0, rx1, w, 20), _place(full_h, ry0, ry1, h, 24)
+        top, low = min(b[1] for b in left), max(b[3] for b in left)
+        if low - top <= need_h:                      # the text is the taller one: the normal card, off the bottom edge
+            full_h = need_h
+            y0 = round(max(20, min(h - 24 - full_h, (top + low) / 2 - full_h / 2)))
     else:
-        cx, cy = w / 2, h - bh / 2 - 24
-    x0 = 0 if bw == w - 1 else round(max(20, min(w - 20 - bw, cx - bw / 2)))
-    y0 = fit if fit is not None else round(max(20, min(h - 24 - bh, cy - bh / 2)))
+        full_w, full_h = need_w, need_h
+        x0, y0 = round((w - full_w) / 2), h - full_h - 24
+    bw, bh = full_w - 1, full_h - 1
     im = Image.new("RGBA", (bw + 1, bh + 1))
     d = ImageDraw.Draw(im)
-    top_round, low_round = x0 > 0, x0 > 0 and not (fit is not None and y0 + bh + 1 >= h)      # square where it meets the picture's edge
-    d.rounded_rectangle((0, 0, bw, bh), radius=14, fill=(0, 0, 0, 128), corners=(top_round, top_round, low_round, low_round))
+    l, t, r, b = x0 > 0, y0 > 0, x0 + full_w < w, y0 + full_h < h                  # square where it meets the picture's edge
+    d.rounded_rectangle((0, 0, bw, bh), radius=14, fill=(0, 0, 0, 128), corners=(l and t, r and t, r and b, l and b))
     if show_text:
         yy = (bh - len(lines) * lh) // 2 - 3
         for line in lines:
@@ -202,7 +193,17 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
     shotboxes = {}
     for r in runs:
         if r.get("box") is not None and r.get("shot") is not None:
-            shotboxes.setdefault(r["shot"], []).append(r["box"])
+            shotboxes.setdefault(r["shot"], []).append((r["start_frame"], r["end_frame"], r["box"]))
+
+    def pause_at(t):
+        """(from, to) of the pause between two subtitles around t."""
+        return (max((c[1] for c in cues if c[1] <= t + 1e-6), default=0.0),
+                min((c[0] for c in cues if c[0] > t), default=float("inf")))
+
+    def repair_during(shot, span):
+        """The repaired areas of this shot in that time: the box is as big as this subtitle needs, not the whole shot."""
+        got = shotboxes.get(shot, [])
+        return [b for a, e, b in got if e / fps > span[0] + 1e-6 and a / fps < span[1] - 1e-6] or [b for _a, _e, b in got]
 
     def state(i):
         import bisect
@@ -290,10 +291,11 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
             if r.get("box") is None or r.get("unknown"):
                 unknown += 1
             if k is not None:
-                key = (k, r.get("shot"), round(w / z), active)
+                span = (cues[k][0], cues[k][1]) if active else pause_at(t)
+                key = (k, r.get("shot"), round(w / z), active, span[0])
                 if key not in cache:
                     cache[key] = overlay_card(
-                        layouts[k], shotboxes.get(r.get("shot"), []), z, w, h, active)
+                        layouts[k], repair_during(r.get("shot"), span), z, w, h, active)
                 x, y, alpha, rgb = cache[key]
                 hh, ww = alpha.shape[:2]
                 if active and hh > layouts[k]["box_h"] + 8:
