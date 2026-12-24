@@ -32,12 +32,31 @@ def test_source_time_formula():
     assert abs(source_time_for_output(clip, 3.0) - 12.0) < 1e-9
 
 
-def test_required_zoom_codex_formula():
-    # (y2-y1) <= B → 1
-    assert required_zoom([10, 100, 150, 130], 40, 160) == 1.0
-    # else max(1, H/y2, (H-B)/y1)
-    z = required_zoom([10, 80, 150, 140], 30, 160)
-    assert abs(z - max(1.0, 160 / 140, (160 - 30) / 80)) < 1e-9
+def test_zoom_only_for_a_tall_repair():
+    """Owner, 2026-12-24: up to 20% of the height the box alone covers it; above, zoom until 20% is left."""
+    for y0, y1 in ((960, 1062), (905, 1051), (860, 1060)):          # our cleaning: one, two, three lines
+        assert required_zoom([200, y0, 880, y1], 76, 1080) == 1.0
+    z = required_zoom([140, 790, 980, 1040], 76, 1080)              # four lines: 23%
+    assert 1.05 < z < 1.12 and abs((1080 - 790 * z) / 1080 - .20) < .001
+    assert required_zoom([10, 100, 150, 130], 40, 160) == 1.0       # not taller than the text
+    assert required_zoom(None, 76, 1080) == 1.0
+
+
+def test_the_data_can_have_its_own_limit():
+    from dubstudio.cleanup import ZOOM_LIMIT, geometry
+    from dubstudio.cleanup.mapping import build_runs, clips_from_manifest, plan_shot_zoom
+    man = {"segments": [{"it_start_ms": 0, "it_end_ms": 1000, "us_start_ms": 0, "us_end_ms": 1000}]}
+    lay = [{"box_h": 76, "text_w": 40, "lines": ["x"], "line_h": 20, "font_size": 22, "font": None}]
+
+    def zoom(limit):
+        geo = geometry.geometry_from_boxes([[0, 782, 1080, 1080]] * 25, source_id="S", cleaned_id="C", width=1080, height=1080, fps_num=25)
+        if limit is not None:
+            geo["zoom_limit"] = limit
+        geo = geometry.expand_geometry(geometry.compact_geometry(geo))                                # as it travels
+        clips = clips_from_manifest(man, source_id="S", cleaned_id="C")
+        return plan_shot_zoom(build_runs(clips, geo, 25), [(0.0, 1.0, "x")], lay)["shots"][0]["zoom"]
+    assert abs(zoom(None) - (1080 - ZOOM_LIMIT * 1080) / 782) < .001
+    assert abs(zoom(.17) - (1080 - .17 * 1080) / 782) < .001 and zoom("junk") == zoom(None) and zoom(.1) == ZOOM_CAP
 
 
 def test_zoom_cap_is_118():
