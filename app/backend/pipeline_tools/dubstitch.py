@@ -2214,6 +2214,12 @@ def cmd_verify(a):
         x = grab(final, t); c = corr(x, grab(v, ts, s))
         if c < 0.9:
             c = max(corr(x, grab(v, ts + k / FPS, s)) for k in range(-6, 7))
+        if c < 0.9:
+            # A smoothed clip shows new pictures between two source frames; in a very fast movement they are like neither
+            # (BTR FR 61, a running man: 0.86). Its file is made for exactly this source window, so it is the reference.
+            p = smooth_file(cfg, a.work, s, f1 - f0, FPS)
+            if p:
+                c = max(c, corr(x, grab(p, t - f0 / FPS, s)))
         return s["it_idx"], round(t, 2), round(c, 3)
     with ThreadPoolExecutor(a.workers) as ex: res = list(ex.map(check, segs))
     bad = [r for r in res if r[2] < 0.9]

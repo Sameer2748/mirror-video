@@ -1,7 +1,12 @@
 """Which slowed clips are smoothed (owner, 2026-12-23), and that the render only takes a file made for that exact clip."""
 import importlib.util
+import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 TOOLS = Path(__file__).resolve().parents[1] / "pipeline_tools"
 
@@ -142,3 +147,25 @@ def test_no_freeze_before_a_cut_or_at_the_end():
     T = S.even_times(keep, parts, 21, .5)
     assert T[2] == 8.5 and T[3] == 9 and T[-1] == 20.5 and all(b > a for a, b in zip(T, T[1:]))
     assert S.shots(list(range(8)), [0, 25, 24, 26, 25, 24, 26, 25]) == [(0, 7)]                  # a fast camera move is no cut
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+@pytest.mark.parametrize("smoothed,wrong,rc", [(True, False, 0), (False, False, 1), (True, True, 1)])
+def test_the_sync_check_knows_smoothed_clips(tmp_path, smoothed, wrong, rc):
+    """A fast movement: the new picture between two source frames is like neither. The right file passes, another picture does not."""
+    def video(path, source):
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", source, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "2", "-c:v", "libx264",
+                        "-crf", "8", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)], check=True)
+    video(tmp_path / "src.mp4", "testsrc=s=128x128:r=25")
+    video(tmp_path / "new.mp4", "mandelbrot=s=128x128:r=25")
+    video(tmp_path / "other.mp4", "color=white:s=128x128:r=25,geq=lum='mod(X*7+Y*3\\,255)':cb=128:cr=128")
+    s = clip(1000, 2000); size = (tmp_path / "src.mp4").stat().st_size
+    if smoothed:
+        d = tmp_path / "pieces" / "smooth"; d.mkdir(parents=True)
+        shutil.copy(tmp_path / "new.mp4", d / (S.key(s, 50, 25, size) + ".mp4"))
+    final = tmp_path / ("other.mp4" if wrong else "new.mp4")
+    s.update(it_idx=0, stretch_factor=2.0, it_text="", us_text="")
+    (tmp_path / "m.json").write_text(json.dumps(dict(total_ms=2000, segments=[s])))
+    (tmp_path / "config.json").write_text(json.dumps(dict(src_video=str(tmp_path / "src.mp4"), dub_audio=str(final), video_out=str(final), manifest="m.json", video_manifest="m.json")))
+    r = subprocess.run([sys.executable, str(TOOLS / "dubstitch.py"), "verify", "--work", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == rc, r.stdout + r.stderr
