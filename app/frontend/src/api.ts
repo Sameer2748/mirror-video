@@ -77,7 +77,7 @@ export function isManas(user?: User | null) {
 }
 export type Upload = {
   id: number; episode_id: number; kind: string; name: string; path: string; key: string; size: number; sent: number;
-  status: string; error?: string | null; created?: number; finished?: number;
+  status: string; error?: string | null; created?: number; finished?: number; made?: number | null;
 };
 
 // The session cookie can run out while a page is open: the app then shows the sign-in screen again instead of

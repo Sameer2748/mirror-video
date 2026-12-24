@@ -99,16 +99,18 @@ def deliverables(show, ep, ctx):
         exists = p.exists()
         size = p.stat().st_size if exists else None
         mtime = p.stat().st_mtime if exists else None
-        in_cloud = False
+        in_cloud, cloud_time = False, None
         # Always HEAD: a local leftover made EP162 look "here" while R2 had no DE-subs video.
         if storage.configured():
             info = storage.head(storage.out_key(show, ep, name))
             if info:
                 in_cloud = True
+                cloud_time = storage.stamp(info.get("modified"))
+                mtime = mtime or cloud_time
                 size = size or int(info.get("size") or 0)
                 exists = True
         files.append(dict(kind=kind, label=label, name=name, path=str(p), exists=exists,
-                          size=size, mtime=mtime, in_cloud=in_cloud))
+                          size=size, mtime=mtime, in_cloud=in_cloud, cloud_time=cloud_time))
     for kind, label, pat in (("qc", "Final QC sheet (PASS / WARN / FAIL per check)", "*_qc.xlsx"),
                              ("scene_sheet", "Scene-edit sheet (every stretch, B-roll, Claude's reasons)", "*_scene_edit.xlsx"),
                              ("run_times", "Time and Claude cost of every step", "*_run_times.md"),
@@ -152,6 +154,13 @@ def editor_ahead_of_files(latest_v, rendered, draft, clean):
         return saved is not None and mt is not None and saved > mt
     except TypeError:
         return False
+
+
+def subs_ahead_of_files(saved, files):
+    """True when subtitles were saved in the editor after the subtitle video on this page was made."""
+    v = next((f for f in files or [] if f.get("kind") == "dub_subs" and f.get("exists")), None)
+    made = (v or {}).get("cloud_time") or (v or {}).get("mtime")
+    return bool(saved and made and float(saved) > float(made))
 
 
 def zip_members(files):

@@ -20,6 +20,7 @@ and the file is mirrored to R2, so the data also lives off the machine. See docs
 import base64, hashlib, hmac, json, mimetypes, re, shutil, sqlite3, tarfile, threading, time
 from fnmatch import fnmatch
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -736,14 +737,30 @@ def latest_uploads(rows):
 MASTER_KINDS = ("clean", "dub_subs", "en_subs")
 
 
-def masters_missing_from_cloud(show, ep, files=None):
-    """Names of the three final videos that are not in R2 yet. Local leftovers do not count."""
+def stamp(modified):
+    """R2's time of a file as a unix time: a HEAD gives an HTTP date, a listing gives ISO. None when it is not known."""
+    if not modified:
+        return None
+    try:
+        return parsedate_to_datetime(str(modified)).timestamp()
+    except (TypeError, ValueError, IndexError):
+        pass
+    try:
+        return datetime.fromisoformat(str(modified).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def masters_missing_from_cloud(show, ep, files=None, since=None):
+    """Names of the three final videos that are not in R2 yet. Local leftovers do not count.
+    `since`: a video older than this unix time is from an earlier render and counts as missing."""
     from . import deliver
     missing = []
     for f in files or deliver.deliverables(show, ep, None):
         if f.get("kind") not in MASTER_KINDS:
             continue
-        if f.get("in_cloud"):
+        made = f.get("cloud_time")
+        if f.get("in_cloud") and not (since and made and made < float(since) - 5):
             continue
         missing.append(f.get("name") or f.get("kind"))
     return missing

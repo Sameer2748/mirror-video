@@ -842,12 +842,29 @@ def step_wait_message(label, info):
     return f"{label}: waiting for a free machine"
 
 
-def masters_already_up(show, ep):
-    """True when the three final videos are already in R2."""
+def masters_already_up(show, ep, since=None):
+    """True when the three final videos are already in R2. `since`: and were made after this unix time.
+
+    BOD DE US 21: the render failed, the videos of the render before it were still there, and the visit was
+    closed as done. The editor's subtitles never reached a video and nobody saw an error."""
     try:
+        if since:
+            return not storage.masters_missing_from_cloud(show, ep, since=since)
         return not storage.masters_missing_from_cloud(show, ep)
     except Exception:
         return False
+
+
+def render_asked_at(db, ep):
+    """Unix time of the last Render press for this episode, or None (made automatically, or not known)."""
+    one = getattr(db, "one", None)
+    if not callable(one) or not isinstance(ep, dict) or ep.get("id") is None:
+        return None
+    try:
+        row = one("SELECT created FROM renders WHERE episode_id=? ORDER BY id DESC LIMIT 1", (ep["id"],))
+        return float((row or {}).get("created") or 0) or None
+    except Exception:
+        return None
 
 
 def empty_machine_check_fail(text):
@@ -856,7 +873,7 @@ def empty_machine_check_fail(text):
     return "no clean master" in t or "only 0 subtitled" in t
 
 
-def visit_can_close(show, ep, log_text=""):
+def visit_can_close(show, ep, log_text="", since=None):
     """True when the rented render tail already finished and the three masters are on R2.
 
     CHAIN OK or the final check is the normal close. QC can exit 1 after it has already
@@ -864,7 +881,7 @@ def visit_can_close(show, ep, log_text=""):
     enough to close. Renting again held the box while check and publish stayed waiting.
     Skip-bookends check used to fail on an empty `/out` after the videos were already PUT."""
     text = str(log_text or "")
-    if not masters_already_up(show, ep):
+    if not masters_already_up(show, ep, since):
         return False
     if "CHAIN OK" in text or "FINAL CHECK PASSED" in text:
         return True
@@ -2213,6 +2230,31 @@ def _real_object(key):
     return key
 
 
+def send_edited_subs(show, ep, path, rel):
+    """The subtitles saved in the editor go to R2 just before a visit opens them. -> their key, or None.
+
+    They are written on the website, by a person, so nothing else puts them there in time: the first edit was looked
+    for in the last visit's work tar (made before the edit), and a later edit opened the copy of the one before."""
+    p = Path(path)
+    if not re.fullmatch(r"subs_edited_[a-z]+\.srt", p.name) or not p.is_file():
+        return None
+    key = storage.work_key(show, ep, rel)
+    storage.put_file(str(p), key)
+    return key
+
+
+def sync_older_than_render(db, show, ep):
+    """True when the last visit's work tar was written before the last Render press: what this website sends is newer."""
+    asked = render_asked_at(db, ep)
+    if not asked:
+        return False
+    try:
+        made = storage.stamp((storage.head(storage.work_key(show, ep, "work_sync.tar.gz")) or {}).get("modified"))
+    except Exception:
+        return False
+    return bool(made and made < asked)
+
+
 def resolve_chain_media(show, ep, rel, earlier_steps):
     """Where a retry should open a work file.
 
@@ -3329,13 +3371,15 @@ def _missing_get_is_fatal(name, path):
 
 
 def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeout=7200, preset_files=None, kind="cpu",
-                release_log=None, retry_wait=60, defer_wait=False):
+                release_log=None, retry_wait=60, defer_wait=False, since=None):
     """Run one pipeline step on a rented machine. -> the worker's answer.
 
     The episode's small work files go up as one tar, the big inputs as signed GET links. The worker GETs
     those and PUTs videos to signed keys; this box only unpacks JSON/SRT. Raises RuntimeError with the
     step's own log when it fails, so a failure reads like a local one.
-    `preset_files` keeps `{F0}` etc. assigned by a caller that already tokenised several commands (the render tail)."""
+    `preset_files` keeps `{F0}` etc. assigned by a caller that already tokenised several commands (the render tail).
+    `since`: only videos made after this time count as this visit's result."""
+    since = since or render_asked_at(db, ep)
     if release_log:
         held = latest_running_job(release_log, kind=kind)
         release_previous(release_log, kind=kind, log=log)
@@ -3510,7 +3554,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
     def _tail_finished(st):
         if name not in CHAIN_NAMES and name not in ("check", "qc"):
             return False
-        return visit_can_close(show, ep, _status_log(st))
+        return visit_can_close(show, ep, _status_log(st), since)
 
     while True:
         left = deadline - time.time()
@@ -3524,7 +3568,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
                 "mode": "command", "kind": kind, "name": name, "ids": [jid], "send": send,
                 "back_work": back_work, "back_out": back_out, "there": there,
                 "deadline": deadline, "tries": n, "payload": payload,
-                "work_in_key": work_in_key, "out_in_key": out_in_key, "file_keys": file_keys,
+                "work_in_key": work_in_key, "out_in_key": out_in_key, "file_keys": file_keys, "since": since,
             }}
         stall = command_stall_seconds()
         done, failed = wait([jid], on_progress=on_progress, timeout=left, kind=kind,
@@ -3548,7 +3592,7 @@ def run_command(db, show, ep, name, cmd, cfg, log=print, on_progress=None, timeo
     if failed:
         raise RuntimeError(f"the cloud could not run {name}: {list(failed.values())[0]}")
     return apply_command_result(db, show, ep, {
-        "name": name, "back_work": back_work, "back_out": back_out, "there": there,
+        "name": name, "back_work": back_work, "back_out": back_out, "there": there, "since": since,
     }, list(done.values())[0], log)
 
 
@@ -3557,15 +3601,16 @@ def apply_command_result(db, show, ep, watch, st, log=print):
     name = watch["name"]
     back_work, back_out = watch.get("back_work"), watch.get("back_out")
     there = watch.get("there") or []
+    since = watch.get("since") or render_asked_at(db, ep)
     W, O = Path(ep["work_dir"]), Path(ep["output_dir"])
     res = (st or {}).get("output") or {}
     if isinstance(res, str):
         res = {"log": res}
     if res.get("log"):
         log(res["log"])
-    if visit_can_close(show, ep, res.get("log") or "") or (
-            (st or {}).get("status") == "COMPLETED" and masters_already_up(show, ep)):
-        if not visit_can_close(show, ep, res.get("log") or ""):
+    if visit_can_close(show, ep, res.get("log") or "", since) or (
+            (st or {}).get("status") == "COMPLETED" and masters_already_up(show, ep, since)):
+        if not visit_can_close(show, ep, res.get("log") or "", since):
             log("the three videos are already in the cloud; closing this render")
         res["ok"] = True
         res.setdefault("rc", 0)
@@ -3592,17 +3637,17 @@ def apply_command_result(db, show, ep, watch, st, log=print):
                 wrote, skipped = ingest_returned_tar(
                     key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
             except (FileNotFoundError, tarfile.ReadError, tarfile.CompressionError, EOFError) as e:
-                if visit_can_close(show, ep, res.get("log") or ""):
+                if visit_can_close(show, ep, res.get("log") or "", since):
                     log(f"{which} tar missing after CHAIN OK; masters already on R2, not renting again ({e})")
                     continue
                 raise
         except tarfile.ReadError as e:
-            if visit_can_close(show, ep, res.get("log") or ""):
+            if visit_can_close(show, ep, res.get("log") or "", since):
                 log(f"{which} tar truncated after CHAIN OK; masters already on R2, not renting again ({e})")
                 continue
             raise
         except tarfile.CompressionError as e:
-            if visit_can_close(show, ep, res.get("log") or ""):
+            if visit_can_close(show, ep, res.get("log") or "", since):
                 log(f"{which} tar unreadable after CHAIN OK; masters already on R2, not renting again ({e})")
                 continue
             raise
@@ -3612,7 +3657,7 @@ def apply_command_result(db, show, ep, watch, st, log=print):
                 _maybe_free_disk(W, log, db=db, keep_episode_id=ep.get("id"))
                 wrote, skipped = ingest_returned_tar(
                     key, tar, root, which, show=show, ep=ep, log=log, size_hint=hint)
-            elif visit_can_close(show, ep, res.get("log") or ""):
+            elif visit_can_close(show, ep, res.get("log") or "", since):
                 log(f"{which} tar incomplete after CHAIN OK; masters already on R2, not renting again ({e})")
                 continue
             else:
@@ -3639,7 +3684,7 @@ def apply_command_result(db, show, ep, watch, st, log=print):
             except Exception as e:
                 log(f"work files not copied to the cloud yet: {e}")
     if not res.get("ok"):
-        if visit_can_close(show, ep, res.get("log") or ""):
+        if visit_can_close(show, ep, res.get("log") or "", since):
             log("worker did not return ok but masters are on R2 after CHAIN OK; closing the visit")
             res["ok"] = True
             res.setdefault("rc", 0)
@@ -3904,7 +3949,11 @@ def push_work():
             print("OUT PUT %s %s" % (name, e), flush=True)
 
 def pull_saved_work():
-    """A retry starts on an empty disk. The last visit uploaded its json and srt as one tar."""
+    """A retry starts on an empty disk. The last visit uploaded its json and srt as one tar.
+
+    A tar from before the last Render press only fills in files that are missing: the edit list and the settings sent
+    with this visit are newer. Its config.json also names that visit's /files folders, so the inputs of this visit
+    are always put back (BOD DE US 21: the source was in /files/F6, the old config said /files/F5)."""
     url = jobs.get("work_sync_get")
     if not url:
         return
@@ -3913,12 +3962,31 @@ def pull_saved_work():
         print("previous work tar not in storage", flush=True)
         return
     import tarfile
+    conf = os.path.join(here, "config.json")
+    try:
+        sent = json.loads(open(conf, encoding="utf-8").read())
+    except Exception:
+        sent = {}
     try:
         with tarfile.open(dest, "r:gz") as tar:
-            tar.extractall("/work")
+            for m in tar.getmembers():
+                if jobs.get("work_sync_old") and not m.isdir() and os.path.exists(os.path.join(here, m.name)):
+                    continue
+                tar.extract(m, here)
         print("unpacked previous work files", flush=True)
     except Exception as e:
         print("previous work tar: %s" % e, flush=True)
+    try:
+        now = json.loads(open(conf, encoding="utf-8").read())
+        back = {k: v for k, v in sent.items() if isinstance(v, str) and v.startswith("/files/")
+                and now.get(k) != v and not os.path.isfile(str(now.get(k) or ""))}
+        if back:
+            now.update(back)
+            with open(conf, "w", encoding="utf-8") as f:
+                f.write(json.dumps(now, ensure_ascii=False))
+            print("config: inputs of this visit put back: %s" % ", ".join(sorted(back)), flush=True)
+    except Exception as e:
+        print("config check: %s" % e, flush=True)
 
 remember_files()
 pull_place()
@@ -4120,7 +4188,10 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
             # read of a previous visit's copy. Count that step as the writer.
             if readers and packed[first]["name"] in _steps_that_write(rel):
                 earlier.append(packed[first]["name"])
-            action, key = resolve_chain_media(show, ep, rel, earlier)
+            sent = send_edited_subs(show, ep, p, rel) if readers else None
+            if sent:
+                log(f"{p.name}: the subtitles saved in the editor go with this visit")
+            action, key = ("get", sent) if sent else resolve_chain_media(show, ep, rel, earlier)
             if action == "work":
                 worker = "/work/" + rel
                 for item in packed:
@@ -4191,6 +4262,7 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     if need_sync:
         payload["work_sync_get"] = storage.presign(
             storage.work_key(show, ep, "work_sync.tar.gz"), SIGN_S)
+        payload["work_sync_old"] = sync_older_than_render(db, show, ep)
     if name == "episode_cpu":
         try:
             payload["status_put"] = storage.presign(
@@ -4217,11 +4289,13 @@ def run_chain(db, show, ep, named_cmds, cfg, log=print, on_progress=None, timeou
     if staged:
         log("this box's dubstitch.py travels with the job (the rented image concatenates leftover .ok files without the mp4)")
     log(f"{len(packed)} steps on one rented machine: " + ", ".join(n for n, _ in named_cmds))
+    # A visit that renders has to make the videos itself. One that only finishes a render may find them made before it.
+    since = time.time() if any(n == "render" for n, _ in named_cmds) else None
     return run_command(db, show, ep, name,
                        [cfg.pipeline_python if hasattr(cfg, "pipeline_python") else "{py}",
                         str(W / "_cloud_chain.py")],
                        cfg, log=log, on_progress=on_progress, timeout=timeout, preset_files=files, kind=kind,
-                       release_log=release_log, defer_wait=defer_wait)
+                       release_log=release_log, defer_wait=defer_wait, since=since)
 
 
 def _file_in_cloud(db, show, ep, path):

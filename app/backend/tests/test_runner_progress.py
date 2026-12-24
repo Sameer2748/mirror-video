@@ -150,7 +150,7 @@ def test_leftover_check_row_closes_when_final_check_already_passed(tmp_path, mon
     r._keep_awake = lambda on: None
     r._cloud_upload = lambda eid: None
     r.start_next = lambda: None
-    monkeypatch.setattr("dubstudio.cloud.masters_already_up", lambda show, ep: True)
+    monkeypatch.setattr("dubstudio.cloud.masters_already_up", lambda *a: True)
     monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
     monkeypatch.setattr("dubstudio.storage.clean_scratch", lambda *a, **k: None)
     j = db.one("SELECT * FROM jobs WHERE id=?", (cid,))
@@ -234,7 +234,7 @@ def test_empty_machine_check_fail_closes_when_masters_are_in_r2(tmp_path, monkey
     r = Runner(db)
     r._keep_awake = lambda on: None
     r.start_next = lambda: None
-    monkeypatch.setattr("dubstudio.cloud.masters_already_up", lambda show, ep: True)
+    monkeypatch.setattr("dubstudio.cloud.masters_already_up", lambda *a: True)
     monkeypatch.setattr("dubstudio.cloud.release_previous", lambda path, **k: [])
     j = db.one("SELECT * FROM jobs WHERE id=?", (cid,))
     assert r._check_already_passed(j) is True

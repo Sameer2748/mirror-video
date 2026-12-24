@@ -316,7 +316,7 @@ function Files({ ep, reload, onStarted }: { ep: Episode; reload: () => void; onS
 type Deliv = {
   files: { kind: string; label: string; name: string; path: string; exists: boolean; size: number | null; mtime: number | null }[];
   output_dir: string; render: RenderRow | null; rendered_version: number | null; latest_version: number | null;
-  unrendered: boolean; final_check_image: boolean; qc_open: number;
+  unrendered: boolean; subs_unrendered?: boolean; final_check_image: boolean; qc_open: number;
 };
 
 function Outputs({ ep }: { ep: Episode }) {
@@ -335,6 +335,7 @@ function Outputs({ ep }: { ep: Episode }) {
       {!busy && passed === true && <div className="ok-box">✓ FINAL CHECK PASSED{d.rendered_version ? ` · rendered from timeline version ${d.rendered_version}` : ""}{r?.finished ? ` · ${new Date(r.finished * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : ""}</div>}
       {!busy && passed === false && <div className="error">The final check did not pass:<pre className="log">{(r?.check_result?.lines || check?.check_lines || []).join("\n") || "the check log is empty — open Processing and read the render step"}</pre></div>}
       {d.unrendered && <div className="warn">The editor has changes that are not in these files yet (timeline version {d.latest_version}{d.rendered_version ? `, rendered ${d.rendered_version}` : ""}). <Link to={`/episodes/${ep.id}/editor`}>Open the editor</Link> and press Render.</div>}
+      {d.subs_unrendered && !busy && <div className="warn">Subtitles were changed in the editor after this subtitle video was made. Press Render to get them into the video. <Link to={`/episodes/${ep.id}/editor`}>Open the editor</Link></div>}
       {d.qc_open > 0 && <div className="warn">{d.qc_open} QC note{d.qc_open > 1 ? "s are" : " is"} still open in the editor.</div>}
       <ErrorBox error={err} />
       <Cloud ep={ep} />
@@ -382,6 +383,7 @@ function Cloud({ ep }: { ep: Episode }) {
           <tr key={u.id}>
             <td style={{ width: 24 }}>{u.status === "done" ? <span className="good">✓</span> : u.status === "failed" ? <span className="bad">✗</span> : "⟳"}</td>
             <td>{u.name}<div className="small-text muted">{u.status === "sending" ? `${fmtSize(u.sent)} of ${fmtSize(u.size)}` : u.status === "failed" ? u.error : u.key}</div></td>
+            <td className="muted small-text">{u.made ? `made ${new Date(u.made * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : ""}</td>
             <td className="muted">{fmtSize(u.size)}</td>
             <td className="right">
               {u.status === "done" && <button className="small ghost" onClick={() => link(u)}>Download link</button>}
