@@ -1185,7 +1185,8 @@ def list_link_imports(sid: int):
     _get("shows", sid)
     return [epslot.expose(r) for r in db().q(
         "SELECT id, episode_id, number, status, message, created, started, finished "
-        "FROM link_imports WHERE show_id=? ORDER BY id DESC LIMIT 100", (sid,))]
+        "FROM link_imports WHERE show_id=? AND (status<>'done' OR id IN "
+        "(SELECT id FROM link_imports WHERE show_id=? ORDER BY id DESC LIMIT 100)) ORDER BY id DESC", (sid, sid))]
 
 
 @app.post("/api/shows/{sid}/link-imports/retry")
