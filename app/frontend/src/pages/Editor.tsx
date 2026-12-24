@@ -103,7 +103,7 @@ function applyMotion(c: Clip, zoom: number, pan_x: number, pan_y: number): Clip 
   out.pan_y = Math.round(clamp(pan_y, -1, 1) * 100) / 100;
   return out;
 }
-function clearHideBox(el: HTMLVideoElement) {
+function clearHideBox(el: HTMLElement) {
   el.style.inset = "";
   el.style.width = "";
   el.style.height = "";
@@ -114,7 +114,7 @@ function clearHideBox(el: HTMLVideoElement) {
   el.style.objectFit = "";
   el.style.zIndex = "";
 }
-function paintMotion(el: HTMLVideoElement | null, clip: Clip | undefined, extra = 1, hideZoom = 1) {
+function paintMotion(el: HTMLVideoElement | HTMLCanvasElement | null, clip: Clip | undefined, extra = 1, hideZoom = 1) {
   if (!el) return;
   const z = Math.max(1, Math.min(Number(clip?.zoom) || 1, 8));
   // Auto zoom hides burned-in source subs inside the program frame only.
@@ -142,7 +142,8 @@ function paintMotion(el: HTMLVideoElement | null, clip: Clip | undefined, extra 
   const hasPan = clip?.pan_x != null || clip?.pan_y != null;
   const px = clamp(Number(clip?.pan_x) || 0, -1, 1);
   const py = clamp(Number(clip?.pan_y) || 0, -1, 1);
-  el.style.transformOrigin = hasPan ? `${50 + px * 50}% ${50 + py * 50}%` : "50% 100%";
+  // a zoom without a position (scene-edit B-roll) keeps the top of the picture, as the render does
+  el.style.transformOrigin = hasPan ? `${50 + px * 50}% ${50 + py * 50}%` : "50% 0%";
   el.style.transform = `scale(${scale})`;
 }
 const uid = () => "e" + Math.random().toString(36).slice(2, 8);
@@ -154,6 +155,38 @@ const worst = (fl?: Flag[]) => {
   if (fl.some((f) => f.approved)) return "ok";
   return "";
 };
+// ---- transitions as the finished video has them (pipeline_tools/dubstitch.transition_frame) ----
+// x = place in the transition (-1 start, 0 the cut, +1 end); w = how strong (1 at the cut); p = how far the mix is
+type CutPlan = { id: string; t: number; style: string | null; hb: number; ha: number; picked: boolean };
+const cutKey = (id: string, t: number) => `${id}@${Math.round(t)}`;      // a clip under a V2 clip is seen in two pieces
+type Mix = { st: string; x: number; w: number; p: number; mixes: boolean };
+const ss = (v: number) => { const k = clamp(v, 0, 1); return k * k * (3 - 2 * k); };
+const mixOf = (st: string, d: number, hb: number, ha: number): Mix => {
+  const x = d < 0 ? d / hb : d / ha;
+  return { st, x, w: ss(1 - Math.abs(x)), p: ss((x + 1) / 2), mixes: st === "light_leak" || st === "blur_dissolve" };
+};
+// blur sizes of the render are for a picture 1080 high
+const mixFilter = (m: Mix | null, h: number) => {
+  if (!m || m.w < 0.01) return "";
+  const k = (h || 540) / 1080;
+  return m.st === "blur_dissolve" ? `blur(${(0.5 + 18 * m.w) * k}px)` : m.st === "zoom_blur" ? `blur(${7 * m.w * k}px)`
+    : m.st === "glow" ? `brightness(${1 + 0.6 * m.w}) blur(${(1 + 6 * m.w) * k}px)` : "";
+};
+const LEAK = [[0, 1], [11, .94], [23, .78], [34, .57], [45, .37], [57, .21], [68, .105], [80, .047], [91, .018], [100, 0]];
+function paintFx(el: HTMLElement | null, m: Mix | null) {
+  if (!el) return;
+  let o = 0;
+  if (m && (m.st === "fade_black" || m.st === "fade_white")) {      // to the full colour, held, then the next clip
+    o = m.p < 0.42 ? m.p / 0.42 : m.p > 0.58 ? 1 - (m.p - 0.58) / 0.42 : 1;
+    el.style.mixBlendMode = "normal"; el.style.background = m.st === "fade_black" ? "#000" : "#fff";
+  } else if (m && m.st === "light_leak") {                          // a warm flare that goes across
+    o = 0.95 * m.w; el.style.mixBlendMode = "screen";
+    el.style.background = `radial-gradient(ellipse 99% 198% at ${(-30 + 160 * m.p).toFixed(1)}% 35%, ${LEAK.map(([r, a]) => `rgba(255,140,40,${a}) ${r}%`).join(", ")})`;
+  } else if (m && m.st === "glow") {
+    o = 0.82 * m.w ** 1.6; el.style.mixBlendMode = "normal"; el.style.background = "rgb(255,246,238)";
+  }
+  el.style.opacity = String(o); el.dataset.label = m ? TLABEL[m.st] || m.st : "";
+}
 function findClip<T extends { t0: number; t1: number }>(clips: T[], t: number) {
   let lo = 0, hi = clips.length - 1;
   while (lo <= hi) { const m = (lo + hi) >> 1; if (t < clips[m].t0) hi = m - 1; else if (t >= clips[m].t1) lo = m + 1; else return m; }
@@ -542,6 +575,19 @@ export default function Editor() {
     return () => { alive = false; clearTimeout(t); clearInterval(iv); };
   }, [data?.smooth_slow, clips, v2, tracks, eid, total, smoothMaking]); // eslint-disable-line
 
+  // which transition every cut gets in the video ("automatic" is a fixed order that depends on all the cuts)
+  const [cutPlan, setCutPlan] = useState<Map<string, CutPlan>>(new Map());
+  const transMode = data?.transitions.default;
+  useEffect(() => {
+    if (!transMode || !clips.length) return;
+    let alive = true;
+    const t = window.setTimeout(() => {
+      api.post<{ cuts: CutPlan[] }>(`/api/episodes/${eid}/timeline/transitions`, { clips, v2, tracks, total_ms: total })
+        .then((r) => { if (alive) setCutPlan(new Map(r.cuts.map((c) => [cutKey(c.id, c.t), c]))); }).catch(() => {});
+    }, 300);
+    return () => { alive = false; clearTimeout(t); };
+  }, [transMode, clips, v2, tracks, eid, total]);
+
   const flat = useMemo(() => flatten(tracks.v1?.hidden ? [] : clips, tracks.v2?.hidden ? [] : v2, total), [clips, v2, total, tracks]);
   const byId = useMemo(() => new Map([...clips, ...v2].map((c) => [c.id, c] as [string, Clip])), [clips, v2]);
   // a cut = a visible piece that starts its clip where the picture jumps in the source (a transition can go there)
@@ -614,7 +660,25 @@ export default function Editor() {
   const clipsRef = useRef(clips); clipsRef.current = clips;
   const flatRef = useRef<Piece[]>([]); flatRef.current = flat;
   const byIdRef = useRef(byId); byIdRef.current = byId;
-  const transRef = useRef<TransInfo | null>(null); transRef.current = data?.transitions || null;
+  const cutRef = useRef(cutPlan); cutRef.current = cutPlan;
+  // the last picture of the clip before the cut: the render mixes it with the new clip, whose player has moved on
+  const holdRef = useRef<HTMLCanvasElement>(null);
+  const holdKey = useRef("");
+  const keepLast = (v: HTMLVideoElement, key: string) => {
+    const k = holdRef.current; if (!k || v.readyState < 2 || !v.videoWidth) return;
+    k.width = Math.min(v.videoWidth, 960); k.height = Math.round((k.width * v.videoHeight) / v.videoWidth);
+    k.getContext("2d")?.drawImage(v, 0, 0, k.width, k.height); holdKey.current = key;
+  };
+  const pieceKey = (q?: Piece) => (q && !q.gap ? `${q.id}@${Math.round(q.t0)}` : "");
+  const mixAt = (t: number, i: number): Mix | null => {
+    const ps = flatRef.current;
+    for (const k of [i, i + 1]) {
+      const q = ps[k], pr = ps[k - 1]; if (!q || !pr || q.gap || pr.gap) continue;
+      const c = cutRef.current.get(cutKey(q.id!, q.t0)); if (!c?.style || c.hb < 20 || c.ha < 20) continue;
+      const d = t - q.t0; if (d >= -c.hb && d < c.ha) return mixOf(c.style, d, c.hb, c.ha);
+    }
+    return null;
+  };
   const fxRef = useRef<HTMLDivElement>(null);
   const hideReq = useRef(0);
   const hideInit = useRef("");
@@ -665,10 +729,21 @@ export default function Editor() {
     let a = act.current; const A = vids[a].current, B = vids[1 - a].current; if (!A || !B) return;
     const nextReal = ps.slice(i + 1).find((q) => !q.gap && !q.media);
     const I = impV.current;
+    const mix = c.gap ? null : mixAt(t, i); const H = holdRef.current;
+    const lastKey = mix && mix.x >= 0 ? pieceKey(ps[i - 1]) : "";
+    const onScreen = () => (I && !I.classList.contains("hidden") ? I : !A.classList.contains("hidden") ? A : !B.classList.contains("hidden") ? B : null);
+    if (play && lastKey && mix!.mixes && holdKey.current !== lastKey) { const v = onScreen(); if (v && v.dataset.piece === lastKey) keepLast(v, lastKey); }
+    const showHold = (h: number) => {
+      if (!H) return;
+      const on = !!lastKey && mix!.mixes && holdKey.current === lastKey;
+      H.classList.toggle("hidden", !on); if (!on) return;
+      paintMotion(H, byIdRef.current.get(ps[i - 1].id!), 1, hideZoomRef.current);
+      H.style.zIndex = "1"; H.style.opacity = String(1 - mix!.p); H.style.filter = mixFilter(mix, h);
+    };
     if ((c.gap || !c.media) && I && !I.classList.contains("hidden")) { I.classList.add("hidden"); I.pause(); }
     if (!c.gap && c.media && I) {                     // an imported clip: played from its own file
       A.classList.add("hidden"); B.classList.add("hidden"); if (!A.paused) A.pause(); if (!B.paused) B.pause();
-      if (fxRef.current) fxRef.current.style.opacity = "0";
+      paintFx(fxRef.current, mix); showHold(I.clientHeight); I.style.filter = mixFilter(mix, I.clientHeight); I.dataset.piece = pieceKey(c);
       const url = `/api/episodes/${eid}/imports/${c.media}/media`;
       if (I.dataset.m !== c.media) { I.dataset.m = c.media; I.src = url; return; }   // onLoadedData shows the frame
       I.classList.remove("hidden");
@@ -737,30 +812,23 @@ export default function Editor() {
       if (!V.paused) V.pause();
       if (Math.abs(V.currentTime - want) > 0.02) V.currentTime = want;
     }
-    // rough preview of a transition at a cut (the real one is made at render)
-    const ti = transRef.current; let fx: { st: string; x: number } | null = null;
-    if (ti) for (const k of [i, i + 1]) {
-      const q = ps[k], pr = ps[k - 1];
-      if (!q || !pr || q.gap || pr.gap || Math.abs(q.s0! - pr.s1!) <= 50) continue;
-      const cl = byIdRef.current.get(q.id!); if (!cl || Math.abs(cl.t0 - q.t0) >= 1) continue;
-      const st = cl.tin || ti.default; if (st === "none") continue;
-      const h = (ti.styles.find((x) => x.id === st)?.half_s || 0.3) * 1000; const d = t - q.t0;
-      if (Math.abs(d) < h) fx = { st, x: d / h };
-    }
-    const w = fx ? (1 - Math.abs(fx.x)) ** 2 * (3 - 2 * (1 - Math.abs(fx.x))) : 0;
-    const solid = fx && (fx.st === "fade_black" || fx.st === "fade_white");
-    const filt = !fx || solid ? "" : fx.st === "zoom_blur" ? `blur(${2 * w}px)` : fx.st === "glow" ? `brightness(${1 + 0.6 * w}) blur(${3 * w}px)`
-      : fx.st === "light_leak" ? `brightness(${1 + 0.25 * w})` : `blur(${7 * w}px)`;
-    V.style.filter = filt;
-    paintMotion(V, byIdRef.current.get(c.id!), fx && fx.st === "zoom_blur" ? 1 + 0.15 * w : 1, hideZoomRef.current);
+    // the transition at a cut: the same one, at the same moment and nearly the same look, as in the finished video
+    const h = V.clientHeight; V.dataset.piece = pieceKey(c); S.style.opacity = ""; V.style.opacity = "";
+    V.style.filter = mixFilter(mix, h); S.style.filter = "";
+    paintMotion(V, byIdRef.current.get(c.id!), mix && mix.st === "zoom_blur" ? 1 + 0.11 * mix.w : 1, hideZoomRef.current);
     paintMotion(S, undefined);
-    if (fxRef.current) {
-      fxRef.current.style.background = solid ? (fx!.st === "fade_black" ? "#000" : "#fff") : "";
-      fxRef.current.style.opacity = solid ? String(Math.min(1, w * 1.4))
-        : fx && (fx.st === "light_leak" || fx.st === "glow" || fx.st === "auto") ? String(0.85 * w) : "0";
-      fxRef.current.style.backgroundPosition = fx && !solid ? `${50 + 60 * fx.x}% 35%` : "";
-      fxRef.current.dataset.label = fx ? TLABEL[fx.st] || fx.st : "";
+    const nx = ps[i + 1];
+    if (mix && mix.mixes && mix.x < 0 && nx && !nx.media && vClip.current[1 - a] === pieceKey(nx) && S.readyState >= 2 && !S.seeking) {
+      paintMotion(S, byIdRef.current.get(nx.id!), 1, hideZoomRef.current);         // the next clip's first picture comes in
+      S.style.zIndex = "1"; S.style.opacity = String(mix.p); S.style.filter = V.style.filter; S.classList.remove("hidden");
     }
+    if (!play && lastKey && mix!.mixes && holdKey.current !== lastKey && !ps[i - 1].media) {   // stopped just after a cut
+      const k = `${lastKey}#end`, end = Math.max(ps[i - 1].s0!, ps[i - 1].s1! - 1000 / 30) / 1000;
+      if (vClip.current[1 - a] !== k) { vClip.current[1 - a] = k; S.pause(); S.currentTime = end; }
+      else if (!S.seeking) keepLast(S, lastKey);
+    }
+    showHold(h); paintFx(fxRef.current, mix);
+    if (vClip.current[1 - a].endsWith("#end") && !play && holdKey.current !== lastKey) return;       // its picture is on the way
     // park the standby player on the next piece's first frame (not while this one is still seeking:
     // two R2 range requests at once make the visible cut wait)
     if (nextReal && !V.seeking) { const k = `${nextReal.id}@${Math.round(nextReal.t0)}`; if (vClip.current[1 - a] !== k) { vClip.current[1 - a] = k; S.pause(); S.currentTime = nextReal.s0! / 1000; } }
@@ -895,7 +963,7 @@ export default function Editor() {
     else { A.currentTime = tRef.current / 1000; A.play().then(() => setPlaying(true)).catch((e) => say(`Cannot play: ${e.message}`, true)); }
   };
   useEffect(() => { if (data) setTimeout(() => showFrame(tRef.current, false), 300); }, [data]); // eslint-disable-line
-  useEffect(() => { if (!playing) showFrame(tRef.current, false); }, [clips, v2, hideZoom]); // eslint-disable-line
+  useEffect(() => { if (!playing) showFrame(tRef.current, false); }, [clips, v2, hideZoom, cutPlan]); // eslint-disable-line
 
   // ---- source monitor ----
   const srcVid = useRef<HTMLVideoElement>(null);
@@ -1553,13 +1621,15 @@ export default function Editor() {
                 <video ref={vids[0]} src={videoUrl} preload="auto" muted playsInline onLoadedData={(e) => {
                   const v = e.currentTarget; if (v.videoWidth) setSrcAR(v.videoWidth / v.videoHeight);
                   vClip.current[0] = ""; if (act.current === 0) showFrame(tRef.current, playing);
-                }} />
-                <video ref={vids[1]} className="hidden" src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[1] = ""; if (act.current === 1) showFrame(tRef.current, playing); }} />
+                }} onSeeked={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }} />
+                <video ref={vids[1]} className="hidden" src={videoUrl} preload="auto" muted playsInline onLoadedData={() => { vClip.current[1] = ""; if (act.current === 1) showFrame(tRef.current, playing); }}
+                  onSeeked={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }} />
                 <video ref={impV} className="hidden" preload="auto" muted playsInline onLoadedData={() => showFrame(tRef.current, !!audio.current && !audio.current.paused)} />
                 {opening && <video ref={openV} className="hidden open-v" preload="auto" playsInline />}
                 {data.smooth_slow && smoVs.map((r, k) => <video key={`smooth${k}`} ref={r} className="hidden" preload="auto" muted playsInline
                   onLoadedData={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }}
                   onSeeked={() => { if (!audio.current || audio.current.paused) showFrame(tRef.current, false); }} />)}
+                <canvas className="mon-hold hidden" ref={holdRef} />
                 <div className="mon-fx" ref={fxRef} />
               </div>
               {sub && (() => {
@@ -1665,7 +1735,7 @@ export default function Editor() {
         selCue={selCue} onCuePick={(lang, k) => { setSelCue({ lang, k }); setSel(null); }} onCueAdd={cueAdd}
         onCueDrag={(lang, cues, done, base) => { if (done) pushUndo(base); setSubs((x) => ({ ...x, [lang]: cues })); }}
         isLocked={(...idx) => locked(...idx)} onDropSentence={dropSentence} onTrack={setTrackDlg}
-        trans={data.transitions} onTransition={setTransition}
+        trans={data.transitions} cutPlan={cutPlan} onTransition={setTransition}
         v2={v2} flat={flat} cutIds={cutIds} onTrim={onTrim} onMoveV2={onMoveV2} onDropV2={dropOnV2}
         onCopyToV2={(c, t) => copyToV2(c, t)} onFillGap={fillGap} onDropGap={dropOnGap}
         onClipToGap={clipToGap} onPasteGap={pasteToGap} clipboard={clipboard?.from || null}
@@ -1952,7 +2022,7 @@ function TimelineView(p: {
   selCue: { lang: Lang; k: number } | null; onCuePick: (lang: Lang, k: number) => void; onCueAdd: (lang: Lang) => void;
   onCueDrag: (lang: Lang, cues: Cue[], done: boolean, base: Snap) => void; isLocked: (...idx: number[]) => boolean;
   onDropSentence: (i: number, v: string | number) => void; onTrack: (lang: Lang) => void; holes: Hole[];
-  trans: TransInfo; onTransition: (id: string, st: string | null) => void;
+  trans: TransInfo; cutPlan: Map<string, CutPlan>; onTransition: (id: string, st: string | null) => void;
   v2: Clip[]; flat: Piece[]; cutIds: Set<string>;
   onTrim: (track: 1 | 2, i: number, side: "l" | "r", t: number, done: boolean, base: Snap) => void;
   onMoveV2: (i: number, t0: number, done: boolean, base: Snap) => void; onDropV2: (t: number, v: string | number) => void;
@@ -2193,11 +2263,12 @@ function TimelineView(p: {
         {(p.cutIds.has(c.id) || c.tin) && (() => {
           const picked = c.tin;
           const st = picked || p.trans.default;
+          const real = p.cutPlan.get(cutKey(c.id, c.t0))?.style;                       // what this cut gets in the video
           const inheritAuto = !picked && p.trans.default === "auto";
           const hard = picked === "none" || (!picked && p.trans.default !== "auto");
           return (
           <span className={`cut-fx ${picked && picked !== "none" ? "on" : ""} ${picked ? "own" : ""} ${inheritAuto ? "def" : ""}`}
-            title={`Transition at this cut: ${TLABEL[st] || st}${picked ? "" : " (show default)"} — click to change`}
+            title={`Transition at this cut: ${real ? `${TLABEL[real] || real}${picked === real ? "" : " (automatic)"}` : `${TLABEL[st] || st}${picked ? "" : " (show default)"}`} — the video gets the same one. Click to change`}
             onPointerDown={(e) => { e.stopPropagation(); setTmenu(tmenu === c.id ? null : c.id); }}>{hard ? "│" : "✦"}</span>); })()}
         {p.tool === "select" && <span className="edge r" onPointerDown={(e) => trimDown(e, track, i, "r")} />}
       </div>

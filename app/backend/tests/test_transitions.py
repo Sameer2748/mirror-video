@@ -51,7 +51,9 @@ def test_scene_plan_then_the_editors_own_picks(env):
     assert plan_["1000"] == "glow"                             # the editor's pick won
     m = json.loads((w / "manifest_groups.json").read_text())["segments"]
     assert m[-1].get("broll") is True and m[-1].get("zoom") == 1.08    # still B-roll + zoomed in what render reads
-    assert plan_[str(round(m[-1]["it_start_ms"]))] == "none"   # straight cut into the B-roll
+    # the automatic cut into the B-roll is written out by name: the one the editor showed
+    shown = {q["t"]: q["style"] for q in c.post(f"/api/episodes/{eid}/timeline/transitions", json=tl).json()["cuts"]}
+    assert plan_ == {str(k): v or "none" for k, v in shown.items()} and plan_[str(round(m[-1]["it_start_ms"]))] in tlm.TRANSITIONS
 
 
 def test_scene_edit_keeps_an_inspector_pick_on_a_clip_that_is_not_a_jump(tmp_path):

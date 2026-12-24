@@ -463,6 +463,8 @@ button.snap-on { background: var(--violet-bg); color: var(--text); border-color:
 .trans-row { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--faint); text-transform: uppercase; letter-spacing: .08em; }
 .trans-row select { text-transform: none; letter-spacing: 0; }
 .prog-frame video { transition: none; }
+.mon-hold { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; z-index: 1; pointer-events: none; }
+.mon-hold.hidden { visibility: hidden; }
 .mon-fx { position: absolute; inset: 0; pointer-events: none; opacity: 0; mix-blend-mode: screen; z-index: 1;
   background: radial-gradient(ellipse 45% 90% at 50% 35%, rgba(255, 140, 40, .95), rgba(255, 140, 40, 0) 70%); background-size: 160% 100%; background-repeat: no-repeat; }
 

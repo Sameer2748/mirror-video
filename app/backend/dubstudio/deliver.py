@@ -31,7 +31,10 @@ def start_render(db, eid, version, note=None):
 
 def render_state(db, runner, r):
     """{status, progress, step, eta, started} of one render from its episode's latest run (and saves the end once)."""
-    if r["status"] not in ("waiting", "running"):
+    # Read in the moment between the Render press and the first step, this render was closed as done with the times of the
+    # one before it (BOD DE US 15: "passed, Dec 23" on a video of Dec 24). Such a row is worked out again.
+    early = bool(r.get("finished") and r.get("created") and r["finished"] < r["created"] - 1 and r["status"] in ("done", "failed"))
+    if r["status"] not in ("waiting", "running") and not early:
         # A rented-machine tail used to save passed=False because check.log was empty. Re-read the
         # render log once so a finished episode does not keep a red empty banner.
         cr = r.get("check_result") or {}
@@ -61,6 +64,9 @@ def render_state(db, runner, r):
         status = "running"
     else:
         status = "waiting"
+    ended = max((j["finished"] for j in jobs if j["finished"]), default=0)
+    if status in ("done", "failed") and r.get("created") and ended and ended < r["created"] - 1:
+        status = "waiting"                                  # these are the steps of the render before
     cur = next((j for j in jobs if j["status"] == "running"), None) or next((j for j in jobs if j["status"] not in ("done", "skipped")), None)
     prog = sum(1 if j["status"] in ("done", "skipped") else (j["progress"] or 0) for j in jobs) / len(jobs)
     started = min((j["started"] for j in jobs if j["started"]), default=None)
@@ -99,7 +105,7 @@ def deliverables(show, ep, ctx):
         exists = p.exists()
         size = p.stat().st_size if exists else None
         mtime = p.stat().st_mtime if exists else None
-        in_cloud, cloud_time = False, None
+        in_cloud, cloud_time, cloud_size = False, None, None
         # Always HEAD: a local leftover made EP162 look "here" while R2 had no DE-subs video.
         if storage.configured():
             info = storage.head(storage.out_key(show, ep, name))
@@ -107,10 +113,11 @@ def deliverables(show, ep, ctx):
                 in_cloud = True
                 cloud_time = storage.stamp(info.get("modified"))
                 mtime = mtime or cloud_time
-                size = size or int(info.get("size") or 0)
+                cloud_size = int(info.get("size") or 0)
+                size = size or cloud_size
                 exists = True
         files.append(dict(kind=kind, label=label, name=name, path=str(p), exists=exists,
-                          size=size, mtime=mtime, in_cloud=in_cloud, cloud_time=cloud_time))
+                          size=size, mtime=mtime, in_cloud=in_cloud, cloud_time=cloud_time, cloud_size=cloud_size))
     for kind, label, pat in (("qc", "Final QC sheet (PASS / WARN / FAIL per check)", "*_qc.xlsx"),
                              ("scene_sheet", "Scene-edit sheet (every stretch, B-roll, Claude's reasons)", "*_scene_edit.xlsx"),
                              ("run_times", "Time and Claude cost of every step", "*_run_times.md"),
