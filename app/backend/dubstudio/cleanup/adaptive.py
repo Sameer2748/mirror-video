@@ -101,34 +101,49 @@ def load_plan(work, *, video_w, video_h, fps, srt_text, font_path, opening_s=0, 
 BOX_MAX_H = 0.45          # a box that has to grow over a capped repair never takes more than this share of the frame
 
 
+BOX_EDGE = 4          # the box goes this far over the edge of the repaired area
+
+
 def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
     """50% black rounded box, sized per cue.
 
     width  = max(text width + 50, mapped cleanup width + 16)
     height = text height + padding, or the visible mapped cleanup height + 16 when that is taller
     Zoom normally brings the cleaned strip down to the text height, so height is the text's. When a shot
-    needs more than ZOOM_CAP, the picture is not zoomed further: the box grows over the rest of the repair."""
+    needs more than ZOOM_CAP, the picture is not zoomed further: the box covers exactly the rest of the repair, down to
+    the edge of the picture when the repair goes there (centred with the usual bottom margin it stood 40 px above the
+    repair and left 24 px of it open below, BTR FR 61)."""
     tw, bh = layout["text_w"], layout["box_h"]
     font = layout["font"]
     lines, lh = layout["lines"], layout["line_h"]
     transformed = [transformed_box(b, z, w, h) for b in boxes]
     bw = min(int(w * 920 / 960), tw + 50)
+    fit = None
     if transformed:
         b = [min(x[0] for x in transformed), min(x[1] for x in transformed),
              max(x[2] for x in transformed), max(x[3] for x in transformed)]
         bw = min(int(w * 920 / 960), max(bw, math.ceil(max(0, b[2] - b[0]) + 16)))
         region_h = math.ceil(max(0, b[3] - b[1]))
         if region_h > bh:       # zoom could not bring the repair down to the text card: cover the rest
-            bh = min(region_h + 16, int(h * BOX_MAX_H))
+            top, bottom = max(0, math.floor(b[1]) - BOX_EDGE), min(h, math.ceil(b[3]) + BOX_EDGE)
+            if h - bottom < 24:
+                bottom = h
+            if bottom - top <= int(h * BOX_MAX_H):
+                fit, bh = top, bottom - top - 1
+                if b[0] <= 24 and b[2] >= w - 24:            # repaired from side to side: no open strip left and right
+                    bw = w - 1
+            else:
+                bh = int(h * BOX_MAX_H)
         cx = (b[0] + b[2]) / 2
         cy = (b[1] + b[3]) / 2
     else:
         cx, cy = w / 2, h - bh / 2 - 24
-    x0 = round(max(20, min(w - 20 - bw, cx - bw / 2)))
-    y0 = round(max(20, min(h - 24 - bh, cy - bh / 2)))
+    x0 = 0 if bw == w - 1 else round(max(20, min(w - 20 - bw, cx - bw / 2)))
+    y0 = fit if fit is not None else round(max(20, min(h - 24 - bh, cy - bh / 2)))
     im = Image.new("RGBA", (bw + 1, bh + 1))
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle((0, 0, bw, bh), radius=14, fill=(0, 0, 0, 128))
+    top_round, low_round = x0 > 0, x0 > 0 and not (fit is not None and y0 + bh + 1 >= h)      # square where it meets the picture's edge
+    d.rounded_rectangle((0, 0, bw, bh), radius=14, fill=(0, 0, 0, 128), corners=(top_round, top_round, low_round, low_round))
     if show_text:
         yy = (bh - len(lines) * lh) // 2 - 3
         for line in lines:

@@ -132,3 +132,26 @@ def test_refuses_the_wrong_video(cleaned):
     objects["c/geometry.json"] = json.dumps(geo(500)).encode()     # another cut of the episode
     assert "not from this episode" in c.post(url, json={"cleanup_episode_id": cid}).json()["detail"]
     assert main.db().one("SELECT path FROM assets WHERE id=?", (a["id"],))["path"] == a["path"]
+
+
+def _card(boxes, z=1.18, text="Une phrase courte."):
+    import os
+    from dubstudio.cleanup import adaptive, mapping
+    font = os.path.join(os.path.dirname(__file__), "..", "frontend_dist", "fonts", "Poppins-Bold.ttf")
+    x, y, a, _rgb = adaptive.overlay_card(mapping.measure_text_height(text, frame_w=1080, font_path=font), boxes, z, 1080, 1080, True)
+    return x, y, x + a.shape[1], y + a.shape[0], a[..., 0]
+
+
+def test_the_box_is_exactly_what_the_zoom_left_of_the_repair():
+    """BTR FR 61: repaired from side to side and 298 px high. After the 1.18 zoom it starts at row 923 and goes to the
+    bottom edge; the box stood at 883-1057, too high above it and open below."""
+    x0, y0, x1, y1, a = _card([[0, 782, 1080, 1080]])
+    assert (x0, x1, y1) == (0, 1080, 1080) and 915 <= y0 <= 923
+    assert a.min() > .4                                                    # no open corner at the picture's edge
+    x0, y0, x1, y1, _a = _card([[0, 782, 1080, 1080]], z=1.0)
+    assert 774 <= y0 <= 782 and y1 == 1080                                 # it follows the zoom
+
+
+def test_a_small_repair_keeps_the_normal_card():
+    x0, y0, x1, y1, a = _card([[172, 958, 903, 1050]], z=1.05)
+    assert x0 >= 20 and x1 <= 1060 and y1 <= 1057 and y1 - y0 < 110 and a[0, 0] == 0
