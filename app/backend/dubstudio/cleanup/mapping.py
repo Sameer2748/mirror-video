@@ -8,7 +8,7 @@ from __future__ import annotations
 import bisect
 import math
 import re
-from . import ZOOM_CAP
+from . import ZOOM_ABOVE, ZOOM_CAP, ZOOM_TO
 from .geometry import GeometryError, fps_of, require_geometry
 
 
@@ -279,15 +279,14 @@ def upcoming_cue(cues, t):
 
 
 def required_zoom(box, text_h, frame_h):
-    """Codex: if (y2-y1)<=B: 1 else max(1, H/y2, (H-B)/y1), capped later."""
+    """1 (no zoom) unless the repaired area is taller than ZOOM_ABOVE of the picture. Then the smallest zoom that leaves
+    ZOOM_TO of the height (never less than the text needs): the rest goes out at the bottom. Capped later."""
     if not box:
         return 1.0
-    y1, y2 = float(box[1]), float(box[3])
-    b = float(text_h)
-    h = float(frame_h)
-    if y2 - y1 <= b:
+    y1, y2, h = float(box[1]), float(box[3]), float(frame_h)
+    if y2 - y1 <= max(ZOOM_ABOVE * h, float(text_h)):
         return 1.0
-    return max(1.0, h / max(y2, 1.0), (h - b) / max(y1, 1.0))
+    return max(1.0, h / max(y2, 1.0), (h - max(ZOOM_TO * h, float(text_h))) / max(y1, 1.0))
 
 
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f\uac00-\ud7af]")

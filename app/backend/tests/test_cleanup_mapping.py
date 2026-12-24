@@ -32,12 +32,15 @@ def test_source_time_formula():
     assert abs(source_time_for_output(clip, 3.0) - 12.0) < 1e-9
 
 
-def test_required_zoom_codex_formula():
-    # (y2-y1) <= B → 1
-    assert required_zoom([10, 100, 150, 130], 40, 160) == 1.0
-    # else max(1, H/y2, (H-B)/y1)
-    z = required_zoom([10, 80, 150, 140], 30, 160)
-    assert abs(z - max(1.0, 160 / 140, (160 - 30) / 80)) < 1e-9
+def test_zoom_only_for_a_tall_repair():
+    """Owner, 2026-12-24: one or two source lines (22-30% of the height) are only covered by the box; three or four are zoomed a little."""
+    for y1 in (840, 782, 756):                                     # 22, 28 and 30%
+        assert required_zoom([0, y1, 1080, 1080], 76, 1080) == 1.0
+    z = required_zoom([0, 724, 1080, 1080], 76, 1080)              # three lines: 33%
+    assert 1.05 < z < 1.1 and abs((1080 - 724 * z) / 1080 - .28) < .001
+    assert required_zoom([0, 600, 1080, 1080], 76, 1080) > ZOOM_CAP
+    assert required_zoom([10, 100, 150, 130], 40, 160) == 1.0      # not taller than the text
+    assert required_zoom(None, 76, 1080) == 1.0
 
 
 def test_zoom_cap_is_118():
