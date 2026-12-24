@@ -8,7 +8,7 @@ from __future__ import annotations
 import bisect
 import math
 import re
-from . import ZOOM_ABOVE, ZOOM_CAP, ZOOM_TO
+from . import ZOOM_CAP, ZOOM_LIMIT
 from .geometry import GeometryError, fps_of, require_geometry
 
 
@@ -251,6 +251,7 @@ def build_runs(clips, geo, out_fps):
     return {
         "fps": out_fps,
         "source_fps": fps_of(geo),
+        "zoom_limit": zoom_limit_of(geo),
         "clips": clips,
         "runs": runs,
         "flags": flags,
@@ -278,15 +279,25 @@ def upcoming_cue(cues, t):
     return (len(cues) - 1) if cues else None
 
 
-def required_zoom(box, text_h, frame_h):
-    """1 (no zoom) unless the repaired area is taller than ZOOM_ABOVE of the picture. Then the smallest zoom that leaves
-    ZOOM_TO of the height (never less than the text needs): the rest goes out at the bottom. Capped later."""
+def zoom_limit_of(geo):
+    """The limit this cleaning data asks for, else the one for every show."""
+    try:
+        v = float(geo.get("zoom_limit") or ZOOM_LIMIT)
+    except (TypeError, ValueError):
+        return ZOOM_LIMIT
+    return v if .05 <= v <= 1 else ZOOM_LIMIT
+
+
+def required_zoom(box, text_h, frame_h, limit=ZOOM_LIMIT):
+    """1 (no zoom) unless the repaired area is taller than `limit` of the picture. Then the smallest zoom that leaves that
+    share of the height (never less than the text needs): the rest goes out at the bottom. Capped later."""
     if not box:
         return 1.0
     y1, y2, h = float(box[1]), float(box[3]), float(frame_h)
-    if y2 - y1 <= max(ZOOM_ABOVE * h, float(text_h)):
+    keep = max(limit * h, float(text_h))
+    if y2 - y1 <= keep:
         return 1.0
-    return max(1.0, h / max(y2, 1.0), (h - max(ZOOM_TO * h, float(text_h))) / max(y1, 1.0))
+    return max(1.0, h / max(y2, 1.0), (h - keep) / max(y1, 1.0))
 
 
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f\uac00-\ud7af]")
@@ -387,7 +398,7 @@ def plan_shot_zoom(mapped, cues, layouts, *, zoom_cap=ZOOM_CAP):
                 g["missing_frames"] += 1
                 continue
             bh = layouts[k]["box_h"] if k is not None else 0
-            need = required_zoom(box, bh, h)
+            need = required_zoom(box, bh, h, mapped.get("zoom_limit") or ZOOM_LIMIT)
             g["required_zoom"] = max(g["required_zoom"], need)
             if need > zoom_cap:
                 g["capped_frames"] += 1
