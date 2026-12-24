@@ -2109,6 +2109,16 @@ def get_version(eid: int, v: int):
     return tl
 
 
+def _write_saved_subs(eid, work):
+    """The subtitles saved in the editor as the files the render reads. The database has the newest ones; the file on
+    this box can be gone after a clean-up, or be an older copy that came back from the cloud."""
+    for lang in SUB_LANGS:
+        row = db().one("SELECT cues FROM subtitle_tracks WHERE episode_id=? AND language=?", (eid, lang))
+        if row and row.get("cues"):
+            f = tlm.edited_srt(work, lang)
+            f.parent.mkdir(parents=True, exist_ok=True); f.write_text(tlm.srt_text(row["cues"]), encoding="utf-8")
+
+
 def _kick_render(eid, body, note=None, force=False):
     """Write this timeline as the edit list and run render → final check. Same path the editor's Render uses."""
     e = _get("episodes", eid); work = e["work_dir"]
@@ -2126,6 +2136,7 @@ def _kick_render(eid, body, note=None, force=False):
     tl["base"] = v1["base"]
     v = _new_version(eid, tl, "render", note or "rendered")
     tlm.write_manifest(work, tl, v)
+    _write_saved_subs(eid, work)
     drop_previous_render(work, e.get("output_dir"))
     _clear_timeline_draft(eid, work)
     _, _, _, ctx = _ep_ctx(eid)
@@ -2219,7 +2230,8 @@ def deliverables(eid: int):
     draft = tlm._load(work / "timeline_draft.json")
     rendered = _rendered_version(work)
     clean = next((f for f in files if f["kind"] == "clean" and f["exists"]), None)
-    return {"files": files, "output_dir": ep["output_dir"], "render": _render_row(last) if last else None,
+    subs = db().one("SELECT MAX(updated) AS t FROM subtitle_tracks WHERE episode_id=? AND language='dub'", (eid,)) or {}
+    return {"files": files, "subs_unrendered": deliver.subs_ahead_of_files(subs.get("t"), files), "output_dir": ep["output_dir"], "render": _render_row(last) if last else None,
             "rendered_version": rendered, "latest_version": latest_v,
             "unrendered": deliver.editor_ahead_of_files(latest_v, rendered, draft, clean),
             "final_check_image": (work / "final_check.jpg").exists(),
@@ -2442,7 +2454,12 @@ def revert_subs(eid: int, lang: str):
         raise HTTPException(404, "unknown subtitle track")
     e = _get("episodes", eid)
     db().ex("DELETE FROM subtitle_tracks WHERE episode_id=? AND language=?", (eid, lang))
-    tlm.edited_srt(e["work_dir"], lang).unlink(missing_ok=True)
+    f = tlm.edited_srt(e["work_dir"], lang); f.unlink(missing_ok=True)
+    if storage.configured():                      # its cloud copy would come back with the other work files
+        try:
+            storage.delete(storage.work_key(_get("shows", e["show_id"]), e, f.name))
+        except Exception as ex:
+            print("edited subtitles not removed from the cloud:", ex)
     _, _, _, ctx = _ep_ctx(eid)
     if lang == "en":
         _deliver_en_srt(e["work_dir"], ctx)
@@ -3502,10 +3519,12 @@ def list_uploads(eid: int):
     """What of this episode is in the cloud, and what is on its way up."""
     ep = _get("episodes", eid); show = _get("shows", ep["show_id"])
     if storage.configured():
-        storage.record_existing_cloud_files(db(), show, ep, deliver.deliverables(show, ep, None))
+        files = deliver.deliverables(show, ep, None)
+        storage.record_existing_cloud_files(db(), show, ep, files)
+    made = {f["name"]: f.get("cloud_time") for f in files} if storage.configured() else {}
     return {"configured": storage.configured(), "auto": storage.settings()["auto_upload"],
             "prefix": storage.episode_prefix(show, ep) if storage.configured() else None,
-            "uploads": storage.uploads_of(db(), eid)}
+            "uploads": [dict(u, made=made.get(u["name"])) for u in storage.uploads_of(db(), eid)]}
 
 
 @app.post("/api/episodes/{eid}/uploads")

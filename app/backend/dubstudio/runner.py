@@ -1303,7 +1303,7 @@ class Runner:
             show, ep, _ = self.episode_context(j["episode_id"])
         except Exception:
             return False
-        if not cloud.masters_already_up(show, ep):
+        if not cloud.masters_already_up(show, ep, cloud.render_asked_at(self.db, ep)):
             return False
         res = self.final_check_result(jobs)
         if res.get("passed"):
@@ -2806,7 +2806,9 @@ class Runner:
                 show, ep, _ = self.episode_context(j["episode_id"])
             except Exception:
                 continue
-            if not cloud.masters_already_up(show, ep):
+            prm = dict(j.get("params") or {})
+            since = (prm.get("cloud_watch") or {}).get("since") or cloud.render_asked_at(self.db, ep)
+            if not cloud.masters_already_up(show, ep, since):
                 continue
             text = ""
             path = j.get("log_path")
@@ -2824,7 +2826,6 @@ class Runner:
                 continue
             if st.get("status") != "COMPLETED":
                 continue
-            prm = dict(j.get("params") or {})
             prm.pop("cloud_watch", None)
             self.db.update("jobs", j["id"], params=prm)
             self._set(j, status="done", progress=1, finished=now(),
@@ -3060,6 +3061,8 @@ class Runner:
         mark = meta.get("modified") or ""
         if stamp.is_file() and stamp.read_text(encoding="utf-8") == mark:
             return True
+        if (work / "manifest_groups.json").is_file() and cloud.sync_older_than_render(self.db, show, ep):
+            return True                       # from before this Render press: the edit list here is newer
         dest = Path("/tmp") / f"work_sync_{ep['id']}.tar.gz"
         try:
             storage.download(key, dest)
