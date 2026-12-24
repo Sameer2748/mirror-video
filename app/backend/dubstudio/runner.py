@@ -1651,7 +1651,7 @@ class Runner:
         except Exception:
             return
         for row in stuck:
-            self.db.update("link_imports", row["id"], status="waiting", message="resumed after a restart")
+            self.db.update("link_imports", row["id"], status="waiting", started=None, message="resumed after a restart")
 
     def _tick_link_imports(self):
         """Bring sheet links down on a private slot.
@@ -1676,10 +1676,17 @@ class Runner:
                 self.db.update("link_imports", row["id"], status="failed", finished=now(),
                                message="replaced by a newer sheet row")
         # `started` of a waiting row is "not before": a file at Google's download limit, tried again later.
-        row = next((r for r in waiting if r["id"] == newest.get(r["episode_id"])
-                    and (r.get("started") or 0) <= now()), None)
+        mine = [r for r in waiting if r["id"] == newest.get(r["episode_id"])]
+        fresh = next((r for r in mine if not r.get("started")), None)
+        held = min((r for r in mine if r.get("started") and r["started"] <= now()), key=lambda r: r["started"], default=None)
+        # One row starts per _tick, and a tick takes 30-45 s on a busy site. 80 blocked files (BTR DE motion), each due
+        # again every hour, used up every tick, and the shows behind them got one download an hour. While new rows wait, one blocked file per DRIVE_QUOTA_TURN_S.
+        turn = held and (not fresh or now() - self.__dict__.get("_quota_turn", 0) >= self.DRIVE_QUOTA_TURN_S)
+        row = held if turn else fresh
         if not row:
             return
+        if turn:
+            self._quota_turn = now()
         self.db.update("link_imports", row["id"], status="running", started=now(), message="bringing the files down")
         th = threading.Thread(target=self._run_link_import, args=(row["id"],), daemon=True)
         self._link_import_threads[row["id"]] = th
@@ -1687,6 +1694,7 @@ class Runner:
 
     LINK_IMPORT_MAX_S = 45 * 60
     DRIVE_QUOTA_WAIT_S = 60 * 60
+    DRIVE_QUOTA_TURN_S = 10 * 60
     DRIVE_QUOTA_GIVE_UP_S = 48 * 3600
 
     def _free_stuck_link_import(self):
