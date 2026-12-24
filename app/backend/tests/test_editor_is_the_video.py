@@ -13,7 +13,7 @@ from test_editor import write_manifest
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("dubstitch_tr", ROOT / "pipeline_tools" / "dubstitch.py")
 D = importlib.util.module_from_spec(spec); spec.loader.exec_module(D)
-SEG = lambda a, b, u, v, **k: dict(it_start_ms=a, it_end_ms=b, us_start_ms=u, us_end_ms=v, it_idx=0, **k)
+SEG = lambda a, b, u, v, **k: dict(it_start_ms=a, it_end_ms=b, us_start_ms=u, us_end_ms=v, it_idx=0, stretch_factor=1.0, **k)
 
 
 def test_both_sides_pick_the_same_styles():
@@ -89,7 +89,7 @@ def _ff(*a):
 def test_the_clip_and_its_transition_have_the_same_picture(tmp_path, pan_y, row):
     """A real render: a dark clip, then a zoomed one with a white caption bar at the bottom of the source."""
     src = tmp_path / "s.mp4"; dub = tmp_path / "d.wav"; w = tmp_path / "w"; w.mkdir()
-    _ff("-f", "lavfi", "-i", "color=0x202020:s=320x320:r=25:d=8", "-vf", "drawbox=0:270:320:40:white:fill,drawbox=0:140:320:20:red:fill", "-pix_fmt", "yuv420p", str(src))
+    _ff("-f", "lavfi", "-i", "color=0x202020:s=320x320:r=25:d=8", "-vf", "drawbox=0:270:320:40:white:fill,drawbox=0:140:320:20:red:fill,drawbox=40:20:60:50:white:fill", "-pix_fmt", "yuv420p", str(src))
     _ff("-f", "lavfi", "-i", "sine=300:d=4", str(dub))
     segs = [SEG(0, 2000, 0, 2000), SEG(2000, 4000, 5000, 7000, zoom=1.6, pan_x=0, pan_y=pan_y)]
     segs[0].update(zoom=1.6, pan_x=0, pan_y=pan_y)
@@ -97,6 +97,7 @@ def test_the_clip_and_its_transition_have_the_same_picture(tmp_path, pan_y, row)
     (w / "config.json").write_text(json.dumps({"src_video": str(src), "dub_audio": str(dub), "manifest": "manifest_groups.json"}))
     py = [sys.executable, str(ROOT / "pipeline_tools" / "dubstitch.py")]
     r = subprocess.run([*py, "render", "--work", str(w), "--subs", "keep"], capture_output=True, text=True); assert r.returncode == 0, r.stdout + r.stderr
+    r = subprocess.run([*py, "verify", "--work", str(w)], capture_output=True, text=True); assert r.returncode == 0, r.stdout + r.stderr   # the sync check too
     (w / "p.json").write_text(json.dumps({"default": "none", "cuts": {"2000": "blur_dissolve"}}))
     c = json.loads((w / "config.json").read_text()); c["clean_nofx"] = c["video_out"]; (w / "config.json").write_text(json.dumps(c))
     out = tmp_path / "out.mp4"
@@ -104,7 +105,7 @@ def test_the_clip_and_its_transition_have_the_same_picture(tmp_path, pan_y, row)
     assert r.returncode == 0, r.stdout + r.stderr
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True).stdout
     F = np.frombuffer(raw, np.uint8).reshape(-1, 320, 320).astype(int)
-    white = [(F[k] > 200).sum() for k in (25, 44, 46, 48, 52, 54, 56, 75)]
+    white = [(F[k][160:] > 200).sum() for k in (25, 44, 46, 48, 52, 54, 56, 75)]
     if pan_y == 0:
         assert max(white) == 0                                   # the centre: the caption is out of the picture, also in the mix
     else:

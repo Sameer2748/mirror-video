@@ -2193,7 +2193,7 @@ def cmd_verify(a):
     print(f"final video {vd / 1000:.3f}s vs dub audio {ad / 1000:.3f}s (diff {abs(vd - ad)}ms)")
     ok_dur = abs(vd - ad) <= 2 * 1000 / FPS + 50
     def grab(path, t, seg=None):
-        hf = hide_frame(seg, hide_z, 64, 64) if seg is not None else None
+        hf = clip_frame(seg, hide_z, 64, 64) if seg is not None else None        # framed as render frames it
         if hf:
             vf = hf + ",format=gray"
         else:
