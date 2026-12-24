@@ -2024,6 +2024,15 @@ def smooth_timeline(eid: int, body: dict = Body(...)):
     return {"clips": smooth.spans(db(), show, ep, tlm.to_manifest(tl, work, 0))}
 
 
+@app.post("/api/episodes/{eid}/timeline/transitions")
+def timeline_transitions(eid: int, body: dict = Body(...)):
+    """The transition Render puts on every cut of this timeline, so the editor plays the same one. Only reads."""
+    ep = _get("episodes", eid); show = _get("shows", ep["show_id"]); work = ep["work_dir"]
+    tl = {"clips": body["clips"], "v2": body.get("v2") or [], "tracks": body.get("tracks") or {}, "total_ms": body["total_ms"]}
+    tlm.fit_episode(tl, _src_duration_ms(eid), {x["id"]: x["duration_ms"] for x in imports.items(work)})
+    return {"cuts": tlm.resolve_transitions(tl, work, "auto" if show["profile"].get("transitions") else "none")}
+
+
 @app.put("/api/episodes/{eid}/timeline")
 def save_timeline(eid: int, body: dict = Body(...)):
     """draft=true: autosave (one file, overwritten). Otherwise a new numbered version."""
@@ -3521,10 +3530,11 @@ def list_uploads(eid: int):
     if storage.configured():
         files = deliver.deliverables(show, ep, None)
         storage.record_existing_cloud_files(db(), show, ep, files)
-    made = {f["name"]: f.get("cloud_time") for f in files} if storage.configured() else {}
+    made = {f["name"]: f for f in files if f.get("cloud_time")} if storage.configured() else {}
     return {"configured": storage.configured(), "auto": storage.settings()["auto_upload"],
             "prefix": storage.episode_prefix(show, ep) if storage.configured() else None,
-            "uploads": [dict(u, made=made.get(u["name"])) for u in storage.uploads_of(db(), eid)]}
+            "uploads": [dict(u, **({"made": f["cloud_time"], "size": f.get("cloud_size") or u["size"]} if (f := made.get(u["name"])) else {}))
+                        for u in storage.uploads_of(db(), eid)]}
 
 
 @app.post("/api/episodes/{eid}/uploads")

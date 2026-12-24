@@ -1907,6 +1907,7 @@ def seg_sig(s, nf, crop_h, W, H, FPS, hide_z=None):
     if s.get("zoom"): sig += f"|z{s['zoom']}"          # reused footage shown zoomed in (slow-clip B-roll)
     if s.get("pan_x") is not None: sig += f"|px{s['pan_x']}"
     if s.get("pan_y") is not None: sig += f"|py{s['pan_y']}"
+    if s.get("zoom") and (s.get("pan_x") is not None or s.get("pan_y") is not None): sig += "|own"   # clip_frame: framed as in the editor
     try:
         hz = float(hide_z or 0)
     except (TypeError, ValueError):
@@ -2049,7 +2050,7 @@ def cmd_render(a):
         return raw
 
     def _cut_piece(seg, src, t0, t1, nfi, k, hz, dest):
-        hf = hide_frame(seg, hz, W, H)
+        hf = clip_frame(seg, hz, W, H)
         if hf:
             frame = hf
         else:
@@ -2836,12 +2837,31 @@ def transition_frame(style, a, b, x, w, p):
         raise SystemExit(f"unknown transition {style}")
     return np.clip(out, 0, 255).astype(np.uint8)
 
+def clip_frame(seg, hz, W, H):
+    """How a clip is framed, in the cut and in its transitions alike. None = the plain picture.
+
+    Hiding burned-in captions anchors the zoom at the top and ignores the pan. A clip the editor zoomed himself is
+    framed as his monitor showed it: BOD DE US 15 was zoomed on a face and the video got the top of the head."""
+    try:
+        hides = float(hz or 1) > 1.001
+    except (TypeError, ValueError):
+        hides = False
+    seg = seg or {}
+    if not hides and (seg.get("pan_x") is not None or seg.get("pan_y") is not None):
+        cf = crop_filter(seg)
+        return f"{cf},scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2" if cf else None
+    return hide_frame(seg, hz, W, H)
+
+
 def _switch_side(s, u_cut):
     """One side of a clip switch: only this take's source (or imported file), never the unused gap next to it."""
     u0 = s["us_start_ms"] / 1000
     u1 = s["us_end_ms"] / 1000
     sp = (s["us_end_ms"] - s["us_start_ms"]) / max(s["it_end_ms"] - s["it_start_ms"], 1)
-    return {"u0": u0, "u1": u1, "u": u_cut, "sp": sp, "video": s.get("video")}
+    side = {"u0": u0, "u1": u1, "u": u_cut, "sp": sp, "video": s.get("video")}
+    if s.get("zoom"):                              # the clip's own framing: without it a zoomed clip jumped back to the
+        side["frame"] = {k: s.get(k) for k in ("zoom", "pan_x", "pan_y")}      # full picture (and its captions) in the mix
+    return side
 
 
 def transition_source_window(side, hb, ha, pad=0.08):
@@ -2861,11 +2881,12 @@ def transition_source_window(side, hb, ha, pad=0.08):
     return t0, t1
 
 
-def clip_switches(cfg, segs, min_jump, work=None, fps=0):
+def clip_switches(cfg, segs, min_jump, work=None, fps=0, wanted=None):
     """Clip switches of the clean master: our stitching only, not the source's own cuts.
 
     Each side keeps its own source span so a dissolve cannot pull the unused shot between two takes
-    (that flash is not on the editor timeline)."""
+    (that flash is not on the editor timeline). `wanted(dub ms)`: the editor put a transition on this cut himself, so it
+    is a switch even where the footage continues."""
     op = cfg.get("opening_s", 0) or 0
     segs = sorted((s for s in segs if not s.get("black")), key=lambda s: s["it_start_ms"]); out = []
     o0 = cfg.get("opening_src_s") or 0
@@ -2882,7 +2903,7 @@ def clip_switches(cfg, segs, min_jump, work=None, fps=0):
                       src_window=[seg["us_start_ms"] / 1000, seg["us_end_ms"] / 1000])
         return sd
     for x, y in zip(segs, segs[1:]):
-        if abs(y["us_start_ms"] - x["us_end_ms"]) > min_jump:
+        if abs(y["us_start_ms"] - x["us_end_ms"]) > min_jump or (wanted and wanted(x["it_end_ms"])):
             out.append({"t": op + x["it_end_ms"] / 1000, "out": side(x, True), "inn": side(y, False)})
     es = cfg.get("ending_src_s")
     end_s = cfg.get("ending_s", 0) or 0
@@ -2910,8 +2931,21 @@ def short_sound(path, slack=5.0):
     return f"sound {au:.1f} s of {v:.1f} s"
 
 
+def pick_transitions(choices, styles, seed):
+    """The style of every switch, in order. "auto" = the random rotation, never the same style twice in a row; "none" ->
+    None (a hard cut). dubstudio/timeline.py has the same function: the editor shows what comes out here."""
+    import random
+    rnd = random.Random(seed); out, prev = [], None
+    for ch in choices:
+        if ch == "none":
+            out.append(None); continue
+        prev = rnd.choice([s for s in styles if s != prev] or styles) if ch == "auto" else ch
+        out.append(prev)
+    return out
+
+
 def cmd_transitions(a):
-    import numpy as np, random
+    import numpy as np
     cfg = load(a.work, "config.json")
     src = a.input or cfg.get("clean_nofx") or cfg.get("clean_final")
     if not src or not os.path.exists(src): raise SystemExit("no clean master -- run `bookends` first")
@@ -2933,7 +2967,6 @@ def cmd_transitions(a):
     if hide_z:
         print("transitions: source subs zoom follows each mix window; mix only the two timeline clips")
     segs = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]["segments"]
-    sw = clip_switches(cfg, segs, a.min_jump, a.work, round(FPS))
     styles = [s.strip() for s in a.styles.split(",") if s.strip()]
     for s in styles:
         if s not in TRANSITION_HALF: raise SystemExit(f"unknown transition {s!r}; choose from {sorted(TRANSITION_HALF)}")
@@ -2941,6 +2974,8 @@ def cmd_transitions(a):
     # "auto" = the random rotation below (what happens without a plan), "none" = a hard cut at that switch
     pl = json.load(open(a.plan)) if a.plan else None
     op_ = cfg.get("opening_s", 0) or 0
+    own = [float(k) for k, v in ((pl or {}).get("cuts") or {}).items() if v in TRANSITION_HALF]
+    sw = clip_switches(cfg, segs, a.min_jump, a.work, round(FPS), lambda ms: any(abs(k - ms) <= 60 for k in own))
     def chosen(c):
         if not pl: return "auto"
         ms = (c - op_) * 1000; cuts = pl.get("cuts") or {}
@@ -2948,12 +2983,10 @@ def cmd_transitions(a):
         return cuts[k] if k is not None and abs(float(k) - ms) <= 60 else pl.get("default", "auto")
     for s_ in ([v for v in ((pl or {}).get("cuts") or {}).values()] + [(pl or {}).get("default", "auto")]):
         if s_ not in TRANSITION_HALF and s_ not in ("auto", "none"): raise SystemExit(f"unknown transition {s_!r} in --plan")
-    rnd = random.Random(a.seed); plan, prev = [], None
-    for k, swi in enumerate(sw):                    # random order, never the same style twice in a row
+    plan = []
+    for k, (swi, st) in enumerate(zip(sw, pick_transitions([chosen(q["t"]) for q in sw], styles, a.seed))):
         c = swi["t"]
-        ch = chosen(c)
-        if ch == "none": continue
-        st = rnd.choice([s for s in styles if s != prev] or styles) if ch == "auto" else ch; prev = st
+        if st is None: continue
         hh = TRANSITION_HALF[st] * a.length
         pg = c - (sw[k - 1]["t"] if k else 0); ng = (sw[k + 1]["t"] if k + 1 < len(sw) else 1e9) - c
         plan.append(dict(t=c, style=st, hb=min(hh, 0.45 * pg), ha=min(hh, 0.45 * ng),
@@ -2969,12 +3002,12 @@ def cmd_transitions(a):
             raise RuntimeError(f"ffprobe has no frame rate for {path!r} (got {raw!r})")
         return int(rate[0]) / int(rate[1]) if len(rate) == 2 and rate[1] else float(rate[0])
     pad_vf = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
-    def grab(path, t0, t1, zoom, window=None):
+    def grab(path, t0, t1, zoom, window=None, frame=None):
         """Frames of this take only, already the same size (and zoom) as the cut."""
         t0 = max(float(t0), 0.0)
         t1 = max(float(t1), t0 + 1 / max(FPS, 1))
         z = zoom_for_range(measured, *(window or (t0, t1))) if (zoom and measured) else (hide_z if zoom else 1.0)
-        hf = hide_frame({}, z, W, H) if zoom else None
+        hf = clip_frame(frame, z, W, H) if zoom else None
         vf = hf if hf else pad_vf
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", "-i", path, "-vf", vf,
                               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
@@ -2992,7 +3025,7 @@ def cmd_transitions(a):
     d = os.path.join(a.work, "trans_" + re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(out))[0])); os.makedirs(d, exist_ok=True)
     st_ = os.stat(src)
     sig0 = hashlib.md5(json.dumps([plan, a.length, st_.st_size, int(st_.st_mtime), FPS, n,
-                                   hide_z, "clip-window-zoom"]).encode()).hexdigest()
+                                   hide_z, "clip-window-zoom", "clip-frame"]).encode()).hexdigest()
     cf = round(a.chunk * FPS); chunks = [(k * cf, min((k + 1) * cf, n)) for k in range(math.ceil(n / cf))]
     t_stop = time.time() + a.max_seconds
     def job(k):
@@ -3011,8 +3044,8 @@ def cmd_transitions(a):
                 a0, a1 = transition_source_window(oa, q["hb"], q["ha"])
                 b0, b1 = transition_source_window(ob, q["hb"], q["ha"])
                 cache[id(q)] = (
-                    grab(oa.get("video") or src_video, a0, a1, zoom=True, window=oa.get("src_window")),
-                    grab(ob.get("video") or src_video, b0, b1, zoom=True, window=ob.get("src_window")),
+                    grab(oa.get("video") or src_video, a0, a1, zoom=True, window=oa.get("src_window"), frame=oa.get("frame")),
+                    grab(ob.get("video") or src_video, b0, b1, zoom=True, window=ob.get("src_window"), frame=ob.get("frame")),
                 )
             return cache[id(q)]
         need = f1 - f0

@@ -23,6 +23,22 @@ def story_scene(ms):
     return (places.get(str(best["idx"])) or {}).get("scene") if best else None
 
 
+def save(cuts):
+    """The plan, with what the editor saw on his cuts on top (dubstudio/timeline.py writes it at Render). Only for the edit
+    list it was made for. It has to happen here: this script runs on the rented machine, the website's step does not."""
+    try:
+        e = json.load(open(f"{W}/transitions_editor.json"))
+    except (OSError, ValueError):
+        e = {}
+    ver = (json.load(open(f"{W}/manifest_groups.json")).get("dub_studio") or {}).get("version")
+    own = e.get("cuts") or {} if e.get("version") is None or e.get("version") == ver else {}
+    if own:
+        cuts = {k: v for k, v in cuts.items() if not any(abs(float(k) - float(o)) <= 60 for o in own)}
+        cuts.update(own)
+        print(f"{len(own)} cuts as the editor showed them")
+    json.dump({"default": "none", "cuts": cuts}, open(f"{W}/transitions_plan.json", "w"), indent=1)
+
+
 def scene_at(t):
     return next((r["scene"] for r in SH if r["start"] <= t < r["end"]), None)
 
@@ -32,7 +48,7 @@ if "--scenes-only" not in sys.argv:
     for a, b in zip(M, M[1:]):
         if abs(b["us_start_ms"] - a["us_end_ms"]) <= 50: continue          # the footage continues: not a switch
         cuts[str(round(b["it_start_ms"]))] = "auto"
-    json.dump({"default": "none", "cuts": cuts}, open(f"{W}/transitions_plan.json", "w"), indent=1)
+    save(cuts)
     print(f"{len(cuts)} clip switches, a transition on every one")
     sys.exit(0)
 cuts, n_scene = {}, 0
@@ -46,6 +62,6 @@ for a, b in zip(M, M[1:]):
         sa = scene_at((a["us_start_ms"] + a["us_end_ms"]) / 2000); sb = scene_at((b["us_start_ms"] + b["us_end_ms"]) / 2000)
     cuts[str(round(b["it_start_ms"]))] = "auto" if sa != sb else "none"
     n_scene += sa != sb
-json.dump({"default": "none", "cuts": cuts}, open(f"{W}/transitions_plan.json", "w"), indent=1)
+save(cuts)
 print(f"{len(cuts)} clip switches: {n_scene} scene changes get a transition, {len(cuts) - n_scene} straight cuts"
       + (" (story scenes from line_places.json)" if places else " (library scenes of the footage)"))

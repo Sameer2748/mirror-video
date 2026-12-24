@@ -3834,6 +3834,7 @@ def prefer_staged(cmd):
         "translate_visit.py": "/work/_app/dubstudio/pipeline/translate_visit.py",
         "sharpness_tool.py": "/work/_app/dubstudio/sharpness_tool.py",
         "qc_final.py": "/work/_app/dubstudio/pipeline/qc_final.py",
+        "scene_transitions.py": "/work/_app/dubstudio/pipeline/scene_transitions.py",
     }
     out = []
     for a in cmd or []:

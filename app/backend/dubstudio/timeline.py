@@ -522,55 +522,80 @@ def ok_times(tl):
 TPLAN_EDITOR = "transitions_editor.json"
 
 
-def apply_editor_transitions(work):
-    """After scene_transitions.py wrote W/transitions_plan.json: the transitions the editor picked on cuts win.
-    -> how many picks were applied (0 = the plan is exactly the pipeline's)."""
-    w = Path(work); e = _load(w / TPLAN_EDITOR) or {}; picks = e.get("cuts") or {}
-    if not picks:
-        return 0
-    plan = _load(w / TPLAN) or {"default": "none", "cuts": {}}
-    plan.setdefault("cuts", {}).update(picks)
-    (w / TPLAN).write_text(json.dumps(plan, indent=1))
-    return len(picks)
+AUTO_STYLES = ("fade_black", "fade_white", "light_leak", "blur_dissolve", "zoom_blur")     # steps.py: --styles, --seed
+AUTO_SEED = 24
 
 
-def _editor_transition_picks(tl):
-    """Styles the editor set on clips. Any clip after the start of the episode can have one — not only source jumps —
-    so a pick in the inspector is kept even when the footage continues from the clip before."""
-    out = {}
-    for c in all_clips(tl):
-        tin = c.get("tin")
-        if not tin or (tin not in TRANSITIONS and tin not in ("auto", "none")):
-            continue
-        if float(c.get("t0") or 0) <= 1:
-            continue
-        out[str(round(c["t0"]))] = tin
+def pick_transitions(choices, styles=AUTO_STYLES, seed=AUTO_SEED):
+    """The same function as pipeline_tools/dubstitch.pick_transitions (that file travels to the machine alone)."""
+    import random
+    rnd = random.Random(seed); out, prev = [], None
+    for ch in choices:
+        if ch == "none":
+            out.append(None); continue
+        prev = rnd.choice([s for s in styles if s != prev] or list(styles)) if ch == "auto" else ch
+        out.append(prev)
     return out
 
 
+def resolve_transitions(tl, work, default, min_jump=50):
+    """The transition every cut of this timeline gets in the video: [{id, t, style or None, hb, ha, picked}], times in ms.
+    The editor plays these, and Render gets them written out, so both are the same."""
+    flat = [c for c in flatten(tl) if not c.get("gap") and not c.get("black")]
+    segs = [s for s in to_manifest(tl, work, 0)["segments"] if not s.get("black")]
+    tin = {c["id"]: (c.get("tin"), c["t0"]) for c in all_clips(tl)}
+    skip = [] if is_scene_edit(work) or default == "none" else (_load(Path(work) / "fastfix_cuts.json") or {}).get("new_cuts_ms", [])
+    sw = []
+    for k in range(1, min(len(segs), len(flat))):
+        x, y = segs[k - 1], segs[k]; cid = flat[k].get("id"); pick, t0 = tin.get(cid, (None, 0))
+        if pick not in TRANSITIONS and pick not in ("auto", "none") or abs(t0 - y["it_start_ms"]) > 1:
+            pick = None
+        if y["it_start_ms"] - x["it_end_ms"] > 60:
+            continue                                                    # black between them
+        if abs(y["us_start_ms"] - x["us_end_ms"]) <= min_jump and pick not in TRANSITIONS:
+            continue                                                    # the footage continues
+        # jump cuts made by the fast-clip trim never get a transition by themselves
+        auto = "none" if any(abs(y["it_start_ms"] - ms) <= 60 for ms in skip) else default
+        sw.append(dict(id=cid, t=round(y["it_start_ms"]), picked=pick is not None, choice=pick or auto))
+    styles = pick_transitions([q["choice"] for q in sw])
+    for k, (q, st) in enumerate(zip(sw, styles)):
+        half = TRANSITIONS[st][1] * 1000 if st else 0
+        before = q["t"] - (sw[k - 1]["t"] if k else 0); after = (sw[k + 1]["t"] if k + 1 < len(sw) else 1e12) - q["t"]
+        q.update(style=st, hb=round(min(half, .45 * before)), ha=round(min(half, .45 * after)))
+        q.pop("choice")
+    return sw
+
+
+def apply_editor_transitions(work):
+    """After scene_transitions.py wrote W/transitions_plan.json: what the editor saw on his cuts wins (the script does the
+    same on a rented machine). -> how many of them he picked himself (0 = the plan is exactly the pipeline's)."""
+    w = Path(work); e = _load(w / TPLAN_EDITOR) or {}; own = e.get("cuts") or {}
+    ver = ((_load(w / "manifest_groups.json") or {}).get("dub_studio") or {}).get("version")
+    if not own or (e.get("version") is not None and e["version"] != ver):
+        return 0
+    plan = _load(w / TPLAN) or {"default": "none", "cuts": {}}
+    cuts = {k: v for k, v in (plan.get("cuts") or {}).items() if not any(abs(float(k) - float(o)) <= 60 for o in own)}
+    plan["cuts"] = {**cuts, **own}
+    (w / TPLAN).write_text(json.dumps(plan, indent=1))
+    return e.get("picked", len(own))
+
+
 def write_transition_plan(work, tl, default):
-    """The editor's choices for the pipeline's `transitions --plan`: {"default", "cuts": {dub ms of the cut: style}}.
-    No choices on a show without transitions = no file (and no transitions step)."""
+    """What the editor showed on every cut, for the pipeline's `transitions --plan`: {"default", "cuts": {dub ms: style}}.
+    Nothing to put anywhere = no file (and no transitions step)."""
     f = Path(work) / TPLAN
-    chosen = _editor_transition_picks(tl)
+    sw = resolve_transitions(tl, work, default)
+    cuts_ = {str(q["t"]): q["style"] or "none" for q in sw}
     if is_scene_edit(work):
-        # a scene-edited episode: the `trans_plan` step makes the plan (scene_transitions.py, as run_episode.sh) and then
-        # puts the editor's OWN picks on top -- they are kept here for it
-        (Path(work) / TPLAN_EDITOR).write_text(json.dumps({"cuts": chosen}, indent=1))
+        # a scene-edited episode: the `trans_plan` step makes the plan (scene_transitions.py) and puts these on top
+        ver = ((_load(Path(work) / "manifest_groups.json") or {}).get("dub_studio") or {}).get("version")
+        (Path(work) / TPLAN_EDITOR).write_text(json.dumps({"cuts": cuts_, "picked": sum(q["picked"] for q in sw), "version": ver}, indent=1))
         return None
-    if default != "none":                               # jump cuts made by the fast-clip trim never get a transition
-        fc = Path(work) / "fastfix_cuts.json"
-        if fc.exists():
-            try:
-                for ms in json.loads(fc.read_text()).get("new_cuts_ms", []):
-                    near = [c for c in ok_times(tl) if abs(c - ms) <= 60]
-                    for c in near:
-                        chosen.setdefault(str(round(c)), "none")
-            except Exception:
-                pass
-    if not chosen or (default == "none" and all(v == "none" for v in chosen.values())):
+    if not cuts_ or (default == "none" and all(v == "none" for v in cuts_.values())):
         f.unlink(missing_ok=True); return None
-    f.write_text(json.dumps({"default": default, "cuts": chosen}, indent=1)); return f
+    if default == "none":                                                 # a hard cut is what the others get anyway
+        cuts_ = {str(q["t"]): q["style"] or "none" for q in sw if q["style"] or q["picked"]}
+    f.write_text(json.dumps({"default": default, "cuts": cuts_}, indent=1)); return f
 
 
 def transition_use(bodies, configs):
