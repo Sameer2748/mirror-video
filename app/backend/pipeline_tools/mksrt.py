@@ -388,7 +388,7 @@ def main():
         from pathlib import Path
         write_cards(make_subs(words, a.row_words, a.row_seconds), base + "_raw.srt", hold=0.5)     # as heard, for reference
         # clean ONE WORD PER BLOCK, so every cleaned word keeps its own time and can be regrouped freely afterwards
-        tmp = Path(a.work) / "srtclean"; tmp.mkdir(parents=True, exist_ok=True); per_word = tmp / "heard_words.srt"
+        tmp = Path(a.work) / "srtclean" / Path(base).name; tmp.mkdir(parents=True, exist_ok=True); per_word = tmp / "heard_words.srt"
         write_cards([[w] for w in words], str(per_word))
         res = P.clean_episode(0, a.script, str(per_word), tmp, tmp, sensitivity=a.sensitivity)
         rep = json.load(open(res["report_path"])); os.replace(res["report_path"], base + "_report.json")

@@ -91,8 +91,10 @@ def plan(show, episode, assets):
         return str(base).replace(".srt", "_sentences.srt"), str(base), f"mksrt_{side}"
     dub_match, dub_sub, need_d = step0b("dub", assets["dub_audio"], dl, D, assets.get("dub_script"),
                                         assets.get("dub_srt"), "target name", dur_dub)
-    src_match, _src_sub, need_s = step0b("src", assets["src_video"], sl, sl.upper(), assets.get("src_script"),
+    src_match, _src_sub, need_s = step0b("src", assets["src_video"], sl, presets.src_tag(prof), assets.get("src_script"),
                                          assets.get("src_srt"), "source name", dur_src)
+    if Path(dub_sub).name.lower() == Path(_src_sub).name.lower():
+        raise RuntimeError(f"the dub and the source would both write {Path(dub_sub).name}: give the show another dub label")
     dynamic = {**{"style": prof.get("sub_style", "box")}, **((prof.get("sub_styles") or {}).get("dub") or {})}["style"] == "dynamic"
     dyn_srt = str(W / f"{Path(dub_sub).stem}_dynamic.srt")
     if dynamic:   # HIH: read the US captions while the rest runs (OCR, CPU)
@@ -138,7 +140,7 @@ def plan(show, episode, assets):
     if cloud.stretch("cut"):
         sheet_needs.append("lip_merge")
     add("sheet", [py, T("dubstitch.py"), "sheet", "--work", str(W), "--out", ctx["name_mapping"], "--labels",
-                  prof["labels"]], sheet_needs, label="Mapping sheet + integrity check")
+                  ",".join(presets.shown_labels(prof))], sheet_needs, label="Mapping sheet + integrity check")
     add("manifest", [py, T("dubstitch.py"), "manifest", "--work", str(W)], ["sheet"], label="Edit list")
     g_needs = ["manifest"]
     if True:                                           # the lip scan runs for every show (owner, 2026-10-16)

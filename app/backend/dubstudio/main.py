@@ -1981,7 +1981,7 @@ def get_timeline(eid: int, pipeline: bool = False):
         "versions": [v for v in _versions(eid) if v["base"] == tl["base"]],
         "src_sentences": c["src_sentences"], "dub_starts": c["dub_starts"], "lip_rows": sorted(c["lip_rows"]),
         **_subs(eid, ctx), "markers": _markers(eid), "proxy": _proxy_view(show, ep),
-        "labels": (show["profile"].get("labels") or "DUB,SRC").split(","),
+        "labels": presets.shown_labels(show["profile"], "DUB,SRC"),
         "sub_style": show["profile"].get("sub_style", "box"), "sub_styles": show["profile"].get("sub_styles") or {},
         "hide_source_subs": bool(show["profile"].get("hide_source_subs")), "smooth_slow": smooth.on(show),
         "opening": None if envfile.skip_bookends() else tlm.opening_info(work, tl),
@@ -2348,7 +2348,7 @@ def _dub_label_tries(prof):
     src = parts[1] if len(parts) > 1 else ""
     out = []
     for lab in (d,) + _DUB_LABEL_FALLBACKS:
-        if lab and lab != src and lab not in out:
+        if lab and (lab != src or lab == d) and lab not in out:
             out.append(lab)
     return out
 
@@ -3009,7 +3009,7 @@ def bin_items(eid: int):
     def work_key(path):
         return storage.work_key(show, ep, Path(path).name) if path and storage.configured() else None
 
-    S = (show["profile"].get("labels") or "IT,US").split(",")
+    S = presets.shown_labels(show["profile"])
     for kind, label in (("src_video", f"Source video ({S[1]})"), ("dub_audio", f"Dub audio ({S[0]})")):
         path = assets.get(kind)
         a = db().one("SELECT * FROM assets WHERE episode_id=? AND kind=? AND role='input'", (eid, kind))
