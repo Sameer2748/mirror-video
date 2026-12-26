@@ -63,6 +63,7 @@ def export(source, cleaned, final_mask, masks_json, out, *, source_id, cleaned_i
            "width": src["width"], "height": src["height"], "fps_num": rate.numerator, "fps_den": rate.denominator,
            "frame_count": n, "box_format": "xyxy, top-left origin, x1/y1 exclusive",
            "provenance": "final composited support written by minimax_clean.py; a mask does not prove the clean is correct",
+           "margin_px": max(6, round(min(src["width"], src["height"]) * .01)),      # subtitle_mask.py's pad around the subtitle
            "source_sha256": sha256(source), "cleaned_sha256": sha256(cleaned), "mask_sha256": sha256(final_mask),
            "frames": rows}
     tmp = out + ".partial"

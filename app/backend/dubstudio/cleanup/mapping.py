@@ -9,7 +9,7 @@ import bisect
 import math
 import re
 from . import ZOOM_CAP, ZOOM_LIMIT
-from .geometry import GeometryError, fps_of, require_geometry
+from .geometry import GeometryError, fps_of, require_geometry, margin_of
 
 
 class MappingError(GeometryError):
@@ -252,6 +252,7 @@ def build_runs(clips, geo, out_fps):
         "fps": out_fps,
         "source_fps": fps_of(geo),
         "zoom_limit": zoom_limit_of(geo),
+        "margin": margin_of(geo),
         "clips": clips,
         "runs": runs,
         "flags": flags,
@@ -351,6 +352,9 @@ def measure_text_height(text, *, frame_w, font_path, max_size=40, min_size=22, p
     }
 
 
+HELD_S = .3            # what the cleaning data shows for a shorter time is a slip of the mask, not the subtitle
+
+
 def plan_shot_zoom(mapped, cues, layouts, *, zoom_cap=ZOOM_CAP):
     """One zoom per continuous source shot (Codex groups + merge same shot)."""
     runs = mapped["runs"]
@@ -376,6 +380,7 @@ def plan_shot_zoom(mapped, cues, layouts, *, zoom_cap=ZOOM_CAP):
                 "no_cue_frames": 0,
                 "capped_frames": 0,
                 "gap_with_cleanup": 0,
+                "needs": {},
             })
         g = groups[-1]
         g["end_frame"] = r["end_frame"]
@@ -400,6 +405,7 @@ def plan_shot_zoom(mapped, cues, layouts, *, zoom_cap=ZOOM_CAP):
             bh = layouts[k]["box_h"] if k is not None else 0
             need = required_zoom(box, bh, h, mapped.get("zoom_limit") or ZOOM_LIMIT)
             g["required_zoom"] = max(g["required_zoom"], need)
+            g["needs"][need] = g["needs"].get(need, 0) + 1
             if need > zoom_cap:
                 g["capped_frames"] += 1
     # merge adjacent editorial fragments of the same source shot
@@ -411,12 +417,18 @@ def plan_shot_zoom(mapped, cues, layouts, *, zoom_cap=ZOOM_CAP):
             g["required_zoom"] = max(g["required_zoom"], old["required_zoom"])
             for k in ("active_frames", "missing_frames", "no_cue_frames", "capped_frames", "gap_with_cleanup"):
                 g[k] += old[k]
+            for need, n in old["needs"].items():
+                g["needs"][need] = g["needs"].get(need, 0) + n
         else:
             g = dict(old)
             g["id"] = len(merged)
             merged.append(g)
         remap[old["id"]] = g["id"]
     for g in merged:
+        needs = g.pop("needs")
+        if mapped.get("margin") and needs:            # our own cleaning: a mask that was bigger for a frame or two zooms nothing
+            hold = min(HELD_S * fps, sum(needs.values()) / 3)
+            g["required_zoom"] = next((v for v in sorted(needs, reverse=True) if sum(n for q, n in needs.items() if q >= v) >= hold), 1.0)
         g["zoom"] = min(zoom_cap, g["required_zoom"])
     for r in runs:
         r["shot"] = remap.get(r.get("group_id"), r.get("group_id"))
