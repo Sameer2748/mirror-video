@@ -76,6 +76,13 @@ export default function CleanupShow() {
     catch (e: any) { setErr(e.message); } finally { setBusy(""); }
   }
 
+  async function removeEpisode(e: Episode) {
+    if (!confirm(`Remove EP ${e.number} from this show?\n\nYou can add it again with a new sheet.`)) return;
+    setBusy(`remove-${e.id}`); setErr(null);
+    try { await api.del(`/api/cleanup/episodes/${e.id}`); load(); }
+    catch (x: any) { setErr(x.message); } finally { setBusy(""); }
+  }
+
   async function uploadSheet(file: File) {
     if (!bid) return;
     setBusy("sheet"); setErr(null); setNote(null);
@@ -177,6 +184,9 @@ export default function CleanupShow() {
               <td className="right" onClick={(ev) => ev.stopPropagation()}>
                 <Link className="button small" to={`/cleanup/episodes/${e.id}`}>Open</Link>
                 {e.state === "FAILED" && <button className="small" disabled={!!busy} onClick={() => retry(e.id)}>Retry</button>}
+                {["FAILED", "CANCELLED"].includes(e.state) && (
+                  <button className="small ghost danger" disabled={!!busy} onClick={() => removeEpisode(e)}>Remove</button>
+                )}
                 {["QUEUED", "ASSIGNED", "RUNNING", "NEEDS_REVIEW", "REVIEW"].includes(e.state) && (
                   <button className="small ghost" disabled={!!busy} onClick={() => cancel(e.id)}>Cancel</button>
                 )}
