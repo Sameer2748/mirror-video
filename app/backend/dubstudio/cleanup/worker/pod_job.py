@@ -24,6 +24,8 @@ import time
 import traceback
 import urllib.request
 
+from source_clock import fix_clock
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MASKENV = "/workspace/maskenv"
 MASK_PY = f"{MASKENV}/bin/python"
@@ -161,6 +163,9 @@ def main():
             run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, *start, "-t", str(job["max_seconds"]),
                  "-c:v", "libx264", "-preset", "fast", "-crf", "12", "-c:a", "copy", trimmed], "download")
             os.replace(trimmed, src)
+        lead = fix_clock(src)
+        if lead:
+            print(f"source clock: took {lead} ticks of extra lead off (DaVinci Resolve export)", flush=True)
         finish_stage("download")
 
         masks_dir = os.path.join(HERE, "masks")

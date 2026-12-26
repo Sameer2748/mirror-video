@@ -18,7 +18,7 @@ from .. import storage
 from . import gpu_pod
 
 WORKER = Path(__file__).resolve().parent / "worker"
-FILES = ("pod_job.py", "subtitle_mask.py", "minimax_clean.py", "residual_screen.py", "geometry_export.py")
+FILES = ("pod_job.py", "source_clock.py", "subtitle_mask.py", "minimax_clean.py", "residual_screen.py", "geometry_export.py")
 OUTPUTS = ("status.json", "masks.json", "review.jpg", "mask.mkv", "cleaned.mp4", "final_mask.mkv",
            "residual.json", "residual.jpg", "geometry.json")
 REMOTE_ROOT = "/workspace/cleanup_v2/jobs"

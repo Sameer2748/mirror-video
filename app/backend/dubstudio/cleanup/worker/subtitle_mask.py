@@ -823,6 +823,31 @@ def probe(video):
             "nb_frames": int(st.get("nb_frames") or 0), "duration": float(info["format"].get("duration") or 0)}
 
 
+def jumps_exact(video, spots=(60, 200, 450)):
+    """Does a jump land on the frame it asked for? Every worker starts with one: when it does not, all masks are wrong."""
+    def thumb(fr):
+        return cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (64, 64)).astype(np.float32)
+    cap, want = cv2.VideoCapture(video), {}
+    for i in range(max(spots) + 1):
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if i in spots:
+            want[i] = thumb(fr)
+    cap.release()
+    for i, t in want.items():
+        cap = cv2.VideoCapture(video)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        ok, fr = cap.read()
+        cap.release()
+        if not ok or float(np.abs(thumb(fr) - t).mean()) > 1.0:
+            return False
+    return True
+
+
+MAX_UNREAD = 0.01         # more unreadable frames than this is a broken read, not a question for a person
+
+
 def build(video, out_dir, *, workers=None, frames=None, log=print):
     os.makedirs(out_dir, exist_ok=True)
     pr = probe(video)
@@ -831,6 +856,8 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     n = frames or pr["nb_frames"]
     if n < 1:
         raise SystemExit("source has no frames")
+    if not jumps_exact(video):
+        raise SystemExit("the frame clock of this video is broken: jumping to a frame gives another one. Export it again")
     workers = max(1, int(workers or max(1, (os.cpu_count() or 2) // 2)))
     step = math.ceil(n / workers)
     jobs = [(video, a, min(n, a + step)) for a in range(0, n, step)]
@@ -838,6 +865,9 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     with ProcessPoolExecutor(max_workers=len(jobs)) as pool:
         parts = list(pool.map(analyse_range, jobs))
     records = [r for part in parts for r in part]
+    unread = sum(r.get("decode") == "failed" for r in records)
+    if unread > MAX_UNREAD * len(records):
+        raise SystemExit(f"{unread} of {len(records)} frames of the source could not be read")
     for r in records:
         r["t"] = round(r["frame"] / pr["fps"], 4)
     card_fill(records, width=pr["width"], height=pr["height"])
@@ -868,8 +898,12 @@ def review_sheet(video, doc, out, *, statuses=("review", "held", "loosened"), li
     recs = [r for r in doc["records"] if r.get("status") in statuses]
     if not recs:
         return 0
-    if len(recs) > limit:
-        recs = [recs[int(k * len(recs) / limit)] for k in range(limit)]
+    if len(recs) > limit:                                    # frames that wait for a person first, then the others
+        ask = [r for r in recs if r["status"] == "review"]
+        rest = [r for r in recs if r["status"] != "review"]
+        few = lambda v, k: v if len(v) <= k else [v[int(j * len(v) / k)] for j in range(k)]
+        ask = few(ask, limit)
+        recs = sorted(ask + few(rest, limit - len(ask)), key=lambda r: r["frame"])
     cap = cv2.VideoCapture(video)
     tiles = []
     for r in recs:
