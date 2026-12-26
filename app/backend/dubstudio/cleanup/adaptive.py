@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 from . import ZOOM_CAP
 from .geometry import GeometryError, load_geometry, require_geometry
 from .mapping import (
+    HELD_S,
     build_runs,
     clips_from_manifest,
     cue_at,
@@ -102,13 +103,33 @@ BOX_MAX_H = 0.45          # a box that has to grow over a capped repair never ta
 BOX_EDGE = 4          # the box goes this far over the edge of the repaired area
 
 
+def removed_box(areas, margin, fps):
+    """[(cleaned area, output frames)] while one subtitle is on screen -> the source subtitle that was removed there.
+
+    The margin of the cleaning is not part of it, and each side is the outermost one that was held for a moment: a mask
+    that grew for one or two frames made a box of 213 px over a subtitle of 110 (TRA FR 8, owner, 2026-12-26)."""
+    areas = [(b, n) for b, n in areas if n > 0]
+    if not areas:
+        return None
+    hold = min(HELD_S * fps, sum(n for _b, n in areas) / 3)
+    out = []
+    for i, sign in enumerate((1, 1, -1, -1)):                              # left and top: smallest first
+        at = sorted((sign * b[i], n) for b, n in areas)
+        edge = next((v for v, _n in at if sum(n for u, n in at if v <= u <= v + 4) >= hold), None)
+        if edge is None:                                                   # it moved all the time: the middle of it
+            half = sum(n for _v, n in at) / 2
+            edge = next(v for k, (v, _n) in enumerate(at) if sum(n for _u, n in at[:k + 1]) >= half)
+        out.append(sign * edge + sign * margin)
+    return out if out[2] - out[0] > 8 and out[3] - out[1] > 8 else None
+
+
 def _place(size, lo, hi, limit, margin):
     """Start of a box of `size` that holds lo..hi, centred on it, `margin` away from the picture's edge where that is possible."""
     at = min(max((lo + hi - size) / 2, margin), limit - margin - size)
     return round(max(0, min(limit - size, max(hi - size, min(lo, at)))))
 
 
-def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
+def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None, edge=BOX_EDGE):
     """50% black rounded box around the subtitle, calculated for this subtitle (owner, 2026-12-24):
 
     1. the zoom comes first;  2. `boxes` (the repaired area while this subtitle is on screen) are put through it and cut to
@@ -118,8 +139,8 @@ def overlay_card(layout, boxes, z, w, h, show_text, *, zoom_w=None):
     need_w, need_h = min(int(w * 920 / 960), layout["text_w"] + 50), layout["box_h"]
     left = [b for b in (transformed_box(b, z, w, h) for b in boxes) if b[2] > b[0] and b[3] > b[1]]
     if left:
-        rx0, ry0 = max(0, math.floor(min(b[0] for b in left)) - BOX_EDGE), max(0, math.floor(min(b[1] for b in left)) - BOX_EDGE)
-        rx1, ry1 = min(w, math.ceil(max(b[2] for b in left)) + BOX_EDGE), min(h, math.ceil(max(b[3] for b in left)) + BOX_EDGE)
+        rx0, ry0 = max(0, math.floor(min(b[0] for b in left)) - edge), max(0, math.floor(min(b[1] for b in left)) - edge)
+        rx1, ry1 = min(w, math.ceil(max(b[2] for b in left)) + edge), min(h, math.ceil(max(b[3] for b in left)) + edge)
         ry0 = max(ry0, ry1 - int(h * BOX_MAX_H))
         full_w, full_h = max(rx1 - rx0, need_w), max(ry1 - ry0, need_h)
         x0, y0 = _place(full_w, rx0, rx1, w, 20), _place(full_h, ry0, ry1, h, 24)
@@ -190,6 +211,7 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
     starts = [r["start_frame"] for r in runs]
     full = n_vid or runs[-1]["end_frame"]       # every frame of the clean video: a shorter copy fails the final check
     count = min(full, round(preview_seconds * fps)) if preview_seconds else full
+    margin = planned.get("margin") or 0
     shotboxes = {}
     for r in runs:
         if r.get("box") is not None and r.get("shot") is not None:
@@ -203,6 +225,10 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
     def repair_during(shot, span):
         """The repaired areas of this shot in that time: the box is as big as this subtitle needs, not the whole shot."""
         got = shotboxes.get(shot, [])
+        if margin:
+            part = [(b, min(e, span[1] * fps) - max(a, span[0] * fps)) for a, e, b in got if e / fps > span[0] + 1e-6 and a / fps < span[1] - 1e-6]
+            one = removed_box(part or [(b, e - a) for a, e, b in got], margin, fps)
+            return [one] if one else []
         return [b for a, e, b in got if e / fps > span[0] + 1e-6 and a / fps < span[1] - 1e-6] or [b for _a, _e, b in got]
 
     def state(i):
@@ -295,7 +321,7 @@ def render_adaptive(work, video, srt_path, out, *, offset_s=0, font_path=None, p
                 key = (k, r.get("shot"), round(w / z), active, span[0])
                 if key not in cache:
                     cache[key] = overlay_card(
-                        layouts[k], repair_during(r.get("shot"), span), z, w, h, active)
+                        layouts[k], repair_during(r.get("shot"), span), z, w, h, active, edge=0 if margin else BOX_EDGE)
                 x, y, alpha, rgb = cache[key]
                 hh, ww = alpha.shape[:2]
                 if active and hh > layouts[k]["box_h"] + 8:

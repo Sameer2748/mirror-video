@@ -34,6 +34,19 @@ def load_geometry(path):
     return expand_geometry(geo)
 
 
+def margin_of(geo):
+    """How far our cleaning goes over the edge of the subtitle it removed, in px. 0 for data that is not ours (BTR FR
+    61-115): there the whole repainted area has to stay under the box."""
+    try:
+        if geo.get("margin_px") is not None:
+            return max(0, int(geo["margin_px"]))
+        if str(geo.get("provenance") or "").startswith("final composited support"):       # written before margin_px was
+            return max(6, round(min(int(geo["width"]), int(geo["height"])) * .01))
+    except (TypeError, ValueError, KeyError):
+        pass
+    return 0
+
+
 def compact_geometry(geo):
     """The same data as runs of equal frames: [count, shot_start_frame, box or null, status].
 
