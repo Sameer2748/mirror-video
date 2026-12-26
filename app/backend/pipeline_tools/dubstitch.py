@@ -748,8 +748,10 @@ def fmt(ms):
 
 def asr_dir(work, media):
     """Whisper cache folder of ONE media file: W/asr/<file name>/. (One folder per language mixed up a UK dub and its
-    English source video in the same work folder: the source got the dub's words. TOLR DE-UK ep9, 2026-10-27.)"""
-    return os.path.join(work, "asr", re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(media))[0])[:80])
+    English source video in the same work folder: the source got the dub's words. TOLR DE-UK ep9, 2026-10-27.)
+    With its ending: `Ep 20.mp3` and `Ep 20.mp4` in the same language are two files (a German dub of a German video)."""
+    stem, ext = os.path.splitext(os.path.basename(media))
+    return os.path.join(work, "asr", re.sub(r"[^\w.-]", "_", stem)[:80] + re.sub(r"[^\w]", "_", ext.lower()))
 
 def probe_duration_ms(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],

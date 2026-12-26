@@ -1737,19 +1737,20 @@ def heal_config_inputs(db, ep, W):
     # Generated SRTs are not upload assets. BTR FR 120/122 bookends kept the rented path
     # /files/F5/src_timed_to_media.srt after that file was never written.
     W = Path(W)
-    for kind, pats in (("src_srt", ("*_EN_sentences.srt", "*_EN.srt")),
+    for kind, pats in (("src_srt", ("*_SRC_sentences.srt", "*_EN_sentences.srt", "*_EN.srt")),
                        ("dub_srt", ("*_FR_sentences.srt", "*_DE_sentences.srt", "*_sentences.srt"))):
         cur = data.get(kind)
         if isinstance(cur, str) and Path(cur).is_file() and "src_timed_to_media.srt" not in cur:
             continue
         hit = None
         for pat in pats:
-            found = sorted(p for p in W.glob(pat) if p.is_file() and "timed" not in p.name)
+            found = sorted(p for p in W.glob(pat) if p.is_file() and "timed" not in p.name
+                           and not (kind == "dub_srt" and "_SRC_" in p.name))
             if found:
                 hit = found[0]
                 break
         if hit is None and storage.configured():
-            row = one("SELECT s.code, e.number FROM episodes e JOIN shows s ON s.id=e.show_id WHERE e.id=?",
+            row = one("SELECT s.code, s.profile, e.number FROM episodes e JOIN shows s ON s.id=e.show_id WHERE e.id=?",
                       (ep["id"],))
             if row:
                 show = {"code": row["code"]}
@@ -1758,7 +1759,11 @@ def heal_config_inputs(db, ep, W):
                     # R2 names match the work folder: BTRFRUS_EP120_EN_sentences.srt
                     guess = None
                     prefix = f"{row['code']}_EP{row['number']}"
-                    if "EN_sentences" in pat:
+                    if "SRC_sentences" in pat:
+                        from . import presets
+                        tag = presets.src_tag(row["profile"]) if isinstance(row.get("profile"), dict) else ""
+                        guess = f"{prefix}_{tag}_sentences.srt" if tag.endswith("_SRC") else None
+                    elif "EN_sentences" in pat:
                         guess = f"{prefix}_EN_sentences.srt"
                     elif pat == "*_EN.srt":
                         guess = f"{prefix}_EN.srt"
@@ -3309,12 +3314,12 @@ def _work_srt_names(show, ep):
                 continue
             add(value)
     try:
-        from . import epslot
+        from . import epslot, presets
         prof = (show or {}).get("profile") or {}
         labels = str(prof.get("labels") or "")
         if prof.get("file_prefix") and labels:
             d_label = prof.get("dub_label") or labels.split(",")[0]
-            src = (prof.get("src_lang") or "en").upper()
+            src = presets.src_tag(prof)
             n = epslot.file_n(ep["number"])
             for d in (d_label, src):
                 pre = prof["file_prefix"].format(SHOW=str(show.get("code") or "").upper(), N=n, D=d)

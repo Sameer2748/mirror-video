@@ -132,6 +132,20 @@ def normalize_profile_langs(prof):
     return prof
 
 
+def src_tag(prof):
+    """The language part of the source's file names. A dub in the source's own language (TRA DE-DE, a rework) needs another
+    one than the dub: with DE on both sides the source's subtitles were written over the dub's (26 Dec 2026)."""
+    src = asr_lang((prof or {}).get("src_lang"), "en").upper()
+    dub = str((prof or {}).get("dub_label") or str((prof or {}).get("labels") or "IT,US").split(",")[0]).strip().upper()
+    return f"{src}_SRC" if src == dub else src
+
+
+def shown_labels(prof, default="IT,US"):
+    """[dub, source] as the pages show them; "DE", "DE SRC" when both are the same."""
+    two = [x.strip() for x in str((prof or {}).get("labels") or default).split(",")] + [""]
+    return [two[0], f"{two[1]} SRC" if two[0].upper() == two[1].upper() else two[1]]
+
+
 def clause_mode(prof):
     """Every show: whole sentences (owner, 2026-10-20; was clauses only for sentences of 20+ words).
     -> (clause words, long-sentence words); (0, 0) = no splitting."""
