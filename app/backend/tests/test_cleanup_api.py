@@ -171,6 +171,28 @@ def test_remove_cleanup_show_drops_the_list_row(env, tmp_path):
     assert all(b["id"] != bid for b in c.get("/api/cleanup/batches").json())
 
 
+def test_remove_one_failed_episode_and_add_it_again(env):
+    """FLBM 70 and 80 had dead links while 61 was cleaning: only they go, and a new sheet can add them again."""
+    from dubstudio.cleanup import api as capi
+    c = env["client"]
+    data = b"Episode number,Source video\n61,https://example.com/61.mp4\n70,https://example.com/dead.mp4\n"
+    preview = c.post("/api/cleanup/imports", files={"file": ("a.csv", data, "text/csv")})
+    bid = c.post(f"/api/cleanup/imports/{preview.json()['import_id']}/apply", files={"file": ("a.csv", data, "text/csv")},
+                 data={"defaults": json.dumps({"show_name": "FLBM US", "caption_style": "auto"})}).json()["batch_id"]
+    ids = {e["number"]: e["id"] for e in c.get(f"/api/cleanup/batches/{bid}").json()["episodes"]}
+    d = capi.db()
+    d.update("cleanup_episodes", ids[61], state="RUNNING")
+    d.update("cleanup_episodes", ids[70], state="FAILED")
+    assert c.delete(f"/api/cleanup/episodes/{ids[61]}").status_code == 409
+    assert c.delete(f"/api/cleanup/episodes/{ids[70]}").json()["number"] == 70
+    assert c.get(f"/api/cleanup/episodes/{ids[70]}").status_code == 404
+    new = b"Episode number,Source video\n61,https://example.com/61.mp4\n70,https://example.com/good.mp4\n"
+    r = c.post(f"/api/cleanup/batches/{bid}/sheet", files={"file": ("b.csv", new, "text/csv")}).json()
+    assert [x["number"] for x in r["added"]] == [70] and [x["number"] for x in r["skipped"]] == [61]
+    e = {x["number"]: x for x in c.get(f"/api/cleanup/batches/{bid}").json()["episodes"]}
+    assert e[61]["state"] == "RUNNING" and e[70]["state"] == "QUEUED"
+
+
 def test_cleanup_object_key_has_no_spaces(monkeypatch):
     monkeypatch.setenv("R2_PREFIX", "dub-studio-mac")
     from dubstudio.cleanup import api as capi

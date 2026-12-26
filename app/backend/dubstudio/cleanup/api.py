@@ -186,6 +186,24 @@ def remove_batch(bid: int):
     return {"ok": True, "batch_id": bid, "episodes": len(ids)}
 
 
+@router.delete("/episodes/{eid}")
+def remove_episode(eid: int):
+    """Take one failed or cancelled episode out of its show, so a new sheet can add that number again."""
+    d = db()
+    e = d.one("SELECT * FROM cleanup_episodes WHERE id=?", (eid,))
+    if not e:
+        raise HTTPException(404, "episode not found")
+    if e["state"] not in ("FAILED", "CANCELLED", "IMPORTED"):
+        raise HTTPException(409, "only a failed or cancelled episode can be removed; cancel it first")
+    if scheduler._job(e).get("stop_pending"):
+        raise HTTPException(409, "its machine is still stopping; try again in a minute")
+    d.ex("DELETE FROM cleanup_reviews WHERE episode_id=?", (eid,))
+    d.ex("DELETE FROM cleanup_events WHERE episode_id=?", (eid,))
+    d.ex("DELETE FROM cleanup_episodes WHERE id=?", (eid,))
+    _event(d, batch_id=e["batch_id"], type="episode.removed", payload={"number": e["number"], "was": e["state"]})
+    return {"ok": True, "id": eid, "number": e["number"]}
+
+
 @router.get("/queue")
 def cleanup_queue():
     """Which episodes have a cleaning machine, and which are still waiting."""
