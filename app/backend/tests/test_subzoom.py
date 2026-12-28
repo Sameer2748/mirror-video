@@ -309,6 +309,40 @@ def test_zoom_switched_off_leaves_the_opening_as_it_is(tmp_path, monkeypatch):
     assert D.source_hide_zoom(str(work), {**conf, "hide_source_subs": True}) == old["zoom"]
 
 
+def test_render_again_without_zoom_after_a_zoomed_render(tmp_path, monkeypatch):
+    """WBT FR DE 75: zoomed render, setting off, render again. The clips were whole, but the opening step of the first
+    render had saved hide_source_subs, so the last half second before every cut jumped to the old zoom."""
+    src = tmp_path / "src.mp4"
+    _clip(src, 300, "burned in")
+    dub = tmp_path / "dub.wav"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                    str(dub)], check=True)
+    work = tmp_path / "W"
+    work.mkdir()
+    srt = work / "src.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:01,400\nHi\n", encoding="utf-8")
+    (work / "config.json").write_text(json.dumps({
+        "src_video": str(src), "dub_audio": str(dub), "src_srt": str(srt), "manifest": "manifest_groups.json", "out_fps": 10}))
+    (work / "manifest_groups.json").write_text(json.dumps({"segments": [
+        {"it_idx": 0, "it_start_ms": 0, "it_end_ms": 1000, "us_start_ms": 1000, "us_end_ms": 1900,
+         "stretch_factor": 1, "it_text": "hi"}]}))
+    monkeypatch.setattr(D, "detect_caption_box", lambda *_a, **_k: None)
+    whole = np.asarray(Image.open(src.with_suffix(".png")).convert("L")).astype(float)
+    away = {}
+    for subs in ("zoom", "keep"):
+        D.cmd_render(Namespace(work=str(work), manifest=None, out=None, subs=subs, workers=1, max_seconds=100000))
+        D.cmd_bookends(Namespace(work=str(work), out=str(work / "clean_noglow.mp4"), input=None, min_len=0.5,
+                                 fade=0.05, no_ending=True, subs=subs))
+        png = tmp_path / f"{subs}.png"
+        subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-i", str(work / "bookends" / "opening.mp4"),
+                        "-frames:v", "1", str(png)], check=True)
+        got = np.asarray(Image.open(png).convert("L")).astype(float)
+        conf = json.loads((work / "config.json").read_text())
+        away[subs] = (abs(whole - got).mean(), D.source_hide_zoom(str(work), conf))      # transitions ask the same function
+    assert away["zoom"][0] > 8 and away["zoom"][1] > 1.1
+    assert away["keep"][0] < 4 and away["keep"][1] is None
+
+
 def _font(size: int):
     for p in (
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
