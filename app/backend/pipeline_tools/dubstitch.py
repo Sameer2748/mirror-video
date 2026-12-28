@@ -416,7 +416,69 @@ def transcribe_words(media, cache_dir, lang, models, t_from, t_to, chunk=60.0, p
             json.dump(ws, open(fp, "w", encoding="utf-8"), ensure_ascii=False)
             print(f"  heard {len(ws)} words in {cs:.0f}-{ce:.0f}s", flush=True)
         words += [tuple(w) for w in json.load(open(fp, encoding="utf-8"))]
+    if not todo:
+        words, todo = _hear_silent_stretches(media, cache_dir, lang, models, t_from, t_to, words, stop, model_name, model)
     return sorted(words), todo
+
+GAP_LISTEN_S = 8.0      # a stretch this long without one word is checked for speech
+
+def silent_stretches(words, t_from, t_to, least=GAP_LISTEN_S):
+    """[(a, b)] seconds in [t_from, t_to) with no heard word for `least` seconds or more."""
+    out, at = [], t_from
+    for w in sorted(words):
+        if w[0] - at >= least: out.append((at, w[0]))
+        at = max(at, w[1])
+    if t_to - at >= least: out.append((at, t_to))
+    return out
+
+def _unsure_at_edge(words, g0, g1):
+    """Words Whisper was unsure of right at the edge of a silent stretch. It squeezes a guess there when it drops the
+    block (WBTITALYUS 44: "What happened to the mushrooms?" on one moment, for "the mushrooms in Wren's hair")."""
+    out = []
+    for run, near in ((sorted((w for w in words if w[1] <= g0), reverse=True), lambda w, at: at - w[1] <= 1.0),
+                      (sorted(w for w in words if w[0] >= g1), lambda w, at: w[0] - at <= 1.0)):
+        at = g0 if run and run[0][1] <= g0 else g1
+        for w in run:
+            if w[3] >= 0.5 or not near(w, at): break
+            out.append(w); at = w[0] if w[1] <= g0 else w[1]
+    return out
+
+def _hear_silent_stretches(media, cache_dir, lang, models, t_from, t_to, words, stop, model_name, model=None):
+    """Whisper judges 30 s at a time. When such a block opens with music it can call all of it "no speech" and drop
+    every word (WBTITALYUS: the first 30 s of 9 episodes, so their first dub lines were "not found"). Each long
+    stretch without words is heard again from where a voice starts; with no voice in it (music only) it stays empty."""
+    todo, checked = 0, set()
+    for _round in range(3):                 # the second listen can lose a block too (ep 73: 8-30 s): check what is left
+        gaps = [g for g in silent_stretches(words, t_from, t_to) if g not in checked]
+        if not gaps: break
+        for g0, g1 in gaps:
+            checked.add((g0, g1))
+            edge = _unsure_at_edge(words, g0, g1)
+            g0, g1 = min([g0] + [w[0] for w in edge]), max([g1] + [w[1] for w in edge])
+            fp = os.path.join(cache_dir, f"{lang}_{model_name}_gap_{g0:09.2f}_{g1:09.2f}.json")
+            if not os.path.exists(fp):
+                if time.time() > stop: todo += 1; continue
+                w0 = max(g0 - 0.3, 0); x = _pcm16k(media, w0, g1 + 0.3 - w0); new = []
+                if len(x) and abs(x).max() > 100:
+                    if model is None:
+                        from faster_whisper import WhisperModel
+                        model = WhisperModel(model_name, device="cpu", compute_type="int8", download_root=os.path.join(models, "whisper"))
+                    try:
+                        segs, _ = model.transcribe(x / 32768.0, language=lang, word_timestamps=True, beam_size=5,
+                                                   condition_on_previous_text=False, vad_filter=True)
+                        new = [(round(w0 + w.start, 3), round(w0 + w.end, 3), w.word.strip(), round(w.probability, 2))
+                               for s in segs for w in (s.words or [])]
+                    except Exception as ex:          # an extra listen: never fail the step over it
+                        print(f"  could not hear {g0:.0f}-{g1:.0f}s again ({ex}); it stays without words", flush=True)
+                        new = []
+                    new = [w for w in trim_words_to_voice(new, x, w0) if g0 <= w[0] and w[1] <= g1 + 0.3 and _letters(w[2])]
+                    # a real sentence, not one or two words guessed from music
+                    if len(new) < 3 or sum(w[3] for w in new) / len(new) < 0.5: new = []
+                json.dump(new, open(fp, "w", encoding="utf-8"), ensure_ascii=False)
+                print(f"  no words in {g0:.0f}-{g1:.0f}s: heard again, {len(new)} words", flush=True)
+            got = [tuple(w) for w in json.load(open(fp, encoding="utf-8"))]
+            if got: words = [w for w in words if w not in edge] + got
+    return words, todo
 
 def srt_words_from_audio(sent_texts, heard):
     """Line up the SRT's words with the words Whisper heard, letter by letter. Every SRT word keeps its own

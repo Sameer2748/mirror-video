@@ -315,8 +315,51 @@ def unmatched_indices(work, dub=None):
     return out
 
 
+# Live episodes, share of lines outside the window that match the source in story order with a good score:
+# the source really lacks that part: 0-0.45; the check was wrong (WBTITALYUS 26, WOBMESP 511, TGSEEDESP 69): 0.54-0.93.
+WRONG_WINDOW_SHARE = 0.5
+WRONG_WINDOW_ROWS = 5
+
+
+def widen_to_matches(work, auto, dub):
+    """The story check reads only a few lines. Where the lines it left out do match this source, in order, it was
+    wrong: the window grows over them, so good matches are kept and nothing there is called "not in the source"."""
+    d = load(work)
+    if not d or not auto or not dub:
+        return d
+    ov0, ov1 = _ms(d, "overlap_dub_start_ms"), _ms(d, "overlap_dub_end_ms")
+    if ov1 <= ov0:
+        return d
+    good = {int(k) for k, v in auto.items() if v.get("kind") == "DP match" and float(v.get("score") or 0) >= 0.5}
+    mids = [sum(_cue_ms(r)) / 2 for r in dub]
+    first, last = _cue_ms(dub[0])[0], _cue_ms(dub[-1])[1]
+    new0, new1 = ov0, ov1
+    before, after = [i for i, m in enumerate(mids) if m < ov0], [i for i, m in enumerate(mids) if m > ov1]
+    wrong = lambda rows: len(rows) >= WRONG_WINDOW_ROWS and sum(i in good for i in rows) / len(rows) >= WRONG_WINDOW_SHARE
+    if wrong(before):
+        new0 = first
+    if wrong(after):
+        new1 = last
+    if (new0, new1) == (ov0, ov1):
+        return d
+    share = max(0.0, 1.0 - (new1 - new0) / max(1, last - first))
+    pct = int(round((1.0 - share) * 100))
+    d.update(checked_window=[ov0, ov1], checked_pct=d.get("matching_pct"), overlap_dub_start_ms=new0,
+             overlap_dub_end_ms=new1, matching_pct=pct, unmatching_pct=100 - pct, unmatched_share=round(share, 4))
+    if new0 == first:
+        d["start"] = "same"
+    if new1 == last:
+        d["end"] = "same"
+    if share < MAX_UNMATCHED:
+        d.update(ok=True, proceed=False, need_other_source=None)
+    print(f"story check said {d['checked_pct']}% of the dub is in this source, but the lines it left out match: "
+          f"now {pct}%", flush=True)
+    return save(work, d)
+
+
 def drop_unmatched_auto(work, auto, dub):
     """Leave auto_match as-is for the overlapping story; drop matches in the missing span."""
+    widen_to_matches(work, auto, dub)
     idxs = unmatched_indices(work, dub)
     if not idxs or not auto:
         return auto
