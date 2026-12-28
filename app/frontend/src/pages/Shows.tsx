@@ -3,12 +3,23 @@ import { Link } from "react-router-dom";
 import { api, Show } from "../api";
 import { ErrorBox } from "../ui";
 
+const plain = (t?: string) => (t || "").normalize("NFD").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/** Every typed word is in the show's name or code. Spaces, dashes, underscores and capitals do not matter. */
+function matches(s: Show, q: string) {
+  const text = `${plain(s.name)} ${plain(s.code)}`;
+  return q.split(/\s+/).map(plain).every((w) => text.includes(w));
+}
+
 export default function Shows() {
   const [shows, setShows] = useState<Show[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [q, setQ] = useState("");
   useEffect(() => { api.get<Show[]>("/api/shows").then(setShows).catch((e) => setErr(e.message)); }, []);
 
   const all = (shows || []).reduce((a, s) => { Object.entries(s.episode_counts || {}).forEach(([k, v]) => (a[k] = (a[k] || 0) + v)); return a; }, {} as Record<string, number>);
+  const searching = !!q.trim();
+  const found = (shows || []).filter((s) => matches(s, q));
   return (
     <div className="page">
       <div className="page-head">
@@ -34,8 +45,22 @@ export default function Shows() {
           <Link to="/shows/new" className="button primary">Create the first show</Link>
         </div>
       )}
+      {shows && shows.length > 0 && (
+        <div className="row" style={{ marginBottom: 18 }}>
+          <input type="search" aria-label="Search shows" placeholder="Search shows by name or code…" value={q}
+            onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setQ(""); }}
+            style={{ width: 360 }} />
+          {searching && <span className="muted small-text">{found.length} of {shows.length} shows</span>}
+        </div>
+      )}
+      {searching && shows && !found.length && (
+        <div className="empty">
+          <p className="muted">No show matches “{q.trim()}”.</p>
+          <button onClick={() => setQ("")}>Clear search</button>
+        </div>
+      )}
       <div className="cards">
-        {shows?.map((s) => {
+        {found.map((s) => {
           const c = s.episode_counts || {};
           const total = Object.values(c).reduce((a, b) => a + b, 0);
           return (
@@ -55,7 +80,7 @@ export default function Shows() {
             </Link>
           );
         })}
-        {shows && shows.length > 0 && (
+        {shows && shows.length > 0 && !searching && (
           <Link to="/shows/new" className="card card-new"><span className="plus">+</span><span>New show</span></Link>
         )}
       </div>
