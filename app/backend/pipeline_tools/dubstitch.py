@@ -2172,6 +2172,7 @@ def cmd_render(a):
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", a.out], check=True)
     cfg["video_out"] = os.path.abspath(a.out); cfg["video_manifest"] = mname
     cfg["source_sub_zoom"] = hide_z if hide_z and hide_z > 1.001 else None
+    cfg["hide_source_subs"] = a.subs == "zoom"               # an older zoomed render left True here: its zoom came back in every transition
     save(a.work, "config.json", cfg)
     print(f"saved {a.out}: video {probe_duration_ms(silent) / 1000:.3f}s, dub audio {probe_duration_ms(cfg['dub_audio']) / 1000:.3f}s")
 
