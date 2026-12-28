@@ -1613,6 +1613,15 @@ def queue_order(body: dict = Body(...)):
     return {"lined": len(ids), "from_scratch": len(scratch), "accepted": True}
 
 
+@app.post("/api/queue/front")
+def queue_front(body: dict = Body(...)):
+    """ids: waiting episodes that should be next, in this order. The rest of the line stays as it is."""
+    ids = [int(x) for x in (body.get("ids") or [])]
+    if not ids:
+        raise HTTPException(400, "ids is required")
+    return runner().move_to_front(ids)
+
+
 @app.post("/api/episodes/{eid}/retry-check")
 def retry_check(eid: int):
     """Run final check again after translate, without sending the render tail. Videos already on disk stay."""

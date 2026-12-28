@@ -694,3 +694,21 @@ def test_gpu_waiting_for_a_machine_does_not_block_other_face_maps(tmp_path, monk
                       needs=[], resource="gpu")
     started = _farm_tick(db, monkeypatch, cpu_slots=40)
     assert b_job in started
+
+
+def test_move_to_front_changes_only_the_named_waiting_episodes(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    run = _ep(db, sid, tmp_path, 1, "processing")
+    a, b, c, d = [_ep(db, sid, tmp_path, n, "queued") for n in (2, 3, 4, 5)]
+    for t, e in enumerate((a, b, c, d)):
+        db.update("episodes", e, queued=100.0 + t, resume=1 if e == d else None)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    assert r.move_to_front([d, run, b])["moved"] == [d, b]
+    assert [x["id"] for x in db.q("SELECT id FROM episodes WHERE status='queued' ORDER BY queued, id")] == [d, b, a, c]
+    assert db.one("SELECT status FROM episodes WHERE id=?", (run,))["status"] == "processing"
+    assert db.one("SELECT resume FROM episodes WHERE id=?", (d,))["resume"] == 1
+    assert [db.one("SELECT queued FROM episodes WHERE id=?", (e,))["queued"] for e in (a, c)] == [100.0, 102.0]
