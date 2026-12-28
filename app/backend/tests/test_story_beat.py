@@ -226,3 +226,32 @@ def test_match_visit_does_not_run_when_story_beat_done_without_proceed(tmp_path,
     runner._wait_for_work_files = lambda *a, **k: True
     runner._run_match(job("mksrt_dub"))
     assert "analyze" not in sent.get("steps", [])
+
+
+def _window(work, n, a, b, **kw):
+    work.mkdir()
+    (work / "story_beat.json").write_text(json.dumps({
+        "ok": False, "proceed": False, "start": "none", "middle": "none", "end": "same",
+        "overlap_dub_start_ms": a, "overlap_dub_end_ms": b, "matching_pct": 6, **kw}))
+    return [{"text": "x", "start_ms": i * 1000, "end_ms": i * 1000 + 900} for i in range(n)]
+
+
+def test_wrong_story_window_grows_over_lines_that_match(tmp_path):
+    """WBTITALYUS 26: the check said 6%, so 109 of 123 lines were called not found while they were in the source."""
+    work = tmp_path / "wrong"
+    dub = _window(work, 100, 94000, 99900)
+    auto = {i: {"src": i, "score": 0.7, "kind": "DP match"} for i in range(0, 100) if i % 3}
+    assert sb.drop_unmatched_auto(work, auto, dub) == auto
+    d = sb.load(work)
+    assert d["ok"] and d["matching_pct"] == 100 and d["checked_pct"] == 6
+    assert sb.unmatched_indices(work, dub) == set() and len(sb.overlap_row_set(work, dub)) == 100
+
+
+def test_really_missing_half_stays_outside(tmp_path):
+    work = tmp_path / "missing"
+    dub = _window(work, 100, 50000, 99900)
+    auto = {i: {"src": i, "score": 0.8, "kind": "DP match"} for i in range(50, 100)}
+    auto.update({i: {"src": 60, "score": 0.55, "kind": "Case A reuse"} for i in range(0, 50)})
+    auto.update({i: {"src": i, "score": 0.6, "kind": "DP match"} for i in range(0, 20)})      # 40%: chance matches
+    kept = sb.drop_unmatched_auto(work, auto, dub)
+    assert min(kept) == 50 and sb.load(work)["ok"] is False
