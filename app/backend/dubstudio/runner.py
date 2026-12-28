@@ -994,7 +994,7 @@ class Runner:
     def _behind_the_line(self):
         """A queued time after the current line, so a parked episode does not become the next pick."""
         row = self.db.one("SELECT MAX(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
-        if row and row.get("q") is not None:
+        if row and row.get("q") is not None and row["q"] >= self.FRONT:
             return float(row["q"]) + 0.001
         return now()
 
@@ -1003,7 +1003,9 @@ class Runner:
 
         resume=1 tells start_next to continue this run. A new run would wipe the episode."""
         row = self.db.one("SELECT queued FROM episodes WHERE id=?", (ep_id,))
-        at = queued_at if queued_at is not None else ((row or {}).get("queued") or now())
+        old = (row or {}).get("queued")
+        # moved to the front: waiting for a machine must not send it to the back (WBTITALYUS, 28 Dec 2026)
+        at = old if old is not None and old < self.FRONT else (queued_at if queued_at is not None else (old or now()))
         self.db.update("episodes", ep_id, status="queued", queued=at, resume=1, updated=now())
         bus.publish("episode_status", ep_id, status="queued")
 

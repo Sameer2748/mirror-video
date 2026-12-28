@@ -735,3 +735,20 @@ def test_episode_status_is_the_same_with_one_light_query(tmp_path, monkeypatch):
             _job(db, e, step, js, k)
     r._episode_status()
     assert [db.one("SELECT status FROM episodes WHERE id=?", (e,))["status"] for e in ids] == [c[2] for c in cases]
+
+
+def test_a_front_episode_keeps_its_place_when_it_is_parked(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    first, other, line = (_ep(db, sid, tmp_path, n, s) for n, s in ((9, "processing"), (1, "processing"), (2, "queued")))
+    db.update("episodes", line, queued=now())
+    r = Runner(db)
+    r.move_to_front([first])
+    r._park(first, queued_at=r._behind_the_line())
+    r._park(other, queued_at=r._behind_the_line())
+    assert [e["id"] for e in db.q("SELECT id FROM episodes WHERE status='queued' ORDER BY queued, id")] == [first, line, other]
+    # only front episodes in the line: a parked one still gets a time, not a front place
+    db.update("episodes", line, status="done")
+    db.update("episodes", other, status="done")
+    assert r._behind_the_line() >= r.FRONT
