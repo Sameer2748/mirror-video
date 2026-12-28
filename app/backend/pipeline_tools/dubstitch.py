@@ -1857,6 +1857,8 @@ def source_hide_zoom(work, cfg):
     on and render has not written the cache yet, measure the source here."""
     if source_is_cleaned(work):
         return None                                          # an old source_zoom.json belongs to the uncleaned video
+    if "source_sub_zoom" in (cfg or {}) and not cfg["source_sub_zoom"] and not _hide_source_subs_on(work, cfg):
+        return None                                          # render just made this cut unzoomed: source_zoom.json is an older render's (WBT FR DE)
     try:
         z = float((cfg or {}).get("source_sub_zoom") or 0)
     except (TypeError, ValueError):
@@ -2614,7 +2616,7 @@ def cmd_bookends(a):
         cfg["hide_source_subs"] = True
     hide_z = source_hide_zoom(a.work, cfg)
     zcache = os.path.join(a.work, "source_zoom.json")
-    measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else None
+    measured = load(a.work, "source_zoom.json") if hide_z and os.path.exists(zcache) else None
     # Auto-zoom hides burned-in captions on opening/ending the same way as the cut.
     # Do not shorten those pads to dodge the caption box: the theme still has subs.
     if hide_z is None and not source_is_cleaned(a.work):
@@ -2965,7 +2967,7 @@ def cmd_transitions(a):
         cfg["hide_source_subs"] = True
     hide_z = source_hide_zoom(a.work, cfg)
     zcache = os.path.join(a.work, "source_zoom.json")
-    measured = load(a.work, "source_zoom.json") if os.path.exists(zcache) else None
+    measured = load(a.work, "source_zoom.json") if hide_z and os.path.exists(zcache) else None
     if hide_z:
         print("transitions: source subs zoom follows each mix window; mix only the two timeline clips")
     segs = active_manifest(a.work, cfg, cfg.get("video_manifest"))[1]["segments"]
