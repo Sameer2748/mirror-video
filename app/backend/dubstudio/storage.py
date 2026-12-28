@@ -908,15 +908,18 @@ def drop_cloud_work(show, ep, log=None):
         if log:
             log(f"could not clear previous work files in the cloud: {ex}")
         return 0
-    for o in objects:
-        key = o.get("key") or ""
-        if "/work/" not in key:
-            continue
+    def drop(key):
         try:
             delete(key)
-            n += 1
+            return 1
         except Exception:
-            continue
+            return 0
+
+    # hundreds of small files: one at a time took minutes, and the scheduler waits for this
+    from concurrent.futures import ThreadPoolExecutor
+    keys = [o.get("key") or "" for o in objects if "/work/" in (o.get("key") or "")]
+    with ThreadPoolExecutor(16) as ex:
+        n = sum(ex.map(drop, keys))
     if n and log:
         log(f"dropped {n} previous work files from the cloud")
     return n
