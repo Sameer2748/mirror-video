@@ -449,6 +449,7 @@ def burn(work, video, srt_cues, out, offset, cfg, font_path, workers=2, max_seco
         im.save(p); pngs[st] = p; return p
     for st in set(state): png(st)
     cf = round(chunk * FPS); chunks = [(i * cf, min((i + 1) * cf, n)) for i in range(math.ceil(n / cf))]
+    if len(chunks) > 1 and n - chunks[-1][0] < FPS: chunks[-2:] = [(chunks[-2][0], n)]     # no tiny last piece (dubstitch.piece_ranges)
     st_v = os.stat(video)
     sig = hashlib.md5(json.dumps([state, [c["lines"] for c in cards], rows, st_v.st_size, int(st_v.st_mtime)]).encode()).hexdigest()
     t_stop = time.time() + max_seconds
