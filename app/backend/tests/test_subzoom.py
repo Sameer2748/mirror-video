@@ -271,6 +271,44 @@ def test_bookends_zooms_opening_when_auto_zoom_file_is_on(tmp_path, monkeypatch)
     assert D.source_hide_zoom(str(work), json.loads((work / "config.json").read_text())) > 1.1
 
 
+def test_zoom_switched_off_leaves_the_opening_as_it_is(tmp_path, monkeypatch):
+    """The show's zoom was turned off after a zoomed render: source_zoom.json is still there, the clips are not
+    zoomed any more, and the opening and the transitions must not be either (WBT FR DE)."""
+    src = tmp_path / "src.mp4"
+    _clip(src, 300, "burned in")
+    dub = tmp_path / "dub.wav"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    str(dub)], check=True)
+    main = tmp_path / "main.mp4"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=green:s=640x360:d=1:r=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-pix_fmt", "yuv420p",
+                    "-shortest", str(main)], check=True)
+    work = tmp_path / "W"
+    work.mkdir()
+    srt = work / "src.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:01,400\nHi\n", encoding="utf-8")
+    old = subzoom.measure(src)
+    assert old["found"] and old["zoom"] > 1.1
+    (work / "source_zoom.json").write_text(json.dumps(old))
+    conf = {"src_video": str(src), "dub_audio": str(dub), "src_srt": str(srt), "manifest": "manifest_groups.json",
+            "out_fps": 10, "video_out": str(main), "source_sub_zoom": None}
+    (work / "config.json").write_text(json.dumps(conf))
+    (work / "manifest_groups.json").write_text(json.dumps({"segments": [
+        {"it_idx": 0, "it_start_ms": 0, "it_end_ms": 400, "us_start_ms": 1000, "us_end_ms": 1400,
+         "stretch_factor": 1, "it_text": "hi"},
+    ]}))
+    monkeypatch.setattr(D, "detect_caption_box", lambda *_a, **_k: None)
+    D.cmd_bookends(Namespace(work=str(work), out=str(work / "clean_noglow.mp4"), input=str(main), min_len=0.5,
+                             fade=0.05, no_ending=True, subs="keep"))
+    png = tmp_path / "opening.png"
+    subprocess.run([cfg.ffmpeg, "-v", "error", "-y", "-i", str(work / "bookends" / "opening.mp4"),
+                    "-frames:v", "1", str(png)], check=True)
+    whole, got = (np.asarray(Image.open(p).convert("L")).astype(float) for p in (src.with_suffix(".png"), png))
+    assert abs(whole - got).mean() < 4                   # the source picture as it is
+    assert D.source_hide_zoom(str(work), conf) is None
+    assert D.source_hide_zoom(str(work), {**conf, "hide_source_subs": True}) == old["zoom"]
+
+
 def _font(size: int):
     for p in (
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
