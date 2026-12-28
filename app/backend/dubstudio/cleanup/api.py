@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -62,7 +62,7 @@ def _public_url(key):
     pub = storage.r2_public_origin()
     if not pub:
         return ""
-    return f"{pub.rstrip('/')}/{str(key).lstrip('/')}"
+    return f"{pub.rstrip('/')}/{quote(str(key).lstrip('/'))}"
 
 
 V2_FILES = ("cleaned.mp4", "geometry.json", "residual.json", "residual.jpg", "review.jpg", "masks.json",
