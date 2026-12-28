@@ -387,3 +387,38 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_a_link_with_spaces_is_downloaded(tmp_path):
+    """The cleaned-files sheet of a show named with spaces: the file is there, the raw link was refused."""
+    import http.server
+    import threading
+    from dubstudio import linksheet
+    asked = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.end_headers()
+            self.wfile.write(b"\x00\x00\x00\x18ftypmp42" + b"0" * 5000)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        for link in ("/v2/tra de new canvas/ep11/cleaned.mp4", "/v2/tra%20de%20new%20canvas/ep11/cleaned.mp4"):
+            assert linksheet.fetch(base + link, tmp_path, "src_video").name == "cleaned.mp4"
+    finally:
+        srv.shutdown()
+    assert asked == ["/v2/tra%20de%20new%20canvas/ep11/cleaned.mp4"] * 2
+
+
+def test_cleaned_files_links_have_no_spaces():
+    from dubstudio.cleanup import api as capi
+    url = capi._public_url("dub-studio-mac/cleanup/v2/tra de new canvas/ep11/a40-2/cleaned.mp4")
+    assert url.endswith("/dub-studio-mac/cleanup/v2/tra%20de%20new%20canvas/ep11/a40-2/cleaned.mp4")

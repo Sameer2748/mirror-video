@@ -7,7 +7,7 @@ import csv, re, time
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from http.cookiejar import CookieJar
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
@@ -237,6 +237,13 @@ def direct_url(url):
     return url
 
 
+def _wire(url):
+    """The address as it must be sent: spaces and accents encoded, what is already encoded left alone.
+
+    A browser does this by itself, so such a link opens there and still failed here (TRA DE new canvas)."""
+    return quote(url.strip(), safe="%/:=&?~#+!$,;'@()*[]")
+
+
 def download_urls(url):
     """Drive often 404s one host after a burst of videos; try the other download URL too."""
     out, fid = [], _drive_id(url)
@@ -394,7 +401,7 @@ def fetch(url, dest_dir, kind):
     for attempt in range(8):
         for cand in list(urls):
             try:
-                req = Request(cand, headers={"User-Agent": UA})
+                req = Request(_wire(cand), headers={"User-Agent": UA})
                 with opener.open(req, timeout=600) as r:
                     return _save_response(r, dest_dir, kind)
             except _VirusScan as ex:
