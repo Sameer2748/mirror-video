@@ -991,7 +991,8 @@ class Runner:
         from . import cloud
         running = {r["episode_id"] for r in self.db.q(
             "SELECT DISTINCT episode_id FROM jobs WHERE status='running'")}
-        rows = self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id")
+        rows = self.db.q("SELECT id, number FROM episodes WHERE status='processing' "
+                         "ORDER BY CASE WHEN queued IS NULL THEN 1 ELSE 0 END, queued, number, id")
         lanes = ("other", "render", "gpu") if cloud.cpu_pools_split() else ("other",)
         overflow = []
         for lane in lanes:
@@ -1819,12 +1820,41 @@ class Runner:
         self.wake.set()
 
     # ---------- loop ----------
+    STALL_LOG_S = 120
+
+    def _stall_loop(self):
+        """When one tick takes over 2 minutes, write to the log where it waits and what the database is doing.
+        (28 Dec 2026: nothing was sent for 40 minutes and the log said nothing.)"""
+        told = 0
+        while not self.stop.wait(15):
+            at, th = getattr(self, "_tick_at", None), getattr(self, "_loop_thread", None)
+            if not at or not th or now() - at < self.STALL_LOG_S or now() - told < self.STALL_LOG_S:
+                continue
+            told = now()
+            try:
+                frame = sys._current_frames().get(th.ident)
+                where = [f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in traceback.extract_stack(frame)
+                         if "dubstudio" in f.filename][-6:] if frame else ["?"]
+                print(f"scheduler: this pass runs since {now() - at:.0f} s, now at " + " > ".join(where), flush=True)
+                if getattr(self.db, "url", None):
+                    for r in self.db.q("SELECT EXTRACT(EPOCH FROM now()-query_start) AS s, wait_event_type AS w, query "
+                                       "FROM pg_stat_activity WHERE state='active' AND pid<>pg_backend_pid() "
+                                       "AND datname=current_database() ORDER BY query_start LIMIT 5"):
+                        print(f"scheduler: database {float(r['s'] or 0):.1f} s {r['w'] or 'cpu'}: "
+                              + " ".join(str(r["query"]).split())[:220], flush=True)
+            except Exception as ex:
+                print(f"scheduler: stall log failed: {ex}", flush=True)
+
     def _loop(self):
+        self._loop_thread = threading.current_thread()
+        threading.Thread(target=self._stall_loop, daemon=True, name="stall-log").start()
         while not self.stop.is_set():
+            self._tick_at = None
             if not self._is_leader():
                 self._leading = False
                 self.stop.wait(3)
                 continue
+            self._tick_at = now()
             if not self._leading:
                 try:
                     self._on_lead()
@@ -1835,6 +1865,7 @@ class Runner:
                 self._tick()
             except Exception:
                 traceback.print_exc()
+            self._tick_at = None
             self.wake.wait(0.5); self.wake.clear()
 
     def _maybe_daily_cleanup(self):
