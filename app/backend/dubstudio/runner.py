@@ -1,6 +1,7 @@
 """Job runner: runs each episode's step graph in background threads, with resource slots, live progress,
 cancel / retry, and resume after a restart (the pipeline tools continue where they stopped)."""
 import hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback
+from contextlib import contextmanager
 from pathlib import Path
 from .config import cfg
 from .db import now
@@ -640,13 +641,41 @@ class Runner:
                 ids.append(r["id"])
         return ids
 
+    JOB_COLS = "step, status, message, resource, ord, needs"
+
+    @contextmanager
+    def _jobs_once(self):
+        """Inside this block the jobs of the working episodes are read once, in one query.
+
+        Deciding whether the next episode fits asked for each of the 50 working episodes several times: about 500
+        queries for one episode in the line, and the database could not keep up (28 Dec 2026)."""
+        memo = self.__dict__.setdefault("_jobs_memo", threading.local())
+        if getattr(memo, "jobs", None) is not None:
+            yield memo.jobs
+            return
+        jobs = {r["id"]: [] for r in self.db.q("SELECT id FROM episodes WHERE status='processing'")}
+        cols = ", ".join("j." + c.strip() for c in self.JOB_COLS.split(","))
+        for r in self.db.q(
+                f"SELECT j.episode_id, {cols} FROM jobs j JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE "
+                f"episode_id IN (SELECT id FROM episodes WHERE status='processing') GROUP BY episode_id) m "
+                f"ON j.episode_id=m.episode_id AND j.run=m.r ORDER BY j.episode_id, j.ord, j.id"):
+            jobs.setdefault(r.pop("episode_id"), []).append(r)
+        memo.jobs = jobs
+        try:
+            yield jobs
+        finally:
+            memo.jobs = None
+
     def _jobs_for_run(self, ep_id):
+        memo = getattr(self.__dict__.get("_jobs_memo"), "jobs", None)
+        if memo is not None and ep_id in memo:
+            return memo[ep_id]
         run = self.latest_run(ep_id)
-        if not run:
-            return []
-        return self.db.q(
-            "SELECT step, status, message, resource, ord, needs FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id",
-            (ep_id, run))
+        rows = self.db.q(f"SELECT {self.JOB_COLS} FROM jobs WHERE episode_id=? AND run=? ORDER BY ord, id",
+                         (ep_id, run)) if run else []
+        if memo is not None:
+            memo[ep_id] = rows
+        return rows
 
     def _using_a_machine(self, jobs):
         """True when this episode still owns a website thread packing or a box that is not already RunPod's."""
@@ -702,6 +731,10 @@ class Runner:
         return msg == "STEP wait_review" or msg.startswith("ready for review")
 
     def _release_person_gates(self):
+        with self._jobs_once():
+            return self._release_person_gates_now()
+
+    def _release_person_gates_now(self):
         """Move black-gap review / Check matching off Processing and pull the next queued episode."""
         released = 0
         for row in self.db.q("SELECT id FROM episodes WHERE status='processing'"):
@@ -901,6 +934,10 @@ class Runner:
             self._set(j, status="waiting", progress=0, message="idle boxes are free; sending again")
 
     def _yield_unsent_visits(self):
+        with self._jobs_once():
+            return self._yield_unsent_visits_now()
+
+    def _yield_unsent_visits_now(self):
         """Park processing episodes with no in-flight farm visit so they do not fill max_active empty."""
         extra = []
         for row in self.db.q("SELECT id, number FROM episodes WHERE status='processing' ORDER BY number, id"):
@@ -987,6 +1024,10 @@ class Runner:
         return True
 
     def _enforce_cap(self):
+        with self._jobs_once():
+            return self._enforce_cap_now()
+
+    def _enforce_cap_now(self):
         """Park overflow per farm. Split pools: renders do not consume the other-CPU episode cap.
 
         An episode already on a machine keeps its slot. The free slots go to the lowest episode
@@ -1110,6 +1151,10 @@ class Runner:
             (ep_id, run)))
 
     def start_next(self):
+        with self._jobs_once():
+            return self._start_next_now()
+
+    def _start_next_now(self):
         """A slot came free: take the oldest episode out of the line (never more than max_active at once).
 
         An episode queued from Render or Retry already has its jobs (resume=1): set it to processing.
@@ -1168,6 +1213,7 @@ class Runner:
                 except Exception:
                     pass
                 self.create_run(nxt["id"])
+                self._jobs_memo.jobs.pop(nxt["id"], None)      # new run, new jobs
                 self.db.update("episodes", nxt["id"], queued=front, resume=None)
                 sj = self._next_startable(self._jobs_for_run(nxt["id"]))
                 pk = cloud.pack_kind((sj or {}).get("step"))
