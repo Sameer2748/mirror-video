@@ -696,7 +696,7 @@ def test_gpu_waiting_for_a_machine_does_not_block_other_face_maps(tmp_path, monk
     assert b_job in started
 
 
-def test_move_to_front_changes_only_the_named_waiting_episodes(tmp_path, monkeypatch):
+def test_move_to_front_changes_only_the_named_episodes(tmp_path, monkeypatch):
     monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
     db = DB(tmp_path / "t.db")
     sid = _show(db, tmp_path)
@@ -707,8 +707,31 @@ def test_move_to_front_changes_only_the_named_waiting_episodes(tmp_path, monkeyp
     r = Runner(db)
     r._keep_awake = lambda on: None
     r.start_next = lambda: None
-    assert r.move_to_front([d, run, b])["moved"] == [d, b]
+    assert r.move_to_front([d, run, b])["moved"] == [d, run, b]
     assert [x["id"] for x in db.q("SELECT id FROM episodes WHERE status='queued' ORDER BY queued, id")] == [d, b, a, c]
     assert db.one("SELECT status FROM episodes WHERE id=?", (run,))["status"] == "processing"
     assert db.one("SELECT resume FROM episodes WHERE id=?", (d,))["resume"] == 1
     assert [db.one("SELECT queued FROM episodes WHERE id=?", (e,))["queued"] for e in (a, c)] == [100.0, 102.0]
+
+
+def test_episode_status_is_the_same_with_one_light_query(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    r = Runner(db)
+    r._keep_awake = lambda on: None
+    r.start_next = lambda: None
+    r._cloud_upload = lambda eid: None
+    monkeypatch.setattr("dubstudio.runner.storage.clean_scratch", lambda *a, **k: None)
+    cases = [("processing", [("a", "done"), ("b", "skipped")], "done"), ("failed", [("a", "waiting"), ("b", "failed")], "processing"),
+             ("processing", [("a", "done"), ("review", "needs_input")], "review"),
+             ("review", [("lip", "needs_input"), ("review", "needs_input")], "needs_input"),
+             ("processing", [("a", "failed"), ("b", "blocked")], "failed"), ("review", [("a", "running"), ("b", "failed")], "processing"),
+             ("processing", [("a", "done"), ("b", "cancelled")], "cancelled"), ("review", [], "review")]
+    ids = []
+    for n, (st, jobs, _new) in enumerate(cases, 1):
+        e = _ep(db, sid, tmp_path, n, st); ids.append(e)
+        for k, (step, js) in enumerate(jobs):
+            _job(db, e, step, js, k)
+    r._episode_status()
+    assert [db.one("SELECT status FROM episodes WHERE id=?", (e,))["status"] for e in ids] == [c[2] for c in cases]

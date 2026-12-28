@@ -1571,10 +1571,19 @@ def process(eid: int):
     return {**_episode_full(eid), **out}          # `queued` here means "waiting its turn", not the episode's column
 
 
+_QUEUE_LOCK, _QUEUE_SEEN = threading.Lock(), {"at": 0.0, "view": None}
+
+
 @app.get("/api/queue")
 def queue():
     """The line of episodes: what is being worked on now, and who is next."""
-    return runner().queue_view(db())
+    if not getattr(db(), "url", None):
+        return runner().queue_view(db())
+    # Every open page asks for this. One answer serves them all for 10 s.
+    with _QUEUE_LOCK:
+        if time.time() - _QUEUE_SEEN["at"] > 10:
+            _QUEUE_SEEN.update(view=runner().queue_view(db()), at=time.time())
+        return _QUEUE_SEEN["view"]
 
 
 @app.post("/api/queue/pause")

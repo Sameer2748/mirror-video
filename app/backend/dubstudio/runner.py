@@ -587,18 +587,22 @@ class Runner:
         self.start_next()
         return {"lined": len(ids), "from_scratch": len(scratch)}
 
+    FRONT = 1e9          # `queued` below this is a place at the front, not a time
+
     def move_to_front(self, ids):
-        """These waiting episodes go first, in this order. Nothing else changes: running episodes keep
-        running, the rest of the line keeps its order, and each one continues from the step it is on."""
-        row = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
-        first = float((row or {}).get("q") or now()) - 1
+        """These episodes go first, in this order: next out of the line, and next to get a free machine. Nothing
+        else changes: running episodes keep running and the rest of the line keeps its order. Each one continues
+        from the step it is on."""
+        row = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE queued IS NOT NULL AND queued < ? "
+                          "AND status IN ('queued','processing')", (self.FRONT,))
+        first = float((row or {}).get("q") or 1e6) - len(ids)
         moved = []
         for i, eid in enumerate(ids):
             ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
-            if ep and ep["status"] == "queued":
-                self.db.update("episodes", eid, queued=first + i * 0.001, updated=now())
+            if ep and ep["status"] in ("queued", "processing"):
+                self.db.update("episodes", eid, queued=first + i, updated=now())
                 moved.append(eid)
-        self.start_next()
+        self.wake.set()                      # the next tick lets them in; start_next here made the request time out
         return {"moved": moved}
 
     # ---------- the queue: episodes take their turn (docs/09 §4) ----------
@@ -1136,6 +1140,8 @@ class Runner:
                     return
                 skipped.add(nxt["id"])
                 continue
+            # moved to the front: it keeps that place until a machine takes it
+            front = nxt["queued"] if (nxt.get("queued") or self.FRONT) < self.FRONT else None
             lane = self._episode_lane(nxt["id"])
             if lane and not self._lane_has_room(lane):
                 if hold_the_line:
@@ -1144,7 +1150,7 @@ class Runner:
                 continue
             # resume=1 with zero jobs used to mark Processing and never create a run (KOTU FR 1–8).
             if self.latest_run(nxt["id"]) and (nxt.get("resume") or self._run_still_open(nxt["id"])):
-                self.db.update("episodes", nxt["id"], status="processing", queued=None, resume=None, updated=now())
+                self.db.update("episodes", nxt["id"], status="processing", queued=front, resume=None, updated=now())
                 bus.publish("episode_status", nxt["id"], status="processing")
                 sj = self._next_startable(self._jobs_for_run(nxt["id"]))
                 pk = cloud.pack_kind((sj or {}).get("step"))
@@ -1161,7 +1167,7 @@ class Runner:
                 except Exception:
                     pass
                 self.create_run(nxt["id"])
-                self.db.update("episodes", nxt["id"], queued=None, resume=None)
+                self.db.update("episodes", nxt["id"], queued=front, resume=None)
                 sj = self._next_startable(self._jobs_for_run(nxt["id"]))
                 pk = cloud.pack_kind((sj or {}).get("step"))
                 if pk:
@@ -1187,12 +1193,23 @@ class Runner:
                     f"GROUP BY j.episode_id", ids):
                 agg_by[r["episode_id"]] = r
             for j in d.q(
-                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.resource, j.needs, j.ord, j.params FROM jobs j "
+                    f"SELECT j.episode_id, j.step, j.status, j.progress, j.message, j.resource, j.needs, j.ord, j.id, "
+                    f"CASE WHEN j.status IN ('waiting','blocked') THEN NULL ELSE j.params END AS params FROM jobs j "
                     f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN ({ph}) "
                     f"GROUP BY episode_id) m ON j.episode_id=m.episode_id AND j.run=m.r "
                     f"WHERE j.status IN ('running','needs_input','failed','waiting','blocked') "
                     f"ORDER BY j.episode_id, j.ord", ids):
                 jobs_by.setdefault(j["episode_id"], []).append(j)
+            # Parameters are the heavy part of a row. A waiting step only needs them for its label, so only the
+            # first waiting one is read (300 episodes in line x 30 steps was most of the database's work).
+            first = {}
+            for js in jobs_by.values():
+                j = next((x for x in js if x["status"] == "waiting"), None)
+                if j:
+                    first[j["id"]] = j
+            if first:
+                for r in d.q(f"SELECT id, params FROM jobs WHERE id IN ({','.join('?' * len(first))})", list(first)):
+                    first[r["id"]]["params"] = r["params"]
         out = []
         from .visits import live_for_jobs, display_status
         from . import cloud as _cloud
@@ -1978,7 +1995,8 @@ class Runner:
         self._reap_excess_one_cpu_packs()
         if episode_cpu.one_cpu_on():
             ids = [r["id"] for r in self.db.q(
-                "SELECT id FROM episodes WHERE status='processing' ORDER BY queued, number, id")]
+                "SELECT id FROM episodes WHERE status='processing' "
+                "ORDER BY CASE WHEN queued IS NULL THEN 1 ELSE 0 END, queued, number, id")]
         else:
             ids = list(episode_cpu.episode_ids())
         packing = getattr(self, "_one_cpu_packing", None)
@@ -2110,12 +2128,10 @@ class Runner:
 
         Put it back to processing. The watcher can then mark the episode done."""
         from . import cloud
-        for row in self.db.q("SELECT id FROM episodes WHERE status='queued'"):
-            jobs = self.db.q(
-                "SELECT * FROM jobs WHERE episode_id=? AND status='running'", (row["id"],))
-            if any(cloud.job_on_a_machine(j) for j in jobs):
-                self.db.update("episodes", row["id"], status="processing", queued=None,
-                               resume=1, updated=now())
+        jobs = self.db.q("SELECT j.* FROM jobs j JOIN episodes e ON e.id=j.episode_id "
+                         "WHERE j.status='running' AND e.status='queued'")
+        for eid in sorted({j["episode_id"] for j in jobs if cloud.job_on_a_machine(j)}):
+            self.db.update("episodes", eid, status="processing", queued=None, resume=1, updated=now())
 
     def _tick(self):
         # Finished episodes must drop to done and free a slot before we pack or admit anyone else.
@@ -2338,31 +2354,54 @@ class Runner:
         self._yield_unsent_visits()
         self._episode_status()
 
+    @staticmethod
+    def _status_from(js):
+        """The episode's status from its jobs ({step, status}); None without jobs."""
+        st = [x["status"] for x in js]
+        if not st:
+            return None
+        if all(s in DONE for s in st):
+            return "done"
+        if "running" in st:
+            # A retried render is on a machine even if an old transitions row is still failed.
+            return "processing"
+        if "needs_input" in st:
+            waiting = [x["step"] for x in js if x["status"] == "needs_input"]
+            return "review" if waiting == ["review"] else "needs_input"
+        if "waiting" in st:
+            # Retry armed the step; a later failed row must not keep the episode Failed.
+            return "processing"
+        if "failed" in st:
+            return "failed"
+        if all(s in DONE | {"cancelled", "blocked"} for s in st):
+            return "cancelled"
+        return "processing"
+
     def _episode_status(self):
-        for e in self.db.q("SELECT id, status FROM episodes WHERE status IN ('processing','needs_input','review','failed','cancelled')"):
-            run = self.latest_run(e["id"])
-            self._skip_stale_one_cpu_fails(e["id"], run)
-            js = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?", (e["id"], run))
-            st = [x["status"] for x in js]
-            if not st:
+        """Runs several times per tick. It used to load every job of every review / failed / cancelled episode, one
+        episode at a time; with 0.1 CPU on the database that kept it at 100% and nothing was sent for 40 minutes
+        (28 Dec 2026). Now one light query says which episodes may have changed, and only those are read."""
+        open_ = "('processing','needs_input','review','failed','cancelled')"
+        by_ep = {}
+        for r in self.db.q(
+                f"SELECT j.episode_id, j.status, COUNT(*) AS n, MIN(j.step) AS step FROM jobs j "
+                f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN "
+                f"(SELECT id FROM episodes WHERE status IN {open_}) GROUP BY episode_id) m "
+                f"ON j.episode_id=m.episode_id AND j.run=m.r GROUP BY j.episode_id, j.status"):
+            step = r["step"] if r["n"] == 1 else None
+            by_ep.setdefault(r["episode_id"], []).append({"step": step, "status": r["status"]})
+        for e in self.db.q(f"SELECT id, status FROM episodes WHERE status IN {open_}"):
+            rows = by_ep.get(e["id"]) or []
+            failed = any(x["status"] == "failed" for x in rows)
+            if not failed and self._status_from(rows) in (None, e["status"]):
                 continue
-            if st and all(s in DONE for s in st):
-                new = "done"
-            elif "running" in st:
-                # A retried render is on a machine even if an old transitions row is still failed.
-                new = "processing"
-            elif "needs_input" in st:
-                waiting = [x["step"] for x in js if x["status"] == "needs_input"]
-                new = "review" if waiting == ["review"] else "needs_input"
-            elif "waiting" in st:
-                # Retry armed the step; a later failed row must not keep the episode Failed.
-                new = "processing"
-            elif "failed" in st:
-                new = "failed"
-            elif all(s in DONE | {"cancelled", "blocked"} for s in st):
-                new = "cancelled"
-            else:
-                new = "processing"
+            run = self.latest_run(e["id"])
+            if failed:
+                self._skip_stale_one_cpu_fails(e["id"], run)
+            js = self.db.q("SELECT step, status FROM jobs WHERE episode_id=? AND run=?", (e["id"], run))
+            new = self._status_from(js)
+            if new is None:
+                continue
             if new != e["status"]:
                 self.db.update("episodes", e["id"], status=new, updated=now())
                 bus.publish("episode_status", e["id"], status=new)
