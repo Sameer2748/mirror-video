@@ -2413,7 +2413,7 @@ class Runner:
         episode at a time; with 0.1 CPU on the database that kept it at 100% and nothing was sent for 40 minutes
         (28 Dec 2026). Now one light query says which episodes may have changed, and only those are read."""
         open_ = "('processing','needs_input','review','failed','cancelled')"
-        by_ep = {}
+        by_ep, freed = {}, None
         for r in self.db.q(
                 f"SELECT j.episode_id, j.status, COUNT(*) AS n, MIN(j.step) AS step FROM jobs j "
                 f"JOIN (SELECT episode_id, MAX(run) AS r FROM jobs WHERE episode_id IN "
@@ -2445,10 +2445,14 @@ class Runner:
                     except Exception:
                         pass
                 if new in ("done", "failed", "cancelled", "review", "needs_input"):
-                    try:
-                        self.start_next()          # this episode has let the machine go: the next in the line starts
-                    except Exception as ex:
-                        print(f"start_next after {new} episode {e['id']}: {ex}", flush=True)
+                    freed = e["id"]
+        # Once per pass, not once per episode: a fresh start clears old files first, and after a stall 20 of them in a
+        # row held the scheduler for many minutes before any job was sent.
+        if freed:
+            try:
+                self.start_next()          # these episodes have let the machine go: the next in the line starts
+            except Exception as ex:
+                print(f"start_next after episode {freed}: {ex}", flush=True)
 
     def _cloud_upload(self, eid):
         """A finished episode's deliverables go up to R2 by themselves (switch off with R2_AUTO_UPLOAD=false)."""
