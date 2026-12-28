@@ -587,6 +587,20 @@ class Runner:
         self.start_next()
         return {"lined": len(ids), "from_scratch": len(scratch)}
 
+    def move_to_front(self, ids):
+        """These waiting episodes go first, in this order. Nothing else changes: running episodes keep
+        running, the rest of the line keeps its order, and each one continues from the step it is on."""
+        row = self.db.one("SELECT MIN(queued) AS q FROM episodes WHERE status='queued' AND queued IS NOT NULL")
+        first = float((row or {}).get("q") or now()) - 1
+        moved = []
+        for i, eid in enumerate(ids):
+            ep = self.db.one("SELECT status FROM episodes WHERE id=?", (eid,))
+            if ep and ep["status"] == "queued":
+                self.db.update("episodes", eid, queued=first + i * 0.001, updated=now())
+                moved.append(eid)
+        self.start_next()
+        return {"moved": moved}
+
     # ---------- the queue: episodes take their turn (docs/09 §4) ----------
     @staticmethod
     def max_active():
