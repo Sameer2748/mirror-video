@@ -1974,6 +1974,16 @@ def fetch_smooth(cfg, work, segs, fps, url, wait_s):
           + (f"; {len(left)} play the plain way" if left else ""), flush=True)
 
 
+def piece_ranges(n, per, fps):
+    """[(first frame, end frame)] of the pieces a long video is worked on in. A last piece under one second joins the
+    piece before it: a joined video can end 1-2 frames before its frame count says, so a 1-frame piece past the last
+    full minute had no picture at all and the step failed on every retry (WBT FR DE 83: 12001 frames)."""
+    out = [(k, min(k + per, n)) for k in range(0, n, per)]
+    if len(out) > 1 and out[-1][1] - out[-1][0] < fps:
+        out[-2:] = [(out[-2][0], n)]
+    return out
+
+
 def segment_mp4_ready(path, sig=None):
     """A leftover .ok from another rented machine is not enough: the mp4 itself has to be here."""
     if not os.path.isfile(path) or os.path.getsize(path) < 64:
@@ -2490,7 +2500,7 @@ def cmd_subs(a):
     st = os.stat(video)
     base_sig = hashlib.md5(json.dumps([state.tolist(), [[c.start_ms, c.end_ms, c.text] for c in cues], font_path, a.size, y0, y1,
                                        st.st_size, int(st.st_mtime), FPS]).encode()).hexdigest()
-    cf = round(a.chunk * FPS); chunks = [(k * cf, min((k + 1) * cf, n)) for k in range(math.ceil(n / cf))]
+    chunks = piece_ranges(n, round(a.chunk * FPS), FPS)
     t_stop = time.time() + a.max_seconds
     def job(k):
         f0, f1 = chunks[k]; out = os.path.join(d, f"part{k:03d}.mp4"); sig = f"{base_sig}|{f0}|{f1}"
@@ -3031,7 +3041,7 @@ def cmd_transitions(a):
     st_ = os.stat(src)
     sig0 = hashlib.md5(json.dumps([plan, a.length, st_.st_size, int(st_.st_mtime), FPS, n,
                                    hide_z, "clip-window-zoom", "clip-frame"]).encode()).hexdigest()
-    cf = round(a.chunk * FPS); chunks = [(k * cf, min((k + 1) * cf, n)) for k in range(math.ceil(n / cf))]
+    chunks = piece_ranges(n, round(a.chunk * FPS), FPS)
     t_stop = time.time() + a.max_seconds
     def job(k):
         f0, f1 = chunks[k]; p = os.path.join(d, f"part{k:03d}.mp4"); sig = f"{sig0}|{f0}|{f1}"

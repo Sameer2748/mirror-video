@@ -144,8 +144,10 @@ def burn(video, srt, out, work, offset=0.0, chunk=60, max_seconds=140, font=None
         print(f"saved overlay movie ({time.time() - T0:.0f}s)")
     # 4. overlay in chunks (frame-exact) onto the clean video
     nf = round(end * fps); per = round(chunk * fps); parts = []
-    for k, f0 in enumerate(range(0, nf, per)):
-        f1 = min(f0 + per, nf); part = f"{W}/part{k:03d}.mp4"; parts.append(part)
+    starts = list(range(0, nf, per))
+    if len(starts) > 1 and nf - starts[-1] < fps: starts.pop()      # no tiny last piece (dubstitch.piece_ranges)
+    for k, f0 in enumerate(starts):
+        f1 = starts[k + 1] if k + 1 < len(starts) else nf; part = f"{W}/part{k:03d}.mp4"; parts.append(part)
         if os.path.exists(part + ".ok"): continue
         if time.time() - T0 > max_seconds: print("not finished -- run again (it resumes)"); sys.exit(3)
         run(["ffmpeg", "-y", "-v", "error", "-ss", f"{f0 / fps:.6f}", "-i", video, "-ss", f"{f0 / fps:.6f}", "-i", mov,
