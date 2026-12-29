@@ -39,6 +39,8 @@ def url_ok(u: str, *, allow_file=False):
         return "bad URL"
     if p.scheme.lower() == "file" and allow_file:
         return None
+    if not p.scheme:
+        return f"'{u}' is a file name, not a link, and there is no link under it"
     if p.scheme.lower() not in {"https", "http"}:
         return f"scheme {p.scheme!r} is not allowed"
     host = (p.hostname or "").lower()
@@ -72,7 +74,25 @@ def _rows(data: bytes, name: str, tab: str | None):
     from openpyxl import load_workbook
     wb = load_workbook(io.BytesIO(data), data_only=True)
     ws = wb[tab] if tab and tab in wb.sheetnames else wb[wb.sheetnames[0]]
-    rows = [[_cell(c) for c in row] for row in ws.iter_rows(values_only=True)]
+    # A Drive file pasted in Google Sheets shows only its name; the link is under it. Read as the Mirror Video sheet does.
+    # Only video and srt cells: a link under an episode number must not replace the number.
+    from ..linksheet import _resolved_cell, _sheet_hyperlinks
+    extra = _sheet_hyperlinks(ws)
+    formulas = load_workbook(io.BytesIO(data), data_only=False)
+    fs = formulas[ws.title]
+    rows, links = [], set()
+    for n, row in enumerate(ws.iter_rows()):
+        vals = [_cell(c.value) for c in row]
+        if n == 0:
+            links = {i for i, h in enumerate(vals) if _HEADER.get(_norm_header(h)) in ("video", "srt")}
+        else:
+            for i in links:
+                if i < len(row) and not urlparse(vals[i]).scheme:
+                    link = _resolved_cell(fs[row[i].coordinate], extra)
+                    if link.lower().startswith(("http://", "https://")):
+                        vals[i] = link
+        rows.append(vals)
+    formulas.close()
     wb.close()
     return rows
 
