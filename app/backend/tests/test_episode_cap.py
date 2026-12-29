@@ -752,3 +752,19 @@ def test_a_front_episode_keeps_its_place_when_it_is_parked(tmp_path, monkeypatch
     db.update("episodes", line, status="done")
     db.update("episodes", other, status="done")
     assert r._behind_the_line() >= r.FRONT
+
+
+def test_a_finished_episode_is_not_sent_back_to_the_line_before_publish(tmp_path, monkeypatch):
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    monkeypatch.setattr("dubstudio.episode_cpu.one_cpu_on", lambda: True)
+    db = DB(tmp_path / "t.db")
+    sid = _show(db, tmp_path)
+    ended, tidy, unsent = (_ep(db, sid, tmp_path, n, "processing") for n in (1, 2, 3))
+    for eid, steps in ((ended, (("check", "done"), ("notes", "waiting"), ("publish", "waiting"), ("cleanup", "waiting"))),
+                       (tidy, (("check", "done"), ("notes", "done"), ("publish", "running"), ("cleanup", "waiting"))),
+                       (unsent, (("ingest", "done"), ("mksrt_dub", "waiting"), ("publish", "waiting")))):
+        for i, (step, st) in enumerate(steps):
+            _job(db, eid, step, st, i)
+    Runner(db)._yield_unsent_visits()
+    st = {e["id"]: e["status"] for e in db.q("SELECT id, status FROM episodes")}
+    assert (st[ended], st[tidy], st[unsent]) == ("processing", "processing", "queued")
