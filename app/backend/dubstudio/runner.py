@@ -898,7 +898,9 @@ class Runner:
             if any((j.get("status") == "failed") for j in jobs or []):
                 return False
             left = {j.get("step") for j in jobs or [] if j.get("status") not in DONE}
-            if left and left <= self.LAST_STEPS:
+            # Nothing left either: `_episode_status` closes it next. Parking it first kept HIH 17/23 (all 41 steps done)
+            # going between the line and Processing for an hour, never marked done (29 Dec 2026).
+            if jobs and left <= self.LAST_STEPS:
                 return False
             for j in jobs or []:
                 if cloud.job_on_a_machine(j):

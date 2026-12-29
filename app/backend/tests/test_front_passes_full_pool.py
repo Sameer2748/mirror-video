@@ -45,3 +45,15 @@ def test_only_a_few_front_episodes_pass_at_once(tmp_path, monkeypatch):
     r.move_to_front(eps)
     r.start_next(); r._kick_one_cpu()
     assert sent == eps[:Runner.FRONT_PASS]
+
+
+def test_a_finished_episode_in_the_line_is_closed_not_parked_again(tmp_path, monkeypatch):
+    db, r, eps, _ = _site(tmp_path, monkeypatch, 1)
+    db.x("UPDATE jobs SET status='done'") if hasattr(db, "x") else [
+        db.update("jobs", j["id"], status="done") for j in db.q("SELECT id FROM jobs")]
+    r._cloud_upload = lambda eid: None
+    monkeypatch.setattr("dubstudio.storage.clean_scratch", lambda *a, **k: None)
+    db.update("episodes", eps[0], status="processing")
+    r._yield_unsent_visits(); r._episode_status()
+    assert db.one("SELECT status FROM episodes WHERE id=?", (eps[0],))["status"] == "done"
+    assert r._should_park_unsent([]) is True
