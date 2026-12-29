@@ -865,6 +865,10 @@ class Runner:
                 return True
         return False
 
+    # Done by the website in seconds, no machine needed. A finished episode used to go to the back of the line
+    # before each of these and waited 2 to 3.5 hours to be marked done (28 Dec 2026, 450 in the line).
+    LAST_STEPS = frozenset(("notes", "publish", "cleanup"))
+
     def _should_park_unsent(self, jobs):
         """Empty farm chips must not sit in Working. Website-only visits may keep processing."""
         from . import cloud
@@ -875,6 +879,9 @@ class Runner:
             if self._person_gate_kind(jobs):
                 return False
             if any((j.get("status") == "failed") for j in jobs or []):
+                return False
+            left = {j.get("step") for j in jobs or [] if j.get("status") not in DONE}
+            if left and left <= self.LAST_STEPS:
                 return False
             for j in jobs or []:
                 if cloud.job_on_a_machine(j):
