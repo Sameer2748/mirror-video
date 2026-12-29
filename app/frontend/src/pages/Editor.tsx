@@ -79,6 +79,8 @@ type Snap = { clips: Clip[]; approved: string[]; subs: Subs; v2: Clip[]; opening
 type Tool = "select" | "razor" | "slip";
 
 const FRAME = 1000 / 29.97;
+const VIEW_SPEEDS = [1, 1.25, 1.5, 2];                      // how fast the program monitor plays; viewing only, never saved
+const VIEW_KEYS = [" ", "ArrowLeft", "ArrowRight", "j", "J", "k", "K", "l", "L", "n", "N", "Home", "End"];   // work in full screen
 const MIN_SLOT = 120;
 const fmt = (ms: number, dec = 1) => {
   const neg = ms < 0; ms = Math.abs(ms); const s = ms / 1000; const m = Math.floor(s / 60);
@@ -653,6 +655,10 @@ export default function Editor() {
   });
   const act = useRef(0);                 // which player is visible
   const vClip = useRef<string[]>(["", ""]);   // clip id each player is parked on
+  // viewing speed: the dub audio (the clock) runs this much faster and every picture player's own rate is multiplied by it
+  const [viewSpeed, setViewSpeed] = useState(1);
+  const viewRef = useRef(1); viewRef.current = viewSpeed;
+  const setRate = (m: HTMLMediaElement | null) => { if (m) { m.preservesPitch = true; m.defaultPlaybackRate = m.playbackRate = viewRef.current; } };   // default: kept when the file loads again
   const lastFix = useRef(0);
   const swapAt = useRef(0);              // last clip change: seeking here is normal, do not pause the voice
   const playheadEl = useRef<HTMLDivElement>(null);
@@ -711,7 +717,7 @@ export default function Editor() {
       if (play) {
         if (v.paused && !v.ended) v.play().catch(() => {});
         if (Math.abs(err) > 0.3 && !v.seeking) v.currentTime = want;
-        const rate = Math.abs(err) > 0.015 ? clamp(1 - clamp(err * 2, -0.25, 0.25), 0.5, 1.5) : 1;
+        const rate = Math.abs(err) > 0.015 ? clamp(1 - clamp(err * 2, -0.25, 0.25), 0.5, 1.5) * viewRef.current : viewRef.current;
         if (Math.abs(v.playbackRate - rate) > 0.001) v.playbackRate = rate;
       } else { if (!v.paused) v.pause(); if (Math.abs(err) > 0.02) v.currentTime = want; }
       if (v.seeking && Math.abs(err) > 0.1) { v.classList.add("hidden"); continue; }
@@ -751,7 +757,7 @@ export default function Editor() {
       const sp = (c.s1! - c.s0!) / Math.max(c.t1 - c.t0, 1);
       const clipLo = (c.s0! || 0) / 1000, clipHi = Math.max(clipLo, (c.s1! || 0) / 1000 - 1 / 30);
       const want = clamp((c.s0! + (t - c.t0) * sp) / 1000 + (play ? leadOf(I) : 0), clipLo, clipHi);
-      const base = clamp(sp, 0.0625, 16); let rate = base;
+      const base = clamp(sp * viewRef.current, 0.0625, 16); let rate = base;
       if (play) {
         if (I.paused) I.play().catch(() => {});
         const err = I.currentTime - want, now = performance.now();
@@ -787,7 +793,7 @@ export default function Editor() {
     V.classList.remove("hidden"); S.classList.add("hidden");
     // drift correction (design: "Preview without rendering"): a small speed nudge pulls the picture back within a
     // frame without a visible jump; only a big miss (a stall, a seek) jumps straight to the right frame
-    const base = clamp(sp, 0.0625, 16);
+    const base = clamp(sp * viewRef.current, 0.0625, 16);
     let rate = base;
     if (play) {
       // Hold the last in-clip frame. The source file continues after s1; without a clamp the monitor
@@ -847,12 +853,12 @@ export default function Editor() {
         if (!alive) return;
         const A = audio.current; const smooth = now - last < 120; last = now;   // only learn from smooth display
         if (A && !A.paused && smooth && !holding.current && !v.classList.contains("hidden")) {
-          const at = A.currentTime * 1000 + (meta.expectedDisplayTime - now);
+          const at = A.currentTime * 1000 + (meta.expectedDisplayTime - now) * viewRef.current;
           const ps = flatRef.current; const q = ps[findClip(ps, at)];
           if (q && !q.gap && at - q.t0 > 150 && q.t1 - at > 150) {
             const sp = (q.s1! - q.s0!) / Math.max(q.t1 - q.t0, 1);
             const err = meta.mediaTime - (q.s0! + (at - q.t0) * sp) / 1000;      // + = shown frame ahead of the voice
-            if (Math.abs(err) < 0.3) lead.current.set(v, clamp(leadOf(v) - err / 4, 0, 0.25));
+            if (Math.abs(err) < 0.3) lead.current.set(v, clamp(leadOf(v) - err / 4, 0, 0.25 * viewRef.current));
           }
         }
         (v as any).requestVideoFrameCallback(cb);
@@ -873,6 +879,7 @@ export default function Editor() {
   const openV = useRef<HTMLVideoElement>(null);
   const openRun = useRef(0);                                  // > 0 while it plays
   const [opPlay, setOpPlay] = useState(false);
+  useEffect(() => { setRate(audio.current); setRate(openV.current); }, [viewSpeed, data]); // eslint-disable-line
   const stopOpening = () => {
     if (!openRun.current) return;
     cancelAnimationFrame(openRun.current); openRun.current = 0; setOpPlay(false);
@@ -893,7 +900,7 @@ export default function Editor() {
       if (t >= b - 0.015 && !V.seeking) { stopOpening(); then?.(); return; }
       openRun.current = requestAnimationFrame(tick);
     };
-    paintMotion(V, undefined, 1, hideZoom); V.src = videoUrl; V.currentTime = a; setOpPlay(true); openRun.current = requestAnimationFrame(tick);
+    paintMotion(V, undefined, 1, hideZoom); setRate(V); V.src = videoUrl; V.currentTime = a; setOpPlay(true); openRun.current = requestAnimationFrame(tick);
     V.play().catch((e) => { stopOpening(); if (e.name !== "AbortError") say(`Cannot play the opening: ${e.message}`, true); });
   };
   useEffect(() => () => { cancelAnimationFrame(openRun.current); openRun.current = 0; }, []);
@@ -964,6 +971,18 @@ export default function Editor() {
   };
   useEffect(() => { if (data) setTimeout(() => showFrame(tRef.current, false), 300); }, [data]); // eslint-disable-line
   useEffect(() => { if (!playing) showFrame(tRef.current, false); }, [clips, v2, hideZoom, cutPlan]); // eslint-disable-line
+
+  // ---- full screen: the whole program box, so the subtitles and the control bar stay ----
+  const progPane = useRef<HTMLDivElement>(null);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const on = () => setFull(!!progPane.current && document.fullscreenElement === progPane.current);
+    document.addEventListener("fullscreenchange", on); return () => document.removeEventListener("fullscreenchange", on);
+  }, []);
+  const toggleFull = () => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else progPane.current?.requestFullscreen?.().catch((e) => say(`Full screen did not open: ${e.message}`, true));
+  };
 
   // ---- source monitor ----
   const srcVid = useRef<HTMLVideoElement>(null);
@@ -1330,8 +1349,13 @@ export default function Editor() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const cmd = e.metaKey || e.ctrlKey; const k = e.key;
+      const speedSel = (e.target as HTMLElement)?.classList?.contains("view-speed");   // Space still plays after picking a speed
+      if (tag === "INPUT" || tag === "TEXTAREA" || (tag === "SELECT" && !(speedSel && k === " "))) return;
+      if (full) {                                                         // the timeline is out of sight: no edits, only playing
+        if (k === "Escape") { toggleFull(); return; }
+        if (cmd || !VIEW_KEYS.includes(k) || (k.toLowerCase() === "l" && e.shiftKey)) return;
+      }
       const step = (ms: number) => { e.preventDefault(); if (playing) togglePlay(); seek(tRef.current + ms); };
       if (k === " ") { e.preventDefault(); togglePlay(); }
       else if (cmd && k.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
@@ -1604,7 +1628,7 @@ export default function Editor() {
         </div>
 
         {/* program monitor */}
-        <div className="pane">
+        <div className="pane prog-pane" ref={progPane}>
           <div className="pane-head">Program · timeline
             {busyNow.length > 0 && <span className="busy-note" title={`Running now: ${busyNow.map((b) => `${STEPNAME[b.step] || b.step} (${b.episode})`).join(", ")}.\nThe Mac is busy, so the preview may lag; if the picture falls behind, the voice waits for it. The rendered video is not affected.`}>
               ⚙ {STEPNAME[busyNow[0].step] || busyNow[0].step}<span className="wide-only"> running · preview may lag</span></span>}
@@ -1650,6 +1674,10 @@ export default function Editor() {
             <button className="icon-btn" onClick={() => seek(tRef.current + 5000)} title="Forward 5 s">⏩</button>
             <span className="big">{fmt(tShow, 2)}</span><span className="muted wide-only">/ {fmt(total, 1)}</span>
             <span className="grow" />
+            <select className="view-speed" value={viewSpeed} onChange={(e) => { setViewSpeed(Number(e.target.value)); e.target.blur(); }} title="Playback speed, for viewing only: the timeline and the rendered video do not change">
+              {VIEW_SPEEDS.map((x) => <option key={x} value={x}>{x}x</option>)}
+            </select>
+            <button className="icon-btn" onClick={toggleFull} title={full ? "Leave full screen (Esc)" : "Full screen"}>⛶</button>
             <button className="small" onClick={() => goFlag(-1)} title="Previous flag (⇧N)">◂<span className="wide-only"> Flag</span></button>
             <button className="small" onClick={() => goFlag(1)} title="Next flag (N)"><span className="wide-only">Flag </span>▸</button>
           </div>
