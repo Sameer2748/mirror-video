@@ -24,6 +24,7 @@ Standalone: numpy, opencv, rapidocr_onnxruntime (no dubstudio imports), so it ru
 """
 from __future__ import annotations
 
+import bisect
 import argparse
 import json
 import math
@@ -399,6 +400,64 @@ def card_fill(records, *, width, height):
         r["reason"], r["style"] = "card_from_episode", "card"
         changed += 1
     return changed
+
+STRIP_CARDS = 200         # a fixed strip needs this many measured cards ...
+STRIP_SAME = 0.8          # ... of which this share has the same left and right edge, whatever the text
+STRIP_GAP = 120           # frames: a label read below the strip hides the caption for at most this long
+
+
+def strip_fill(records, *, width, height):
+    """A video with one fixed subtitle strip: every caption on it gets the whole strip. -> frames changed
+
+    The strip keeps its width when the line is short. Its ends are then too far from the text for the edge check,
+    and a see-through strip (grey 206) is too dark for the white check, so only the words were masked. The ends
+    stayed, and MiniMax copied them into the well masked frames of the same 49-frame chunk (TRA US stills 219-222,
+    2026-12-29). A card that follows its text is never in the same place on most frames (0.32 at most in 69 cleaned
+    episodes, 0.92 or more with a fixed strip), so those videos are left alone."""
+    cards = [r for r in records if r.get("reason") == "card" and r.get("text_box") and r.get("rects")]
+    if len(cards) < STRIP_CARDS:
+        return 0
+    c = np.array([r["rects"][0] for r in cards], float)
+    t = np.array([r["text_box"] for r in cards], float)
+    left, right = np.median(c[:, 0]), np.median(c[:, 2])
+    tol = .012 * width
+    same = (np.abs(c[:, 0] - left) <= tol) & (np.abs(c[:, 2] - right) <= tol)
+    if same.mean() < STRIP_SAME:
+        return 0
+    up, down = np.median(t[same, 1] - c[same, 1]), np.median(c[same, 3] - t[same, 3])
+    bottom = np.median(c[same, 3])
+    left, right, bottom, mid = int(left), int(right), int(bottom), top_row(height)
+    changed = 0
+    tops, below = {}, []      # frame -> top of its strip; frames where only text under the strip was read
+    for r in records:
+        b = r.get("text_box")
+        if r.get("reason") not in ("card", "text_lines") or not b or not r.get("rects"):
+            continue
+        if b[1] > bottom - .02 * height:
+            below.append(r)
+            continue
+        # Text off the strip (a sign, a phone) is not this caption.
+        if b[0] < left or b[2] > right or abs(b[3] + down - bottom) > .04 * height:
+            continue
+        strip = [left, max(mid, int(b[1] - up)), right, bottom]
+        if r["reason"] == "card":
+            strip = _union([strip, *r["rects"]])
+        tops[r["frame"]] = strip[1]
+        if r["rects"] == [strip]:
+            continue
+        rest = [q for q in r["rects"] if q[0] < strip[0] or q[1] < strip[1] or q[2] > strip[2] or q[3] > strip[3]]
+        r["rects"], r["reason"], r["style"] = [strip, *rest], "fixed_strip", "card"
+        changed += 1
+    # A bottle label just under the strip was read instead of the caption (220, 72 frames): the strip is still there.
+    at = sorted(tops)
+    for r in below:
+        i = bisect.bisect(at, r["frame"])
+        if 0 < i < len(at) and at[i] - at[i - 1] <= STRIP_GAP:
+            strip = [left, min(tops[at[i - 1]], tops[at[i]]), right, bottom]
+            r["rects"], r["reason"], r["style"] = [strip, *r["rects"]], "fixed_strip", "card"
+            changed += 1
+    return changed
+
 
 DIM_EPISODE = 0.5         # share of the captions with a measured see-through box that makes it the video's caption style
 DIM_NEAR = 0.06           # ... with the same factor
@@ -870,7 +929,9 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
         raise SystemExit(f"{unread} of {len(records)} frames of the source could not be read")
     for r in records:
         r["t"] = round(r["frame"] / pr["fps"], 4)
-    card_fill(records, width=pr["width"], height=pr["height"])
+    strip = strip_fill(records, width=pr["width"], height=pr["height"])
+    if not strip:
+        card_fill(records, width=pr["width"], height=pr["height"])
     dim = dim_fill(records, width=pr["width"], height=pr["height"])
     classify(records, width=pr["width"], height=pr["height"])
     confirm_holds(video, records, width=pr["width"], height=pr["height"])
@@ -881,7 +942,7 @@ def build(video, out_dir, *, workers=None, frames=None, log=print):
     counts = Counter(r["status"] for r in records)
     summary = {"frames": len(records), "statuses": dict(counts), "seconds": round(time.time() - t0, 1),
                "workers": len(jobs), "needs_review": counts.get("review", 0), "carried_frames": carried,
-               "see_through_box_frames": dim}
+               "see_through_box_frames": dim, "fixed_strip_frames": strip}
     doc = {"version": VERSION, "source": os.path.basename(video), "probe": pr, "summary": summary,
            "settings": {"top_limit": TOP_LIMIT, "work_width": WORK_WIDTH, "det_side": DET_SIDE, "confident": CONFIDENT, "hold_gap": HOLD_GAP,
                         "hold_edge": HOLD_EDGE, "loosen_frac": LOOSEN_FRAC, "cut_diff": CUT_DIFF},
