@@ -187,7 +187,7 @@ function Sidebar({ me, onOut }: { me: User | null; onOut: () => void }) {
       <Link to="/" className="brand"><BrandMark /><span>Mirror Video<small>review · edit · render</small></span></Link>
       <NavLink to="/" end className="nav-item">◫ All shows</NavLink>
       <NavLink to="/shows/new" className="nav-item">＋ New show</NavLink>
-      {manas && <NavLink to="/cleanup" className="nav-item">▣ Cleaning</NavLink>}
+      <NavLink to="/cleanup" className="nav-item">▣ Cleaning</NavLink>
       {manas && <NavLink to="/cleanup/queue" className="nav-item">▤ Cleaning queue</NavLink>}
       {manas && <NavLink to="/renders" className="nav-item">▤ Render queue{active ? <><span className="grow" /><span className="chip chip-blue" style={{ padding: "1px 7px" }}>{active}</span></> : null}</NavLink>}
       {manas && <NavLink to="/account" className="nav-item">◉ Accounts</NavLink>}
@@ -245,11 +245,11 @@ export default function App() {
             <Route path="/shows/new" element={<NewShow />} />
             <Route path="/renders" element={isManas(me) ? <Renders /> : <Navigate to="/" replace />} />
             <Route path="/account" element={isManas(me) ? <Accounts me={me} onMe={setMe} /> : <Navigate to="/" replace />} />
-            <Route path="/cleanup" element={isManas(me) ? <Cleanup /> : <Navigate to="/" replace />} />
-            <Route path="/cleanup/new" element={isManas(me) ? <CleanupNew /> : <Navigate to="/" replace />} />
+            <Route path="/cleanup" element={<Cleanup />} />
+            <Route path="/cleanup/new" element={<CleanupNew />} />
             <Route path="/cleanup/queue" element={isManas(me) ? <CleanupQueue /> : <Navigate to="/" replace />} />
-            <Route path="/cleanup/shows/:bid" element={isManas(me) ? <CleanupShow /> : <Navigate to="/" replace />} />
-            <Route path="/cleanup/episodes/:eid" element={isManas(me) ? <CleanupEpisode /> : <Navigate to="/" replace />} />
+            <Route path="/cleanup/shows/:bid" element={<CleanupShow />} />
+            <Route path="/cleanup/episodes/:eid" element={<CleanupEpisode />} />
             <Route path="/settings" element={<Settings me={me} />} />
             <Route path="/shows/:sid" element={<ShowPage />} />
             <Route path="/shows/:sid/new-episode" element={<NewEpisode />} />

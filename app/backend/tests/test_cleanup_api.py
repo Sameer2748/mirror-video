@@ -253,15 +253,15 @@ def test_upload_clips_auto_style_and_ten_seconds(env, tmp_path, monkeypatch):
     assert all(e["state"] == "IMPORTED" for e in batch["episodes"])
 
 
-def test_cleanup_forbidden_for_editor(env):
+def test_cleanup_is_open_to_an_editor(env):
     c = env["client"]
     made = c.post("/api/users", json={"username": "edity", "password": "edity-pass", "role": "editor"})
     assert made.status_code == 200, made.text
     c.post("/api/auth/logout")
     login = c.post("/api/auth/login", json={"username": "edity", "password": "edity-pass"})
     assert login.status_code == 200, login.text
-    r = c.get("/api/cleanup/status")
-    assert r.status_code == 403
+    assert c.get("/api/cleanup/status").status_code == 200
+    assert c.get("/api/cleanup/queue").status_code == 403           # the queue page stays with Manas
     c.post("/api/auth/logout")
     c.post("/api/auth/login", json={"username": env["admin"][0], "password": env["admin"][1]})
 
