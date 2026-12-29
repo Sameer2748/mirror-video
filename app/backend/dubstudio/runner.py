@@ -611,6 +611,18 @@ class Runner:
         self.wake.set()                      # the next tick lets them in; start_next here made the request time out
         return {"moved": moved}
 
+    FRONT_PASS = 4       # how many front episodes may be past a full pool at the same time
+
+    def _passes_full_pool(self, ep_id):
+        """A person put this episode first: send it even when every machine is taken.
+
+        HIH 3/57 (29 Dec 2026) were first in line for 40 minutes. A retry that starts at `sheet` is only sent by
+        `_kick_one_cpu`, which waits for a free machine, while new episodes were sent past it into RunPod's queue."""
+        front = {r["id"] for r in self.db.q(
+            "SELECT id FROM episodes WHERE queued IS NOT NULL AND queued < ? AND status='processing'", (self.FRONT,))}
+        row = self.db.one("SELECT queued FROM episodes WHERE id=?", (ep_id,)) or {}
+        return row.get("queued") is not None and row["queued"] < self.FRONT and len(front - {ep_id}) < self.FRONT_PASS
+
     # ---------- the queue: episodes take their turn (docs/09 §4) ----------
     @staticmethod
     def max_active():
@@ -1195,7 +1207,8 @@ class Runner:
             if self._lip_budget_full() and self._lip_only_episode(nxt["id"]) and not hold_the_line:
                 skipped.add(nxt["id"])
                 continue
-            if not self._visit_admit_ok(nxt["id"], packing):
+            first = hold_the_line and self._passes_full_pool(nxt["id"])
+            if not first and not self._visit_admit_ok(nxt["id"], packing):
                 if hold_the_line:
                     return
                 skipped.add(nxt["id"])
@@ -1203,7 +1216,7 @@ class Runner:
             # moved to the front: it keeps that place until a machine takes it
             front = nxt["queued"] if (nxt.get("queued") or self.FRONT) < self.FRONT else None
             lane = self._episode_lane(nxt["id"])
-            if lane and not self._lane_has_room(lane):
+            if not first and lane and not self._lane_has_room(lane):
                 if hold_the_line:
                     return
                 skipped.add(nxt["id"])
@@ -2122,8 +2135,8 @@ class Runner:
             cloud.packs_at_once("cpu"))
         sent = 0
         for eid in ids:
-            if sent >= room:
-                break
+            if sent >= room and not self._passes_full_pool(eid):
+                break                        # front episodes sort first, so nobody behind this one passes either
             if not episode_cpu.wants(eid):
                 continue
             if eid in packing:
