@@ -147,6 +147,7 @@ _DECISIONS_WAIT = (
     "        n = dec.cover_flagged(work) or []\n"
     "        print('covered %s leftover row(s)' % len(n), flush=True)\n"
     "        dec.refresh_spec(work)\n"
+    "        print('repaired %s shared-footage pair(s)' % dec.repair_shared(work), flush=True)\n"
     "        miss = dec.missing(work) or []\n"
     "        if miss:\n"
     "            print('decisions still missing %s' % (miss[:20],), flush=True)\n"
@@ -156,6 +157,19 @@ _DECISIONS_WAIT = (
     "    except Exception as exc:\n"
     "        print('cover ' + str(exc), flush=True)\n"
     "raise SystemExit(0)\n"
+)
+
+
+# A retry starts at `sheet`, after the wait above. The copy it carries can be the one `sheet` refused last time.
+_REPAIR_DECISIONS = (
+    "import os, sys\n"
+    "work = sys.argv[1]\n"
+    "sys.path.insert(0, os.path.join(work, '_app'))\n"
+    "try:\n"
+    "    from dubstudio.pipeline import decisions as dec\n"
+    "    print('repaired %s shared-footage pair(s)' % dec.repair_shared(work), flush=True)\n"
+    "except Exception as exc:\n"
+    "    print('repair ' + str(exc), flush=True)\n"
 )
 
 
@@ -312,6 +326,9 @@ def commands(runner, j):
         cmd = (sj.get("params") or {}).get("cmd")
         if not cmd:
             continue
+        if step == "sheet" and "wait_decisions" not in order:
+            named.append(("repair_decisions", ["{py}", "-c", _REPAIR_DECISIONS, "{WORK}"]))
+            order.append("repair_decisions")
         if step == "check":
             # Check failed on BOD with masters already in R2 because sheet_out was None and
             # the mapping xlsx was never PUT. Rebuild the sheet on this same visit, then check.

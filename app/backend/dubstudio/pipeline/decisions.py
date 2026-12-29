@@ -571,6 +571,20 @@ def resolve_overlaps(work, spec=None, max_span=3):
     return spec, joined, repeats
 
 
+def repair_shared(work):
+    """Run `resolve_overlaps` only when `sheet` would refuse these decisions. -> how many pairs were clashing.
+
+    Decisions without a clash are not touched. HIH 3/57 (29 Dec 2026): the background cover step saved rough matches
+    without this repair, the machine took that copy, and every retry sent it again."""
+    w = Path(work)
+    if not (w / "prep.json").is_file() or not (w / "decisions.json").is_file():
+        return 0
+    n = len(overlap_pairs(w))
+    if n:
+        resolve_overlaps(w)
+    return n
+
+
 def alternatives(prep, n=5, rows=None):
     """{row: [[src, score], ...]}: the n source sentences closest in meaning to each flagged dub row (or `rows`),
     from the similarity table the automatic matching already computed (prep["sim"], dub x src)."""

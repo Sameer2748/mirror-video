@@ -2928,11 +2928,13 @@ class Runner:
             if miss:
                 dec.cover_flagged(work)
             self._write_spec(work)
-            spec = work / "spec.py"
-            if spec.is_file():
-                storage.put_file(spec, storage.work_key(show, ep, "spec.py"))
+            try:
+                dec.repair_shared(work)
+            except Exception:                # still upload: the machine waits for these files, and repairs again itself
+                traceback.print_exc()
+            # spec.py goes last: the machine starts as soon as it sees it, and decisions.json must be there by then.
             for rel in ("decisions.json", "prep.json", "ai_auto.json",
-                        "spec_ai.py", "ai_proposals.json", "spec_ai_failed.py"):
+                        "spec_ai.py", "ai_proposals.json", "spec_ai_failed.py", "spec.py"):
                 p = work / rel
                 if p.is_file():
                     storage.put_file(p, storage.work_key(show, ep, rel))
