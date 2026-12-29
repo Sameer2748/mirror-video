@@ -551,6 +551,9 @@ select.trans-mode { font-size: 12px; padding: 5px 8px; max-width: 250px; }
 .filters button { padding: 2px 8px; font-size: 11px; white-space: nowrap; }
 .mon-bar { gap: 6px; }
 .mon-bar .small, .mon-bar button { font-size: 11.5px; }
+.view-speed { width: auto; padding: 3px 5px; font-size: 11.5px; border-radius: 6px; }
+.prog-pane:fullscreen { border: 0; border-radius: 0; }
+.prog-pane:fullscreen .pane-head { display: none; }
 .bin-head { height: 32px; }
 .bin-folded { border-radius: 0; border-left: 0; border-top: 0; border-bottom: 0; }
 .playhead { background: var(--accent) !important; }
