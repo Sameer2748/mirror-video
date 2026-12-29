@@ -87,13 +87,17 @@ def _scope_flagged(work, p, flagged):
     if ov is not None:
         skip_story = [r for r in flagged if r not in ov]
         keep = [r for r in flagged if r in ov]
-    ask, skip_fat = [], []
-    for cl in _clusters(keep):
-        if len(cl) > MAX_AI_CLUSTER:
-            skip_fat.extend(cl)
-        else:
-            ask.append(cl)
-    return ask, skip_story, skip_fat
+    # Only an unbroken stretch without footage is a hole. Rows scattered between matched rows have their footage in
+    # this source, however many they are: they are asked in small groups (TRAITALYUS 1, 28 Dec 2026: 9 such rows were
+    # never sent because the nearby rows together counted as one long stretch).
+    auto = p.get("auto") or {}
+    hole = {r for run in _clusters([r for r in keep if str(r) not in auto], gap=1) if len(run) > MAX_AI_CLUSTER
+            for r in run}
+    ask = []
+    for cl in _clusters([r for r in keep if r not in hole]):
+        n = -(-len(cl) // MAX_AI_CLUSTER)                 # even groups, so no row is asked alone at the end
+        ask += [cl[len(cl) * k // n:len(cl) * (k + 1) // n] for k in range(n)]
+    return ask, skip_story, sorted(hole)
 
 
 def load_names(path, texts, limit=150):
@@ -249,19 +253,24 @@ def _src_from_decisions(D, p, r):
     return auto.get("src")
 
 
-def attach_thought_gaps(p, D, log=print):
+def attach_thought_gaps(p, D, log=print, hole=()):
     """Old n-1/n+1 read: a gap next to a row that already has footage uses that neighbour.
 
     Claude still writes "gap" when the source line is missing or garbled (TAB old-canvas vs Italy).
     Italy (Nov) placed those rows because the FR source contained them; here we keep the same
     grouping the skill used when n-1 or n+1 was already matched.
+    `hole`: rows of a long stretch this source does not have. They stay not found (BTR 127, 29 Dec 2026: 39 of them
+    were put on one source sentence, 158 times slower than it was spoken).
     """
+    hole = set(hole)
     gap = D.setdefault("gap", {})
     assign = D.setdefault("assign", {})
     nd = len(p.get("dub") or [])
     moved = []
     for k in sorted(gap, key=lambda x: int(x)):
         r = int(k)
+        if r in hole:
+            continue
         why = str(gap[k] or "")
         src = nb = None
         for cand in (r - 1, r + 1, r - 2, r + 2):
@@ -403,7 +412,7 @@ def propose(work, model=None, workers=4, log=print, names_csv=None):
         with ThreadPoolExecutor(workers) as ex:
             collect(list(ex.map(run, clusters)))
             leftover = [r for cl in clusters for r in cl if r not in props]
-            retry = [c for c in _clusters(leftover) if len(c) <= MAX_AI_CLUSTER]
+            retry = [c[i:i + MAX_AI_CLUSTER] for c in _clusters(leftover) for i in range(0, len(c), MAX_AI_CLUSTER)]
             if retry:
                 log(f"one retry for {sum(len(c) for c in retry)} unanswered rows in {len(retry)} cluster(s)")
                 collect(list(ex.map(run, retry)))
@@ -787,6 +796,16 @@ def _drop_clashes(w, p, spec, overlaps, conf):
     return dec.to_spec(p, D, "# Step 2 decisions by AI (Dub Studio, automatic)"), dropped
 
 
+def _repair_clashes(p, spec):
+    """`decisions.resolve_overlaps` on a copy: neighbours on one footage become a group, of two far rows the later one
+    is left without footage. -> (new spec, joined groups)"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "prep.json").write_text(json.dumps(p))
+        spec, joined, _ = dec.resolve_overlaps(tmp, spec)
+    return spec, joined
+
+
 def _fill_gaps(w, p, spec):
     """Flagged rows the spec leaves open become gaps ("not found")."""
     import tempfile
@@ -872,6 +891,13 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
             break
         clashes += dropped; log(f"same footage, too far apart for a group: row(s) {dropped} set to not found")
         chk = check(spec)
+    if chk.get("overlaps"):
+        # A few rows still share footage: repair those rows and keep every other answer. Until 29 Dec 2026 this
+        # refused the whole result, and an episode with all its footage came out with holes (TRAITALYUS 1: 20 rows).
+        log(f"{len(chk['overlaps'])} pair(s) of rows still share footage: repaired, every other answer is kept")
+        spec, more = _repair_clashes(p, spec)
+        r.setdefault("joined", []).extend(more)
+        chk = check(spec)
     if not chk.get("ok", True) or chk.get("problems"):
         (w / "spec_ai_failed.py").write_text(spec)
         raise ValueError("the AI's decisions do not pass the pipeline's check: " + "; ".join((chk.get("problems") or ["?"])[:3]))
@@ -882,7 +908,11 @@ def auto_match(work, check, model=None, log=print, names_csv=None, review_unused
         log(f"far overlapping footage resolved (repeat or gap): {extra_rep}")
     counts = {k: len(v) for k, v in json.loads((w / "decisions.json").read_text()).items()}
     D = json.loads((w / "decisions.json").read_text())
-    moved = attach_thought_gaps(p, D, log=log)
+    hole = set(r.get("_skip_fat") or [])
+    for run in _clusters(r.get("_skip_story") or [], gap=1):
+        if len(run) > MAX_AI_CLUSTER:
+            hole |= set(run)
+    moved = attach_thought_gaps(p, D, log=log, hole=hole)
     if moved:
         spec = dec.to_spec(p, D, "# Step 2 decisions by AI (Dub Studio, automatic)")
         counts = dec.from_spec(w, spec)
