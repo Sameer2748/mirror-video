@@ -31,6 +31,9 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrate, "list_cleanup_pods", lambda: [dict(KEEP)])
     scheduler._idle_since.clear()
     scheduler._launching.clear()
+    scheduler._bad_pods.clear()
+    scheduler._no_address_since.clear()
+    monkeypatch.setattr(scheduler, "_gpu_broken", lambda pod: "")
     yield d
     # Pod start / stop runs in a thread: let it end while the fakes are still in place.
     _wait(lambda: not scheduler._scaling.is_set(), 30)
@@ -350,3 +353,38 @@ def test_cleaning_again_never_uses_the_old_folder(db, monkeypatch):
     assert r["job"]["run"] == run and scheduler.fail_attempt(db, r, r["job"], "x") == "QUEUED"
     scheduler.launch(db, _row(db, eid), KEEP, start=start, policy={})
     assert used == [f"{eid}-1-r{run}", f"{eid}-2-r{run}"]
+
+
+EXTRA = {"id": "x", "name": "subtitle-platform-auto-1", "status": "RUNNING", "keep": False,
+         "ports": [{"ip": "2.2.2.2", "port": 22}]}
+
+
+def test_a_broken_gpu_gets_no_episode_and_is_not_used_again(db, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(orchestrate, "stop_pod", lambda pid, name: stopped.append(pid))
+    monkeypatch.setattr(scheduler, "_pod_free", lambda pod: True)
+    monkeypatch.setattr(scheduler, "_gpu_broken", lambda pod: "its GPU does not open (GPU_BAD 46)")
+    eid = _ep(db, job=json.loads(scheduler.new_run()))
+    assert scheduler.launch(db, _row(db, eid), EXTRA, start=lambda **k: pytest.fail("must not start"), policy={}) == "QUEUED"
+    r = _row(db, eid)
+    assert r["job"]["attempt"] == 0 and r["job"]["run"] and "GPU" in r["message"]      # no attempt is used up
+    assert stopped == ["x"]
+    off = {**EXTRA, "status": "EXITED", "ports": []}
+    t = time.time()
+    assert scheduler.usable_pods([KEEP, off], t) == [KEEP]
+    assert scheduler.usable_pods([KEEP, off], t + scheduler.BAD_POD_S + 60) == [KEEP, off]
+
+
+def test_keep_1_is_never_switched_off(db, monkeypatch):
+    monkeypatch.setattr(orchestrate, "stop_pod", lambda pid, name: pytest.fail("keep-1 must stay on"))
+    scheduler.set_aside(KEEP, "x")
+    assert scheduler.usable_pods([KEEP], time.time()) == []
+
+
+def test_a_pod_that_never_gets_an_address_is_replaced(db, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(orchestrate, "stop_pod", lambda pid, name: stopped.append(pid))
+    p, t = {**EXTRA, "ports": []}, 1000.0
+    assert scheduler.usable_pods([p], t) == [p]
+    assert scheduler.usable_pods([p], t + 300) == [p] and not stopped
+    assert scheduler.usable_pods([p], t + scheduler.STUCK_START_S + 1) == [] and stopped == ["x"]

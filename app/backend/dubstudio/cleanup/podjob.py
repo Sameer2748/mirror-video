@@ -100,6 +100,24 @@ def job_running() -> bool:
     return out.strip().endswith("busy")
 
 
+GPU_CHECK = (
+    "import ctypes\n"
+    "c = ctypes.CDLL('libcuda.so.1')\n"
+    "d, x = ctypes.c_int(), ctypes.c_void_p()\n"
+    "r = c.cuInit(0) or c.cuDeviceGet(ctypes.byref(d), 0) or c.cuDevicePrimaryCtxRetain(ctypes.byref(x), d)\n"
+    "print('GPU_OK' if r == 0 else 'GPU_BAD %d' % r)\n"
+)
+
+
+def gpu_broken() -> str:
+    """Open the bound pod's GPU as MiniMax will. -> the reason when it cannot be used, else "".
+
+    nvidia-smi and torch.cuda.is_available() both look fine on such a pod; only opening it fails (CUDA error 46,
+    WBT DE 103, 2026-12-29), and that was after 10 minutes of finding the subtitles."""
+    out = gpu_pod.ssh("python3 -c " + shlex.quote(GPU_CHECK) + " 2>&1 | tail -n 1", timeout=60).strip()
+    return f"its GPU does not open ({out[-80:]})" if "GPU_BAD" in out else ""
+
+
 def pod_alive(remote: str) -> bool:
     """Is the job's process still running on the bound pod?"""
     q = shlex.quote(remote)

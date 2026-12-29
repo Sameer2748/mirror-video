@@ -31,6 +31,10 @@ KEEP_ON_RETRY = ("attempt", "masks_key", "overrides_key", "run")   # a retry kee
 _lock = threading.Lock()
 _idle_since = {}           # pod_id -> unix time it last had no job (only for the stop grace)
 _bootstrapping = set()
+_bad_pods = {}             # pod id -> (when, why): not used and not switched on again for BAD_POD_S
+_no_address_since = {}     # pod id -> when it was first seen running without an address
+BAD_POD_S = 6 * 3600
+STUCK_START_S = 10 * 60
 _launching = set()         # episode ids whose job is being sent right now (this process)
 _scaling = threading.Event()
 _thread = None
@@ -322,6 +326,45 @@ def finish_pending_stops(db, pods, *, stopper=None):
         _save(db, ep["id"], job=job, message="cancelled; the pod job is stopped")
 
 
+def set_aside(pod, why):
+    """Take a pod that cannot clean out of the pool for a while and switch it off (never keep-1)."""
+    with _lock:
+        _bad_pods[pod.get("id")] = (time.time(), why)
+    if not pod.get("keep"):
+        try:
+            orchestrate.stop_pod(pod["id"], pod["name"])
+        except orchestrate.OrchestrateError:
+            pass
+
+
+def usable_pods(pods, t):
+    """The pods the plan may count, resume or use. One that got no address in STUCK_START_S is set aside."""
+    stuck = []
+    with _lock:
+        for pid in [k for k, (at, _) in _bad_pods.items() if t - at > BAD_POD_S]:
+            _bad_pods.pop(pid)
+        for p in pods:
+            if (p.get("status") or "").upper() != "RUNNING" or p.get("ports"):
+                _no_address_since.pop(p.get("id"), None)
+            elif t - _no_address_since.setdefault(p.get("id"), t) > STUCK_START_S:
+                stuck.append(p)
+    for p in stuck:
+        _no_address_since.pop(p.get("id"), None)
+        set_aside(p, "it never finished starting")
+    return [p for p in pods if p.get("id") not in _bad_pods]
+
+
+def _gpu_broken(pod):
+    tgt = _target(pod)
+    gpu_pod.bind(tgt)
+    try:
+        return podjob.gpu_broken()
+    except Exception:
+        return ""          # cannot ask now: the send itself will say
+    finally:
+        gpu_pod.unbind()
+
+
 def _pod_free(pod):
     """The pod itself says no cleanup job is running there (the truth after a restart)."""
     tgt = _target(pod)
@@ -379,6 +422,13 @@ def launch(db, ep, pod, *, start=podjob.start, policy=None):
             kept = {k: v for k, v in job.items() if k in KEEP_ON_RETRY}
             _save(db, ep["id"], state="QUEUED", job={**kept, "attempt": attempt - 1},
                   message=f"{pod.get('name')} is still busy; waiting for a free L40S")
+            return "QUEUED"
+        why = _gpu_broken(pod)
+        if why:
+            kept = {k: v for k, v in job.items() if k in KEEP_ON_RETRY}
+            _save(db, ep["id"], state="QUEUED", job={**kept, "attempt": attempt - 1},
+                  message=f"{pod.get('name')} is set aside: {why}; waiting for another L40S")
+            set_aside(pod, why)
             return "QUEUED"
         gpu_pod.bind(tgt)
         key = _source_key(db, ep)
@@ -458,6 +508,8 @@ def tick(db, *, execute=True, launch_one=None, read_status=podjob.read_status, a
         poll(db, pods, read_status=read_status, alive=alive)
     q, busy = _counts(db)
     t = time.time()
+    if execute:
+        pods = usable_pods(pods, t)
     with _lock:
         for p in pods:
             pid = p.get("id")

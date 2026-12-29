@@ -30,7 +30,10 @@ def attach(db_fn):
 
 def db():
     d = _db()
-    schema.ensure(d)
+    # Once per process: its ALTER TABLE takes the table lock, and on every request it made the page wait on any long read.
+    if not getattr(d, "_cleanup_schema", False):
+        schema.ensure(d)
+        d._cleanup_schema = True
     return d
 
 
