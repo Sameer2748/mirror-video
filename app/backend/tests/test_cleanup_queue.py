@@ -329,5 +329,24 @@ def test_leftover_approve_finishes_and_reclean_requeues(env, monkeypatch):
                     created=1) for n in (1, 2)]
     assert capi.decide(ids[0], {"decision": "reclean"})["state"] == "QUEUED"
     r = _row(d, eid2)
-    assert r["state"] == "QUEUED" and r["job"] == {}
+    assert r["state"] == "QUEUED" and set(r["job"]) == {"run"}      # a new folder, attempts from 1
     assert d.one("SELECT COUNT(*) AS n FROM cleanup_reviews WHERE episode_id=? AND decision IS NULL", (eid2,))["n"] == 0
+
+
+def test_cleaning_again_never_uses_the_old_folder(db, monkeypatch):
+    """The old folder still holds the finished status.json of the last cleaning."""
+    eid = _ep(db, job=json.loads(scheduler.new_run()))
+    run = _row(db, eid)["job"]["run"]
+    monkeypatch.setattr(scheduler, "_pod_free", lambda pod: False)
+    assert scheduler.launch(db, _row(db, eid), KEEP, start=lambda **k: {}, policy={}) == "QUEUED"
+    monkeypatch.setattr(scheduler, "_pod_free", lambda pod: True)
+    used = []
+
+    def start(**k):
+        used.append(k["attempt"])
+        return {"job_id": "j", "base": "b/" + k["attempt"], "remote": "/w/j"}
+    assert scheduler.launch(db, _row(db, eid), KEEP, start=start, policy={}) == "RUNNING"
+    r = _row(db, eid)
+    assert r["job"]["run"] == run and scheduler.fail_attempt(db, r, r["job"], "x") == "QUEUED"
+    scheduler.launch(db, _row(db, eid), KEEP, start=start, policy={})
+    assert used == [f"{eid}-1-r{run}", f"{eid}-2-r{run}"]

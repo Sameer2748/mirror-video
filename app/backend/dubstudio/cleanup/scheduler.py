@@ -26,7 +26,7 @@ STALE_S = 20 * 60          # no status from a running job this long: ask the pod
 ASSIGN_STALE_S = 10 * 60   # ASSIGNED this long with no job started: the sender died, queue it again
 MAX_ATTEMPTS = 2
 ACTIVE_STATES = ("ASSIGNED", "RUNNING")
-KEEP_ON_RETRY = ("attempt", "masks_key", "overrides_key")   # a retry keeps the reviewer's mask decisions
+KEEP_ON_RETRY = ("attempt", "masks_key", "overrides_key", "run")   # a retry keeps the reviewer's mask decisions
 
 _lock = threading.Lock()
 _idle_since = {}           # pod_id -> unix time it last had no job (only for the stop grace)
@@ -356,6 +356,16 @@ def _source_key(db, ep):
     return key
 
 
+def new_run():
+    """The job of an episode a person asked to clean again. Attempts count from 1 again, so it needs its own R2 folder:
+    in the old one the finished status.json of the last cleaning would be read as this one's result."""
+    return json.dumps({"run": int(time.time())})
+
+
+def _folder(ep, attempt, job):
+    return f"{ep['id']}-{attempt}" + (f"-r{job['run']}" if job.get("run") else "")
+
+
 def launch(db, ep, pod, *, start=podjob.start, policy=None):
     """Send one episode to one pod (runs in its own thread). -> new state"""
     job = _job(ep)
@@ -366,16 +376,18 @@ def launch(db, ep, pod, *, start=podjob.start, policy=None):
         if not tgt:
             raise RuntimeError(f"{pod.get('name')} has no SSH address")
         if not _pod_free(pod):
-            _save(db, ep["id"], state="QUEUED", job={"attempt": attempt - 1},
+            kept = {k: v for k, v in job.items() if k in KEEP_ON_RETRY}
+            _save(db, ep["id"], state="QUEUED", job={**kept, "attempt": attempt - 1},
                   message=f"{pod.get('name')} is still busy; waiting for a free L40S")
             return "QUEUED"
         gpu_pod.bind(tgt)
         key = _source_key(db, ep)
-        j = start(show=ep.get("show_code") or "SHOW", ep=ep["number"], attempt=f"{ep['id']}-{attempt}",
+        j = start(show=ep.get("show_code") or "SHOW", ep=ep["number"], attempt=_folder(ep, attempt, job),
                   source_key=key, pod=pod["name"], max_seconds=pol.get("max_seconds") or None,
                   masks_key=job.get("masks_key") if job.get("overrides_key") else None,
                   overrides_key=job.get("overrides_key"))
-        job = {"attempt": attempt, "pod_id": pod.get("id"), "pod_name": pod.get("name"),
+        job = {**({"run": job["run"]} if job.get("run") else {}),
+               "attempt": attempt, "pod_id": pod.get("id"), "pod_name": pod.get("name"),
                "started": time.time(), **j}
         cur = db.one("SELECT state FROM cleanup_episodes WHERE id=?", (ep["id"],)) or {}
         if cur.get("state") == "CANCELLED":

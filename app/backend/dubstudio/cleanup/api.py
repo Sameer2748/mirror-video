@@ -672,7 +672,7 @@ def retry_ep(eid: int):
         raise HTTPException(409, "this episode is queued or cleaning right now")
     _close_reviews(d, eid, "superseded")
     d.update("cleanup_episodes", eid, state="QUEUED", reason=None, message="retry: waiting for an L40S",
-             job=None, updated=now())
+             job=scheduler.new_run(), updated=now())
     scheduler.ensure_loop(db)
     return {"id": eid, "state": "QUEUED"}
 
@@ -714,7 +714,7 @@ def decide(rid: int, body: dict):
     eid = r["episode_id"]
     if decision == "reclean":
         _close_reviews(d, eid, "superseded")
-        d.update("cleanup_episodes", eid, state="QUEUED", job=None, reason=None,
+        d.update("cleanup_episodes", eid, state="QUEUED", job=scheduler.new_run(), reason=None,
                  message="re-clean asked by the reviewer", updated=now())
         scheduler.ensure_loop(db)
         return {"ok": True, "open": 0, "state": "QUEUED"}
