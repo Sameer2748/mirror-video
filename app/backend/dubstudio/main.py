@@ -117,6 +117,17 @@ OWNER_SQL = {
 }
 
 
+# Cleaning shows follow the same rule. One made before 2026-12-29 has no owner: only an admin opens it.
+CLEANUP_ADMIN = re.compile(r"^/api/cleanup/(settings|gpu/)|^/api/cleanup/batches/\d+/run-local")
+CLEANUP_OWNED = re.compile(r"^/api/cleanup(?:-targets|/(batches|episodes|reviews))/(\d+)")
+CLEANUP_OWNER_SQL = {
+    "batches": "SELECT owner_id FROM cleanup_batches WHERE id=?",
+    "episodes": "SELECT b.owner_id AS owner_id FROM cleanup_episodes e JOIN cleanup_batches b ON b.id=e.batch_id WHERE e.id=?",
+    "reviews": "SELECT b.owner_id AS owner_id FROM cleanup_reviews r JOIN cleanup_episodes e ON e.id=r.episode_id "
+               "JOIN cleanup_batches b ON b.id=e.batch_id WHERE r.id=?",
+}
+
+
 def local_user():
     """Who we are when sign-in is switched off (AUTH_REQUIRED=false): the owner's own account."""
     row = db().one("SELECT * FROM users WHERE role='admin' ORDER BY id LIMIT 1")
@@ -137,11 +148,19 @@ def me(request) -> dict:
 
 def _not_allowed(user, path, method):
     """None = allowed, else the message for a 403."""
-    if path.startswith("/api/cleanup"):
-        name = (user.get("username") or "").lower()
-        if name != "manas" and user.get("role") != "admin":
-            return "cleanup is only for Manas right now"
+    # Cleaning is open to every account. Its queue page (all shows, all machines) is for Manas only.
+    if path.startswith("/api/cleanup/queue"):
+        from . import spend_gate
+        if not spend_gate.can_toggle(user):
+            return "the cleaning queue is only for Manas"
     if not auth.is_admin(user):
+        if CLEANUP_ADMIN.match(path) and method != "GET":
+            return "only the owner's account can change this"
+        m = CLEANUP_OWNED.match(path)
+        if m:
+            row = cleanup_api.db().one(CLEANUP_OWNER_SQL[m.group(1) or "episodes"], (int(m.group(2)),))
+            if row is not None and row.get("owner_id") != user.get("id"):
+                return "this belongs to another account"
         for rx in ADMIN_API:
             if rx.match(path):
                 return "only the owner's account can change this"

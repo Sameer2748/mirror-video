@@ -10,11 +10,11 @@ import threading
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 
 from ..db import now
-from .. import envfile, storage
+from .. import auth, envfile, storage
 from . import elastic, engine, gpu_pod, gpu_run, orchestrate, results, scheduler, schema, sheet
 from .caption_style import normalize_style, style_choices
 
@@ -35,6 +35,17 @@ def db():
         schema.ensure(d)
         d._cleanup_schema = True
     return d
+
+
+def _user(request):
+    """The signed-in account (main.accounts_guard put it on the request)."""
+    return getattr(request.state, "user", None) or {}
+
+
+def _own(request):
+    """SQL filter: an admin sees every cleaning show, anyone else only their own."""
+    u = _user(request)
+    return ("", []) if auth.is_admin(u) else (" AND b.owner_id=?", [u.get("id")])
 
 
 def _setting(d, key, default=""):
@@ -138,9 +149,10 @@ def _with_show(batch):
 
 
 @router.get("/batches")
-def list_batches():
+def list_batches(request: Request):
     d = db()
-    rows = d.q("SELECT * FROM cleanup_batches ORDER BY id DESC LIMIT 80")
+    where, args = _own(request)
+    rows = d.q(f"SELECT b.* FROM cleanup_batches b WHERE 1=1{where} ORDER BY b.id DESC LIMIT 80", args)
     for r in rows:
         _with_show(r)
         r["counts"] = {x["state"]: x["n"] for x in d.q(
@@ -278,7 +290,7 @@ async def create_import(file: UploadFile = File(...)):
 
 
 @router.post("/imports/{import_id}/apply")
-async def apply_import(import_id: str, file: UploadFile = File(...),
+async def apply_import(import_id: str, request: Request, file: UploadFile = File(...),
                        tab: str = Form(None), defaults: str = Form("{}")):
     data = await file.read()
     if hashlib.sha256(data).hexdigest() != import_id:
@@ -288,7 +300,7 @@ async def apply_import(import_id: str, file: UploadFile = File(...),
     except json.JSONDecodeError:
         raise HTTPException(400, "defaults must be JSON")
     allow_file = envfile.get("CLEANUP_LOCAL", "").strip().lower() in ("1", "true", "yes") or bool(
-        defaults_d.get("allow_file"))
+        defaults_d.get("allow_file") and auth.is_admin(_user(request)))      # file:// reads this server's own disk
     try:
         defaults_d["caption_style"] = normalize_style(defaults_d.get("caption_style") or "auto", allow_auto=True)
     except ValueError as e:
@@ -301,7 +313,8 @@ async def apply_import(import_id: str, file: UploadFile = File(...),
     d = db()
     t = now()
     bid = d.insert("cleanup_batches", show_code=(defaults_d.get("show_id") or show_name or ""),
-                   import_hash=import_id, policy=defaults_d, state="imported", created=t)
+                   import_hash=import_id, policy=defaults_d, state="imported", created=t,
+                   owner_id=_user(request).get("id"))
     n = 0
     for rec in parsed["ok"]:
         fp = hashlib.sha256(f"{rec['video']}|{rec['number']}".encode()).hexdigest()
@@ -557,6 +570,7 @@ def run_local(bid: int):
 
 @router.post("/clips")
 async def upload_clips(
+    request: Request,
     files: list[UploadFile] = File(...),
     caption_style: str = Form("auto"),
     max_seconds: float = Form(10),
@@ -582,7 +596,7 @@ async def upload_clips(
     bid = d.insert(
         "cleanup_batches", show_code=show_code or "LIVE",
         policy={"caption_style": style, "max_seconds": clip},
-        state="imported", created=t,
+        state="imported", created=t, owner_id=_user(request).get("id"),
     )
     n = 0
     for i, f in enumerate(files, start=1):
@@ -686,11 +700,13 @@ def _close_reviews(d, eid, decision):
 
 
 @router.get("/reviews")
-def list_reviews():
+def list_reviews(request: Request):
     d = db()
+    where, args = _own(request)
     return d.q(
         "SELECT r.*, e.show_code, e.number FROM cleanup_reviews r "
-        "JOIN cleanup_episodes e ON e.id=r.episode_id WHERE r.decision IS NULL ORDER BY r.id DESC LIMIT 200")
+        "JOIN cleanup_episodes e ON e.id=r.episode_id JOIN cleanup_batches b ON b.id=e.batch_id "
+        f"WHERE r.decision IS NULL{where} ORDER BY r.id DESC LIMIT 200", args)
 
 
 MASK_DECISIONS = ("caption", "blank")
