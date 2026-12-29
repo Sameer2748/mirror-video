@@ -1,6 +1,7 @@
 """Job runner: runs each episode's step graph in background threads, with resource slots, live progress,
 cancel / retry, and resume after a restart (the pipeline tools continue where they stopped)."""
 import hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time, traceback
+import socket
 from contextlib import contextmanager
 from pathlib import Path
 from .config import cfg
@@ -205,15 +206,19 @@ class Runner:
             if now() - getattr(self, "_lead_checked", 0) < self.LEAD_CHECK_S:
                 return True
             try:
+                self._lead_asked = now()
                 conn.execute("SELECT 1")
                 self._lead_checked = now()
                 return True
             except Exception:
                 print("scheduler lock lost (database connection dropped); waiting to take it again", flush=True)
                 self._lead_conn = None
+            finally:
+                self._lead_asked = None
         import psycopg
         try:
-            c = psycopg.connect(url, autocommit=True, connect_timeout=10)
+            c = psycopg.connect(url, autocommit=True, connect_timeout=10, keepalives=1, keepalives_idle=15,
+                                keepalives_interval=5, keepalives_count=3, tcp_user_timeout=30000)
             got = c.execute("SELECT pg_try_advisory_lock(%s)", (self.SCHEDULER_LOCK,)).fetchone()[0]
         except Exception:
             return False
@@ -1894,11 +1899,32 @@ class Runner:
     # ---------- loop ----------
     STALL_LOG_S = 120
 
+    LEAD_STUCK_S = 45
+
+    def _free_stuck_lead(self):
+        """The lock question to the database has no time limit of its own. When no answer comes, cut that connection:
+        the loop then takes the lock again. (29 Dec 2026: the scheduler stood still for 57 minutes between two
+        passes, and the log said nothing.) -> True when it was cut."""
+        at, conn = getattr(self, "_lead_asked", None), getattr(self, "_lead_conn", None)
+        if not at or conn is None or now() - at < self.LEAD_STUCK_S:
+            return False
+        print(f"scheduler: the lock check has no answer for {now() - at:.0f} s; connecting again", flush=True)
+        s = socket.socket(fileno=os.dup(conn.fileno()))
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        finally:
+            s.close()
+        return True
+
     def _stall_loop(self):
         """When one tick takes over 2 minutes, write to the log where it waits and what the database is doing.
         (28 Dec 2026: nothing was sent for 40 minutes and the log said nothing.)"""
         told = 0
         while not self.stop.wait(15):
+            try:
+                self._free_stuck_lead()
+            except Exception as ex:
+                print(f"scheduler: could not cut the lock connection: {ex}", flush=True)
             at, th = getattr(self, "_tick_at", None), getattr(self, "_loop_thread", None)
             if not at or not th or now() - at < self.STALL_LOG_S or now() - told < self.STALL_LOG_S:
                 continue

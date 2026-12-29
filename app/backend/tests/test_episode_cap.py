@@ -768,3 +768,31 @@ def test_a_finished_episode_is_not_sent_back_to_the_line_before_publish(tmp_path
     Runner(db)._yield_unsent_visits()
     st = {e["id"]: e["status"] for e in db.q("SELECT id, status FROM episodes")}
     assert (st[ended], st[tidy], st[unsent]) == ("processing", "processing", "queued")
+
+
+def test_a_lock_check_without_an_answer_is_cut_and_taken_again(tmp_path, monkeypatch):
+    """The database never answers: the check must end by itself, not stand still."""
+    import socket
+    monkeypatch.setattr("dubstudio.db.database_url", lambda: None)
+    r = Runner(DB(tmp_path / "t.db"))
+    ours, theirs = socket.socketpair()
+
+    class Conn:
+        def fileno(self):
+            return ours.fileno()
+
+        def execute(self, sql):
+            if not ours.recv(1):
+                raise OSError("connection closed")
+
+    r.db.url = "postgresql://nobody@127.0.0.1:1/none"
+    r._lead_conn, r._lead_checked, r.LEAD_STUCK_S = Conn(), 0, 0.2
+    got = []
+    th = threading.Thread(target=lambda: got.append(r._is_leader()), daemon=True)
+    th.start(); th.join(0.1)
+    assert th.is_alive() and not r._free_stuck_lead()      # not stuck long enough yet
+    th.join(0.3)
+    assert r._free_stuck_lead()
+    th.join(15)
+    assert got == [False] and r._lead_conn is None and r._lead_asked is None
+    theirs.close()
