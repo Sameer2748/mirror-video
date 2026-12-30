@@ -1232,11 +1232,11 @@ def _csv_text(header, rows):
 
 
 def _subtitle_export_rows(show, eps, base):
-    """Consecutive done episodes from the start, each with its target-language subtitle mp4."""
+    """Every done episode that has its target-language subtitle mp4 in the cloud (gaps allowed)."""
     rows = []
     for e in eps:
         if e["status"] != "done":
-            break
+            continue
         up = db().one("SELECT key, name FROM uploads WHERE episode_id=? AND kind='dub_subs' AND status='done' "
                       "ORDER BY id DESC LIMIT 1", (e["id"],))
         uploaded = Path(up.get("name") or up.get("key") or "").name if up else ""
@@ -1250,13 +1250,13 @@ def _subtitle_export_rows(show, eps, base):
             expected = None
         name = expected or uploaded
         if not name:
-            break
+            continue
         if not up:
             # Worker PUT the video; uploads row was never written because Render did not
             # download the mp4 (IMTS IT-DE 17, IMTS DE 167).
             key = storage.out_key(show, e, name)
             if not storage.head(key):
-                break
+                continue
         rows.append([e["number"], storage.public_mp4_url(show["code"], e["number"], name, base=base)])
     return rows
 
@@ -1289,14 +1289,46 @@ def _clean_export_rows(show, eps, base):
     return rows
 
 
+_LEFT_OUT_WORDS = {"new": "not started", "needs_input": "check matching", "review": "ready for review"}
+
+
+def _ep_list(numbers):
+    """[3, 7, 8, 9, 179001] -> '3, 7-9, 179a'."""
+    from . import epslot
+    spans = []
+    for n in numbers:
+        if spans and n == spans[-1][1] + 1 and not epslot.is_part(n):
+            spans[-1][1] = n
+        else:
+            spans.append([n, n])
+    return ", ".join(epslot.label(a) if a == b else f"{epslot.label(a)}-{epslot.label(b)}" for a, b in spans)
+
+
+def _export_left_out(eps, subs, cleans):
+    """One line naming the episodes that are missing from the sheets and why, or "" when none is."""
+    have_subs, have_clean = {r[0] for r in subs}, {r[0] for r in cleans}
+    why = {}
+    for e in eps:
+        n = e["number"]
+        if e["status"] != "done":
+            why.setdefault(_LEFT_OUT_WORDS.get(e["status"], e["status"]), []).append(n)
+            continue
+        if n not in have_subs:
+            why.setdefault("done, but no subtitle video in the cloud", []).append(n)
+        if n not in have_clean:
+            why.setdefault("done, but no clean video in the cloud", []).append(n)
+    return "; ".join(f"EP {_ep_list(ns)} ({reason})" for reason, ns in why.items())
+
+
 @app.get("/api/shows/{sid}/export-csv")
 def export_show_csv(sid: int, request: Request, seconds: int = SIGNED_LINK_MAX):
     """Zip of two CSVs: subtitle videos (existing headers) and final-clean links.
 
-    Subtitle CSV: a single run from the start of the show. The first episode that is not done,
-    or whose subtitle video is not in the cloud yet, ends the list.
+    Subtitle CSV: every done episode whose subtitle video is in R2.
+    Clean CSV: every done episode that already has final_clean.mp4 in R2.
 
-    Clean CSV: every done episode that already has final_clean.mp4 in R2."""
+    An episode that is not done (failed, queued, processing, being run again) gets no row and holds up no other
+    episode. The X-Export-Left-Out header names the missing ones for the message on the show page."""
     show = _get("shows", sid)
     eps = db().q("SELECT id, number, status FROM episodes WHERE show_id=? ORDER BY number", (sid,))
     if not eps:
@@ -1306,6 +1338,8 @@ def export_show_csv(sid: int, request: Request, seconds: int = SIGNED_LINK_MAX):
     base = storage.site_base(request)
     if not storage.r2_public_origin() and not base:
         raise HTTPException(500, "cannot build export links: set R2_PUBLIC_BASE or PUBLIC_URL")
+    if not any(e["status"] == "done" for e in eps):
+        raise HTTPException(409, "no finished episode in this show yet, so there is nothing to export")
     subs = _subtitle_export_rows(show, eps, base)
     if not subs:
         raise HTTPException(409, "no finished episode has its subtitle video in the cloud yet")
@@ -1317,7 +1351,8 @@ def export_show_csv(sid: int, request: Request, seconds: int = SIGNED_LINK_MAX):
         zf.writestr(f"{code}_subtitle_links.csv", _csv_text(header, subs))
         zf.writestr(f"{code}_final_clean_links.csv", _csv_text(header, cleans))
     return Response(zbuf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{code}_export.zip"'})
+                    headers={"Content-Disposition": f'attachment; filename="{code}_export.zip"',
+                             "X-Export-Left-Out": _export_left_out(eps, subs, cleans)})
 
 
 @app.get("/api/export-media/{token}")
