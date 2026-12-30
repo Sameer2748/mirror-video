@@ -13,6 +13,7 @@ export default function ShowPage() {
   const [busy, setBusy] = useState("");
   const [renderNote, setRenderNote] = useState<string | null>(null);
   const [sheetNote, setSheetNote] = useState<string | null>(null);
+  const [exportNote, setExportNote] = useState<string | null>(null);
   const [imports, setImports] = useState<Record<string, LinkImport>>({});
   const sheetRef = useRef<HTMLInputElement>(null);
 
@@ -48,19 +49,22 @@ export default function ShowPage() {
     return () => clearInterval(t);
   }, [bringing, loadImports]);
 
-  // One click: zip of the existing subtitle-video CSV plus a second CSV of final-clean links.
+  // One click: zip of the subtitle-video CSV and the final-clean CSV, one row per finished episode.
+  // Unfinished episodes get no row; the note names them so a gap is not taken for a lost episode.
   async function exportCsv() {
-    setBusy("export"); setErr(null);
+    setBusy("export"); setErr(null); setExportNote(null);
     try {
       const r = await fetch(`/api/shows/${sid}/export-csv`, { credentials: "same-origin" });
       if (!r.ok) {
         const j = await r.json().catch(() => null);
         throw new Error(j?.detail || `Export failed (${r.status})`);
       }
+      const leftOut = r.headers.get("X-Export-Left-Out");
       const url = URL.createObjectURL(await r.blob());
       const a = document.createElement("a");
       a.href = url; a.download = `${show?.code || "show"}_export.zip`; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportNote(leftOut ? `Exported. Left out: ${leftOut}.` : "Exported every episode of this show.");
     } catch (e: any) { setErr(e.message); } finally { setBusy(""); }
   }
 
@@ -134,7 +138,7 @@ export default function ShowPage() {
             {busy === "sheet" ? "Reading the sheet…" : "Sheet upload"}
           </button>
           <button className="button" disabled={busy === "export"} onClick={exportCsv}
-            title="Download two CSVs: subtitle videos (same headers as before) and final-clean links for each finished episode">
+            title="Download two CSVs: subtitle video links and final-clean links for every finished episode. Unfinished episodes are left out.">
             {busy === "export" ? "Exporting…" : "Export CSV"}
           </button>
           <input ref={sheetRef} type="file" accept=".csv,.xlsx,.xlsm" hidden onChange={async (ev) => {
@@ -157,6 +161,7 @@ export default function ShowPage() {
       </div>
       {renderNote && <div className="ok-box">{renderNote}</div>}
       {sheetNote && <div className="ok-box">{sheetNote}</div>}
+      {exportNote && <div className="ok-box">{exportNote}</div>}
       <ErrorBox error={err} />
       {eps && !eps.length && (
         <div className="empty">
